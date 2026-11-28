@@ -116,6 +116,10 @@ into `data/`).
 Settings live in the `scopething` NVS namespace and the `/scopething` SD folder (names from before the MESHtop
 rename). Keep them, so updates keep everyone's settings.
 
+## Raspberry Pi
+
+The same screens as a headless service, opened in a browser on your LAN or over Tailscale, with the companion on USB serial or Bluetooth. Setup, the three data-source modes, and the install script are in **[README-PI.md](README-PI.md)**. The CrowPanel firmware is unchanged.
+
 ## Layout
 - `src/core` - model: packet paths, hop resolution, feed, channels, alerts, My Nodes, map tiles;
   `companion.*` is the MeshCore companion protocol (portable C++)

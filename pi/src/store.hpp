@@ -1,0 +1,34 @@
+// Settings and saved lists on disk. Chats use the same line format as the panel's SD card
+// (src/core/chatlog.h) so a copy of that folder can be read here.
+#pragma once
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/model.h"
+
+namespace store {
+
+struct PiCfg {
+  st::Settings s;
+  std::string tz = "CST6CDT,M3.2.0,M11.1.0";
+  std::string listen = "0.0.0.0";
+  int port = 8787;
+  std::string password;          // empty: no login
+  std::string transport = "auto";  // auto | serial | ble
+  std::string serialDevice;      // empty: probe ACM devices
+  std::string radioAddr;         // last BLE radio, AA:BB:CC:DD:EE:FF
+  std::vector<std::pair<std::string, std::string>> myNodes, mentions;
+  uint8_t groupMask = 0x1F;
+};
+
+void setDir(const std::string &dir);
+const std::string &dir();
+bool load(PiCfg &c);
+bool save(const PiCfg &c);
+
+std::string chatPath(const std::string &radioKey);
+std::string readFile(const std::string &path);
+bool appendFile(const std::string &path, const std::string &data);
+
+}  // namespace store

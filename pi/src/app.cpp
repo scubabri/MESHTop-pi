@@ -1,0 +1,1419 @@
+#include "app.hpp"
+
+#include "ble_link.hpp"
+#include "corescope.hpp"
+#include "fake_radio.hpp"
+#include "http.hpp"
+#include "json.hpp"
+#include "pmtiles.hpp"
+#include "serial_link.hpp"
+#include "store.hpp"
+#include "util.hpp"
+
+#include "app/demo.h"
+#include "app/platform.h"
+#include "app/radio_bridge.h"
+#include "core/chatlog.h"
+#include "core/companion.h"
+
+#include <csignal>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+namespace app {
+
+static std::atomic<bool> stopReq{false};
+static std::atomic<int> gPort{0};
+void requestStop() { stopReq = true; }
+int boundPort() { return gPort.load(); }
+
+static store::PiCfg cfg;
+static st::Model model;
+static st::Companion radio;
+static st::Demo demo;
+static FakeRadio fake;
+static http::Server server;
+
+static bool usingFake = false, usingSerial = false, usingBle = false;
+static bool linkUp = false, fakeUp = false, demoSeeded = false;
+static std::string linkMsg, csMsg = "Starting...", transportLabel = "off";
+static int csConn = st::CONN_WAIT;
+static std::string runningHost;
+static int runningPort = 0;
+
+static std::mutex pubMu;
+static std::string pubState = "{\"t\":\"state\"}";
+static std::string pubNodes = "{\"t\":\"nodes\",\"nodes\":[]}";
+static uint64_t nodeRev = 0, publishedNodes = 0;
+
+static std::mutex cmdMu;
+static std::deque<Json> cmds;
+
+struct Toast {
+  std::string text;
+  bool ok = true;
+  int64_t ts = 0;
+};
+static std::deque<Toast> toasts;
+
+static std::mutex sessMu;
+static std::vector<std::string> sessions;
+
+struct Pack {
+  std::string name, path;
+  int fd = -1;
+  PmPack pm;
+  bool ok = false;
+};
+static std::vector<Pack> packs;
+
+static bool endsWithPm(const std::string &path) { return path.size() > 8 && path.substr(path.size() - 8) == ".pmtiles"; }
+
+static void toast(bool ok, const std::string &t) {
+  if (t.empty()) return;
+  toasts.push_back({t, ok, wallMs()});
+  while (toasts.size() > 8) toasts.pop_front();
+}
+
+static void pushCmd(Json j) {
+  std::lock_guard<std::mutex> g(cmdMu);
+  if (cmds.size() < 200) cmds.push_back(std::move(j));
+}
+
+static std::string randHex(size_t n) {
+  uint8_t b[32];
+  if (n > sizeof b) n = sizeof b;
+  FILE *f = std::fopen("/dev/urandom", "rb");
+  if (!f || std::fread(b, 1, n, f) != n) {
+    if (f) std::fclose(f);
+    for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(wallMs() >> (i % 8));
+  } else std::fclose(f);
+  return hexOf(b, n);
+}
+
+static bool pwEq(const std::string &a, const std::string &b) {
+  size_t n = std::max(a.size(), b.size());
+  unsigned d = (unsigned)(a.size() ^ b.size());
+  for (size_t i = 0; i < n; i++) {
+    unsigned char ca = i < a.size() ? (unsigned char)a[i] : 0;
+    unsigned char cb = i < b.size() ? (unsigned char)b[i] : 0;
+    d |= (unsigned)(ca ^ cb);
+  }
+  return d == 0;
+}
+
+static std::string cookieToken(const http::Request &req) {
+  std::string c = req.hdr("cookie");
+  auto p = c.find("meshtop=");
+  if (p == std::string::npos) return "";
+  std::string t = c.substr(p + 8);
+  auto sc = t.find(';');
+  if (sc != std::string::npos) t.resize(sc);
+  while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+  return t;
+}
+
+static bool authed(const http::Request &req) {
+  if (cfg.password.empty()) return true;
+  std::string tok = cookieToken(req);
+  std::string auth = req.hdr("authorization");
+  if (startsWith(auth, "Bearer ")) tok = auth.substr(7);
+  std::lock_guard<std::mutex> g(sessMu);
+  return std::find(sessions.begin(), sessions.end(), tok) != sessions.end();
+}
+
+static bool originOk(const http::Request &req) {
+  std::string o = req.hdr("origin");
+  if (o.empty()) return true;
+  std::string host = req.hdr("host");
+  return !host.empty() && o.find(host) != std::string::npos;
+}
+
+static void loadPacks() {
+  for (auto &p : packs)
+    if (p.fd >= 0) ::close(p.fd);
+  packs.clear();
+  std::string root = store::dir() + "/maps";
+  auto consider = [&](const std::string &path, const std::string &name) {
+    if (packs.size() >= 4) return;
+    if (!endsWithPm(path)) return;
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    Pack pk;
+    pk.name = name;
+    pk.path = path;
+    pk.fd = fd;
+    pk.pm.name = name;
+    pk.pm.read = [fd](uint64_t off, uint32_t len, uint8_t *dst) { return ::pread(fd, dst, len, (off_t)off) == (ssize_t)len; };
+    pk.ok = pk.pm.open();
+    if (!pk.ok) {
+      std::fprintf(stderr, "[maps] %s: %s\n", path.c_str(), pk.pm.error.c_str());
+      ::close(fd);
+      return;
+    }
+    std::fprintf(stderr, "[maps] %s zoom %d-%d\n", name.c_str(), pk.pm.minZoom, pk.pm.maxZoom);
+    packs.push_back(std::move(pk));
+  };
+  // The lambda captures fd by value after open, but the read closure captures the local fd.
+  // Moving Pack moves the std::function which copied fd. Good.
+  DIR *d = opendir(root.c_str());
+  if (!d) return;
+  while (auto *de = readdir(d)) {
+    std::string name = de->d_name;
+    if (name == "." || name == "..") continue;
+    std::string p = root + "/" + name;
+    if (name.size() > 8 && name.substr(name.size() - 8) == ".pmtiles") consider(p, name.substr(0, name.size() - 8));
+    DIR *sub = opendir(p.c_str());
+    if (!sub) continue;
+    std::string nested = p + "/" + name + ".pmtiles";
+    consider(nested, name);
+    closedir(sub);
+  }
+  closedir(d);
+}
+
+static std::string sourceMode() {
+  if (!model.cfg.useCoreScope) return "radio";
+  if (!model.cfg.radioOn) return "corescope";
+  return "both";
+}
+
+static Json settingsJson() {
+  const st::Settings &s = cfg.s;
+  Json o = Json::obj();
+  o["server"] = Json::str(s.server);
+  o["area"] = Json::str(s.area);
+  o["radiusMi"] = Json::integer(s.radiusMi);
+  o["watchRepeater"] = Json::str(s.watchRepeater);
+  o["myNodesText"] = Json::str(s.myNodesText);
+  o["keywords"] = Json::str(s.keywords);
+  o["mentionNames"] = Json::str(s.mentionNames);
+  o["mapStyle"] = Json::str(s.mapStyle);
+  o["showControl"] = Json::boolean(s.showControl);
+  o["alertMyNodes"] = Json::boolean(s.alertMyNodes);
+  o["quietMin"] = Json::integer(s.quietMin);
+  o["silentHours"] = Json::integer(s.silentHours);
+  o["alertNewNodes"] = Json::boolean(s.alertNewNodes);
+  o["mentionMyNodes"] = Json::boolean(s.mentionMyNodes);
+  o["theme"] = Json::str(s.theme);
+  o["radioOn"] = Json::boolean(s.radioOn);
+  o["useCoreScope"] = Json::boolean(s.useCoreScope);
+  o["source"] = Json::str(sourceMode());
+  o["radioPin"] = Json::integer(s.radioPin);
+  o["radioName"] = Json::str(s.radioName);
+  o["chatsToSd"] = Json::boolean(s.chatsToSd);
+  o["phoneMode"] = Json::boolean(s.phoneMode);
+  o["alertSound"] = Json::boolean(s.alertSound);
+  o["demo"] = Json::boolean(s.demo);
+  o["mutedChannels"] = Json::str(s.mutedChannels);
+  o["tz"] = Json::str(cfg.tz);
+  o["listen"] = Json::str(cfg.listen);
+  o["port"] = Json::integer(cfg.port);
+  o["passwordSet"] = Json::boolean(!cfg.password.empty());
+  o["transport"] = Json::str(cfg.transport);
+  o["serialDevice"] = Json::str(cfg.serialDevice);
+  o["radioAddr"] = Json::str(cfg.radioAddr);
+  o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
+  return o;
+}
+
+static void syncMaskFromModel() {
+  uint8_t m = 0;
+  for (int i = 0; i < st::G_COUNT; i++)
+    if (model.groupOn[i]) m |= (uint8_t)(1 << i);
+  cfg.groupMask = m;
+  cfg.s.showControl = model.groupOn[st::G_CONTROL];
+  cfg.myNodes = model.savedMyNodes;
+  cfg.mentions = model.savedMentions;
+  cfg.s = model.cfg;
+}
+
+static void saveAll() {
+  syncMaskFromModel();
+  store::save(cfg);
+}
+
+static void fillDemoKeys() {
+  if (!model.cfg.demo || !model.myKeys.empty()) return;
+  int n = 0;
+  for (auto &node : model.nodes) {
+    if (node.role == st::ROLE_REPEATER && n < 3) {
+      model.myKeys.push_back(node.key.str());
+      n++;
+    }
+  }
+}
+
+static void refreshCards() {
+  model.resolveMyNodes();
+  fillDemoKeys();
+  if (model.cfg.demo && !model.cfg.radioOnly()) demo.myCards(model, wallMs());
+  else if (model.cfg.radioOnly()) st::radioOnlyCards(model);
+  else if (!model.myKeys.empty()) corescope::requestHealth(model.myKeys);
+}
+
+// Frames from the fake radio are delivered on the main loop, not inside write(). The companion
+// queues several commands from connected(); if the reply is handled before those queues run, it
+// marks itself ready and never asks for channels.
+static void pumpFake() {
+  std::vector<uint8_t> f;
+  int guard = 0;
+  while (usingFake && fake.take(f) && guard++ < 400) radio.frame(f.data(), f.size());
+}
+
+static void radioWrite(const std::vector<uint8_t> &f) {
+  if (usingFake) fake.write(f);
+  else if (usingSerial) seriallink::write(f);
+  else if (usingBle) blelink::write(f);
+}
+
+static void onLink(bool up, const std::string &msg) {
+  linkMsg = msg;
+  if (usingFake) return;
+  if (up && !linkUp) {
+    radio.connected();
+    linkUp = true;
+  } else if (!up && linkUp) {
+    radio.disconnected();
+    linkUp = false;
+  } else if (!up && radio.state != st::R_OFF) {
+    radio.setState(up ? st::R_CONNECTING : (usingBle || usingSerial ? st::R_SCANNING : st::R_OFF), msg);
+  }
+  if (!msg.empty() && !up) radio.setState(radio.state == st::R_OFF ? st::R_OFF : st::R_SCANNING, msg);
+}
+
+static void applyRadioLink() {
+  if (cfg.s.demo || !cfg.s.radioOn) {
+    usingSerial = usingBle = false;
+    seriallink::configure(false, "");
+    blelink::configure(false, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
+    if (cfg.s.demo) {
+      usingFake = true;
+      transportLabel = "fake";
+      if (!fakeUp) {
+        fake.arm([] { return wallMs(); });
+        radio.connected();
+        fakeUp = true;
+        pumpFake();
+        linkUp = true;
+        linkMsg = "Fake radio (demo)";
+      }
+    } else {
+      usingFake = false;
+      fakeUp = false;
+      transportLabel = "off";
+      if (linkUp || radio.state != st::R_OFF) {
+        radio.disconnected();
+        radio.setState(st::R_OFF, "Radio off");
+        linkUp = false;
+      }
+      linkMsg = "Radio off";
+    }
+    return;
+  }
+  if (fakeUp) {
+    fakeUp = false;
+    usingFake = false;
+    radio.disconnected();
+    linkUp = false;
+  }
+  usingFake = false;
+  std::string mode = cfg.transport;
+  bool serial = mode == "serial";
+  bool ble = mode == "ble";
+  if (mode == "auto" || mode.empty()) {
+    auto found = seriallink::candidates(cfg.serialDevice);
+    if (!found.empty()) {
+      serial = true;
+      if (cfg.serialDevice.empty()) cfg.serialDevice = found[0];
+    } else ble = true;
+  }
+  usingSerial = serial;
+  usingBle = ble && !serial;
+  transportLabel = usingSerial ? "serial" : usingBle ? "ble" : "off";
+  if (usingSerial) {
+    blelink::configure(false, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
+    std::string dev = cfg.serialDevice.empty() ? "/dev/ttyACM0" : cfg.serialDevice;
+    cfg.serialDevice = dev;
+    seriallink::configure(true, dev);
+    radio.setState(st::R_CONNECTING, "Opening " + dev + "...");
+  } else if (usingBle) {
+    seriallink::configure(false, "");
+    blelink::configure(true, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
+    radio.setState(st::R_SCANNING, "Looking for your MeshCore radio...");
+  }
+}
+
+static void pushCorescope() {
+  corescope::configure({model.cfg.useCoreScope, model.cfg.demo, model.cfg.server, model.cfg.area});
+}
+
+static void enterDemo() {
+  model.feed.clear();
+  model.messages.clear();
+  demo.seed(model, wallMs());
+  demo.channels(model, wallMs());
+  demoSeeded = true;
+  nodeRev++;
+  refreshCards();
+}
+
+static void applyAll(bool first) {
+  if (cfg.s.radioOnly()) cfg.s.radioOn = true;
+  bool wasDemo = model.cfg.demo;
+  bool wasRO = model.cfg.radioOnly();
+  model.cfg = cfg.s;
+  model.savedMyNodes = cfg.myNodes;
+  model.savedMentions = cfg.mentions;
+  for (int i = 0; i < st::G_COUNT; i++) model.groupOn[i] = (cfg.groupMask & (1 << i)) != 0;
+  model.groupOn[st::G_CONTROL] = cfg.s.showControl;
+  if (!cfg.tz.empty()) {
+    setenv("TZ", cfg.tz.c_str(), 1);
+    tzset();
+  }
+  model.areaLabel = cfg.s.area;
+  radio.leaveForPhone = cfg.s.phoneMode;
+  if (cfg.s.demo && (!wasDemo || first)) enterDemo();
+  else if (!cfg.s.demo && wasDemo && !first) {
+    st::clearForSourceSwitch(model);
+    demoSeeded = false;
+    nodeRev++;
+  }
+  if (!cfg.s.demo && !first && cfg.s.radioOnly() != wasRO) {
+    st::clearForSourceSwitch(model);
+    nodeRev++;
+    if (cfg.s.radioOnly()) st::bridgeContacts(model, radio, true);
+  }
+  model.resolveMyNodes();
+  fillDemoKeys();
+  pushCorescope();
+  applyRadioLink();
+  if (!first) {
+    refreshCards();
+    saveAll();
+  }
+}
+
+static const char *connName() {
+  if (model.cfg.demo) return "demo";
+  if (model.cfg.radioOnly()) return linkUp ? "live" : "wait";
+  if (csConn == st::CONN_LIVE) return "live";
+  if (csConn == st::CONN_ERR) return "err";
+  if (csConn == st::CONN_DEMO) return "demo";
+  return "wait";
+}
+
+static std::string connMessage() {
+  if (model.cfg.demo) return "Demo mode: fake network traffic and a fake companion radio";
+  if (model.cfg.radioOnly()) return linkMsg.empty() ? "Radio only: CoreScope is off" : linkMsg;
+  return csMsg;
+}
+
+static Json latlon(double la, double lo) {
+  Json a = Json::arr();
+  a.push(Json::num(la));
+  a.push(Json::num(lo));
+  return a;
+}
+
+static Json radioJson() {
+  Json o = Json::obj();
+  o["state"] = Json::str(st::radioStateName(radio.state));
+  o["status"] = Json::str(radio.status);
+  o["devName"] = Json::str(radio.devName.empty() ? (usingFake ? "Heltec-V4" : "") : radio.devName);
+  o["selfName"] = Json::str(radio.selfName);
+  o["selfKey"] = Json::str(radio.selfKey);
+  o["fw"] = Json::str(radio.fwVersion);
+  o["model"] = Json::str(radio.model);
+  o["battMv"] = Json::integer(radio.battMv);
+  o["freq"] = Json::num(radio.freqMHz);
+  o["bw"] = Json::num(radio.bwKHz);
+  o["sf"] = Json::integer(radio.sf);
+  o["cr"] = Json::integer(radio.cr);
+  o["txPower"] = Json::integer(radio.txPower);
+  o["maxTx"] = Json::integer(radio.maxTxPower);
+  o["hasLoc"] = Json::boolean(radio.hasSelfLoc);
+  o["lat"] = Json::num(radio.selfLat);
+  o["lon"] = Json::num(radio.selfLon);
+  o["unread"] = Json::integer(radio.unreadTotal());
+  o["fwCode"] = Json::integer(radio.fwCode);
+  o["transport"] = Json::str(transportLabel);
+  o["link"] = Json::str(linkMsg);
+  Json contacts = Json::arr();
+  for (auto &c : radio.contacts) {
+    Json e = Json::obj();
+    e["key"] = Json::str(c.key.str());
+    e["name"] = Json::str(c.name.str());
+    e["type"] = Json::integer(c.type);
+    e["fav"] = Json::boolean(c.fav());
+    e["pathLen"] = Json::integer(c.pathLen);
+    e["hasLoc"] = Json::boolean(c.hasLoc);
+    e["lat"] = Json::num(c.lat);
+    e["lon"] = Json::num(c.lon);
+    e["last"] = Json::integer(c.lastAdvert);
+    contacts.push(std::move(e));
+  }
+  o["contacts"] = std::move(contacts);
+  Json chans = Json::arr();
+  for (auto &c : radio.channels) {
+    Json e = Json::obj();
+    e["idx"] = Json::integer(c.idx);
+    e["name"] = Json::str(c.name);
+    e["kind"] = Json::integer((int)c.kind);
+    e["share"] = Json::str(c.shareLink());
+    chans.push(std::move(e));
+  }
+  o["channels"] = std::move(chans);
+  Json convs = Json::arr();
+  for (auto &c : radio.convs) {
+    Json e = Json::obj();
+    e["id"] = Json::str(c.id);
+    e["title"] = Json::str(c.title);
+    e["channel"] = Json::boolean(c.isChannel);
+    e["key"] = Json::str(c.key);
+    e["unread"] = Json::integer(c.unread);
+    e["last"] = Json::integer(c.lastTs);
+    Json msgs = Json::arr();
+    for (auto &m : c.msgs) {
+      Json mm = Json::obj();
+      mm["who"] = Json::str(m.who);
+      mm["text"] = Json::str(m.text);
+      mm["ts"] = Json::integer(m.ts);
+      mm["mine"] = Json::boolean(m.mine);
+      mm["status"] = Json::integer((int)m.status);
+      mm["hops"] = Json::integer(m.hops);
+      mm["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+      mm["heard"] = Json::integer((int)m.heard.size());
+      msgs.push(std::move(mm));
+    }
+    e["msgs"] = std::move(msgs);
+    convs.push(std::move(e));
+  }
+  o["convs"] = std::move(convs);
+  Json tr = Json::obj();
+  tr["waiting"] = Json::boolean(radio.trace.waiting);
+  tr["done"] = Json::boolean(radio.trace.done);
+  tr["failed"] = Json::boolean(radio.trace.failed);
+  tr["note"] = Json::str(radio.trace.note);
+  tr["target"] = Json::str(radio.trace.target);
+  tr["viaSaved"] = Json::boolean(radio.trace.viaSaved);
+  tr["heardHops"] = Json::integer(radio.trace.heardHops);
+  Json route = Json::arr();
+  for (auto &h : radio.trace.route) route.push(Json::str(h));
+  tr["route"] = std::move(route);
+  Json sn = Json::arr();
+  for (float s : radio.trace.snrs) sn.push(Json::num(s));
+  tr["snrs"] = std::move(sn);
+  o["trace"] = std::move(tr);
+  Json disc = Json::obj();
+  disc["running"] = Json::boolean(radio.discovery.running);
+  disc["done"] = Json::boolean(radio.discovery.done);
+  disc["failed"] = Json::boolean(radio.discovery.failed);
+  disc["note"] = Json::str(radio.discovery.note);
+  Json found = Json::arr();
+  for (auto &n : radio.discovery.found) {
+    Json e = Json::obj();
+    e["key"] = Json::str(n.key);
+    e["type"] = Json::integer(n.type);
+    e["they"] = Json::num(n.theyHear);
+    e["we"] = Json::num(n.weHear);
+    e["rssi"] = Json::integer(n.rssi);
+    found.push(std::move(e));
+  }
+  disc["found"] = std::move(found);
+  o["discovery"] = std::move(disc);
+  Json path = Json::obj();
+  path["key"] = Json::str(radio.pathDisc.key);
+  path["waiting"] = Json::boolean(radio.pathDisc.waiting);
+  path["done"] = Json::boolean(radio.pathDisc.done);
+  path["failed"] = Json::boolean(radio.pathDisc.failed);
+  path["note"] = Json::str(radio.pathDisc.note);
+  Json out = Json::arr(), back = Json::arr();
+  for (auto &h : radio.pathDisc.out) out.push(Json::str(h));
+  for (auto &h : radio.pathDisc.back) back.push(Json::str(h));
+  path["out"] = std::move(out);
+  path["back"] = std::move(back);
+  o["path"] = std::move(path);
+  Json remote = Json::obj();
+  for (auto &kv : radio.remote) {
+    Json e = Json::obj();
+    e["loggedIn"] = Json::boolean(kv.second.loggedIn);
+    e["admin"] = Json::boolean(kv.second.isAdmin);
+    e["loginFailed"] = Json::boolean(kv.second.loginFailed);
+    e["hasStats"] = Json::boolean(kv.second.hasStats);
+    e["battMv"] = Json::integer(kv.second.battMv);
+    e["noise"] = Json::integer(kv.second.noiseFloor);
+    e["uptime"] = Json::integer(kv.second.upSecs);
+    e["recv"] = Json::integer(kv.second.recv);
+    e["sent"] = Json::integer(kv.second.sent);
+    e["lastSnr"] = Json::num(kv.second.lastSnr);
+    Json neigh = Json::arr();
+    for (auto &n : kv.second.neigh) {
+      Json x = Json::obj();
+      x["prefix"] = Json::str(n.prefix);
+      x["ago"] = Json::integer(n.secsAgo);
+      x["snr"] = Json::num(n.snr);
+      std::string nm = radio.nameForHop(n.prefix);
+      x["name"] = Json::str(nm);
+      neigh.push(std::move(x));
+    }
+    e["neigh"] = std::move(neigh);
+    Json cli = Json::arr();
+    for (auto &line : kv.second.cli) cli.push(Json::str(line));
+    e["cli"] = std::move(cli);
+    remote[kv.first] = std::move(e);
+  }
+  o["remote"] = std::move(remote);
+  Json stj = Json::obj();
+  stj["battMv"] = Json::integer(radio.stats.battMv);
+  stj["uptime"] = Json::integer(radio.stats.upSecs);
+  stj["noise"] = Json::integer(radio.stats.noiseFloor);
+  stj["lastRssi"] = Json::integer(radio.stats.lastRssi);
+  stj["lastSnr"] = Json::num(radio.stats.lastSnr);
+  stj["recv"] = Json::integer(radio.stats.recv);
+  stj["sent"] = Json::integer(radio.stats.sent);
+  stj["txAir"] = Json::integer(radio.stats.txAirSecs);
+  stj["rxAir"] = Json::integer(radio.stats.rxAirSecs);
+  o["stats"] = std::move(stj);
+  return o;
+}
+
+static std::string buildState() {
+  Json o = Json::obj();
+  o["t"] = Json::str("state");
+  o["v"] = Json::str("3.1.4-pi");
+  o["now"] = Json::integer(wallMs());
+  o["conn"] = Json::str(connName());
+  o["connMsg"] = Json::str(connMessage());
+  o["source"] = Json::str(sourceMode());
+  o["ppm"] = Json::integer(model.pktPerMin(wallMs()));
+  o["nodesKnown"] = Json::integer((int)model.nodes.size());
+  o["center"] = latlon(model.center.lat, model.center.lon);
+  o["area"] = Json::str(model.areaLabel.empty() ? model.cfg.area : model.areaLabel);
+  o["radiusMi"] = Json::integer(model.cfg.radiusMi);
+  o["settings"] = settingsJson();
+  Json groups = Json::arr();
+  for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
+  o["groups"] = std::move(groups);
+  Json feed = Json::arr();
+  for (auto &r : model.feed) {
+    Json e = Json::obj();
+    e["ts"] = Json::integer(r.ts);
+    e["group"] = Json::str(st::groupName(r.group));
+    char col[16];
+    std::snprintf(col, sizeof col, "#%06X", st::groupColor(r.group));
+    e["color"] = Json::str(col);
+    e["label"] = Json::str(r.label);
+    e["who"] = Json::str(r.who);
+    e["txt"] = Json::str(r.txt);
+    e["obs"] = Json::str(r.obs);
+    e["hops"] = Json::integer(r.hops);
+    e["snr"] = r.hasSnr ? Json::num(r.snr) : Json::nul();
+    e["mine"] = Json::boolean(r.mine);
+    e["sender"] = Json::str(r.senderKey);
+    Json pts = Json::arr();
+    for (auto &p : r.pts) pts.push(latlon(p.lat, p.lon));
+    e["pts"] = std::move(pts);
+    feed.push(std::move(e));
+  }
+  o["feed"] = std::move(feed);
+  Json ch = Json::arr();
+  for (auto &c : model.channels) {
+    Json e = Json::obj();
+    e["hash"] = Json::str(c.hash);
+    e["name"] = Json::str(c.name);
+    e["last"] = Json::str(c.last);
+    e["who"] = Json::str(c.who);
+    e["count"] = Json::integer(c.count);
+    e["ts"] = Json::integer(c.ts);
+    e["unread"] = Json::integer(c.unread);
+    ch.push(std::move(e));
+  }
+  o["channels"] = std::move(ch);
+  Json hist = Json::obj();
+  for (auto &kv : model.messages) {
+    Json arr = Json::arr();
+    for (auto &m : kv.second) {
+      Json e = Json::obj();
+      e["id"] = Json::str(m.id);
+      e["who"] = Json::str(m.who);
+      e["text"] = Json::str(m.text);
+      e["ts"] = Json::integer(m.ts);
+      e["hops"] = Json::integer(m.hops);
+      e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+      e["rep"] = Json::integer(m.rep);
+      arr.push(std::move(e));
+    }
+    hist[kv.first] = std::move(arr);
+  }
+  o["histories"] = std::move(hist);
+  Json alerts = Json::arr();
+  for (auto &a : model.alerts) {
+    Json e = Json::obj();
+    e["kind"] = Json::integer((int)a.kind);
+    e["title"] = Json::str(a.title);
+    e["body"] = Json::str(a.body);
+    e["channel"] = Json::str(a.channel);
+    e["key"] = Json::str(a.key);
+    e["ts"] = Json::integer(a.ts);
+    e["hasLoc"] = Json::boolean(a.hasLoc);
+    e["lat"] = Json::num(a.lat);
+    e["lon"] = Json::num(a.lon);
+    alerts.push(std::move(e));
+    if (alerts.a.size() >= 20) break;
+  }
+  o["alerts"] = std::move(alerts);
+  Json cards = Json::arr();
+  for (auto &c : model.myCards) {
+    Json e = Json::obj();
+    e["key"] = Json::str(c.key);
+    e["name"] = Json::str(c.name);
+    e["role"] = Json::str(st::roleName(c.role));
+    e["last"] = Json::integer(c.last);
+    e["snr"] = c.hasSnr ? Json::num(c.avgSnr) : Json::nul();
+    e["today"] = Json::integer(c.today);
+    e["observers"] = Json::integer(c.observers);
+    e["status"] = Json::integer(c.status);
+    e["hasLoc"] = Json::boolean(c.hasLoc);
+    e["lat"] = Json::num(c.lat);
+    e["lon"] = Json::num(c.lon);
+    cards.push(std::move(e));
+  }
+  o["myNodes"] = std::move(cards);
+  Json saved = Json::arr();
+  for (auto &n : model.savedMyNodes) {
+    Json e = Json::obj();
+    e["key"] = Json::str(n.first);
+    e["name"] = Json::str(n.second);
+    saved.push(std::move(e));
+  }
+  o["savedNodes"] = std::move(saved);
+  Json obs = Json::arr();
+  for (auto &ob : model.observers) {
+    Json e = Json::obj();
+    e["id"] = Json::str(ob.id);
+    e["name"] = Json::str(ob.name);
+    e["iata"] = Json::str(ob.iata);
+    e["hasLoc"] = Json::boolean(ob.hasLoc);
+    e["lat"] = Json::num(ob.lat);
+    e["lon"] = Json::num(ob.lon);
+    e["pkh"] = Json::integer(ob.pkh);
+    obs.push(std::move(e));
+  }
+  o["observers"] = std::move(obs);
+  o["radio"] = radioJson();
+  time_t sec = (time_t)(wallMs() / 1000);
+  std::tm g{};
+  localtime_r(&sec, &g);
+  char clk[16];
+  std::snprintf(clk, sizeof clk, "%02d:%02d:%02d", g.tm_hour, g.tm_min, g.tm_sec);
+  o["clock"] = Json::str(clk);
+  Json maps = Json::arr();
+  for (auto &p : packs)
+    if (p.ok) maps.push(Json::str(p.name));
+  o["maps"] = std::move(maps);
+  Json ts = Json::arr();
+  for (auto &t : toasts) {
+    Json e = Json::obj();
+    e["text"] = Json::str(t.text);
+    e["ok"] = Json::boolean(t.ok);
+    e["ts"] = Json::integer(t.ts);
+    ts.push(std::move(e));
+  }
+  o["toasts"] = std::move(ts);
+  o["nodeRev"] = Json::integer((long long)nodeRev);
+  return o.dump();
+}
+
+static std::string buildNodes() {
+  Json o = Json::obj();
+  o["t"] = Json::str("nodes");
+  o["rev"] = Json::integer((long long)nodeRev);
+  Json arr = Json::arr();
+  int n = 0;
+  for (auto &node : model.nodes) {
+    if (!node.hasLoc) continue;
+    if (++n > 8000) break;
+    Json e = Json::arr();
+    e.push(Json::str(node.key.str()));
+    e.push(Json::str(node.name.str()));
+    e.push(Json::str(st::roleName(node.role)));
+    e.push(Json::num(node.lat));
+    e.push(Json::num(node.lon));
+    arr.push(std::move(e));
+  }
+  o["nodes"] = std::move(arr);
+  return o.dump();
+}
+
+static void publish(bool nodesToo) {
+  std::string st = buildState();
+  std::string nd;
+  if (nodesToo || publishedNodes != nodeRev) nd = buildNodes();
+  {
+    std::lock_guard<std::mutex> g(pubMu);
+    pubState = st;
+    if (!nd.empty()) {
+      pubNodes = nd;
+      publishedNodes = nodeRev;
+    }
+  }
+  server.broadcast(st);
+  if (!nd.empty()) server.broadcast(nd);
+}
+
+static int groupIndex(std::string n) {
+  for (char &c : n)
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+  for (int i = 0; i < st::G_COUNT; i++)
+    if (n == st::groupName((st::Group)i)) return i;
+  return -1;
+}
+
+static void setSource(const std::string &mode) {
+  bool was = model.cfg.radioOnly();
+  cfg.s.useCoreScope = mode != "radio";
+  cfg.s.radioOn = mode != "corescope";
+  if (cfg.s.radioOnly()) cfg.s.radioOn = true;
+  model.cfg.useCoreScope = cfg.s.useCoreScope;
+  model.cfg.radioOn = cfg.s.radioOn;
+  if (!model.cfg.demo && model.cfg.radioOnly() != was) {
+    st::clearForSourceSwitch(model);
+    nodeRev++;
+    if (model.cfg.radioOnly()) {
+      st::bridgeContacts(model, radio, true);
+      if (radio.state == st::R_READY) model.markDirectoryReady();
+    }
+  }
+  pushCorescope();
+  applyRadioLink();
+  refreshCards();
+  saveAll();
+  toast(true, mode == "radio" ? "Radio only. CoreScope is off." : mode == "corescope" ? "CoreScope only. Radio is off." : "CoreScope and your radio.");
+}
+
+static bool hexTo16(const std::string &hex, uint8_t out[16]) {
+  if (hex.size() < 32) return false;
+  for (int i = 0; i < 16; i++) {
+    char b[3] = {hex[i * 2], hex[i * 2 + 1], 0};
+    out[i] = (uint8_t)std::strtol(b, nullptr, 16);
+  }
+  return true;
+}
+
+static void handleCmd(const Json &j) {
+  std::string op = j.strv("op");
+  if (op == "source") {
+    setSource(j.strv("mode", "both"));
+    return;
+  }
+  if (op == "settings") {
+    const Json *s = j.find("settings");
+    const Json &p = s && s->isObj() ? *s : j;
+    auto str = [&](const char *k, std::string &dst) {
+      if (p.find(k)) dst = p.strv(k);
+    };
+    auto boolean = [&](const char *k, bool &dst) {
+      if (p.find(k)) dst = p.boolv(k, dst);
+    };
+    auto integer = [&](const char *k, int &dst) {
+      if (p.find(k)) dst = p.intv(k, dst);
+    };
+    str("server", cfg.s.server);
+    str("area", cfg.s.area);
+    integer("radiusMi", cfg.s.radiusMi);
+    str("watchRepeater", cfg.s.watchRepeater);
+    str("myNodesText", cfg.s.myNodesText);
+    str("keywords", cfg.s.keywords);
+    str("mentionNames", cfg.s.mentionNames);
+    str("mapStyle", cfg.s.mapStyle);
+    boolean("showControl", cfg.s.showControl);
+    boolean("alertMyNodes", cfg.s.alertMyNodes);
+    integer("quietMin", cfg.s.quietMin);
+    integer("silentHours", cfg.s.silentHours);
+    boolean("alertNewNodes", cfg.s.alertNewNodes);
+    boolean("mentionMyNodes", cfg.s.mentionMyNodes);
+    str("theme", cfg.s.theme);
+    boolean("chatsToSd", cfg.s.chatsToSd);
+    boolean("phoneMode", cfg.s.phoneMode);
+    boolean("alertSound", cfg.s.alertSound);
+    boolean("demo", cfg.s.demo);
+    str("mutedChannels", cfg.s.mutedChannels);
+    str("tz", cfg.tz);
+    str("radioName", cfg.s.radioName);
+    str("transport", cfg.transport);
+    if (p.find("serialDevice")) cfg.serialDevice = p.strv("serialDevice");
+    if (p.find("listen")) cfg.listen = p.strv("listen", cfg.listen);
+    if (p.find("port")) cfg.port = p.intv("port", cfg.port);
+    if (p.find("radioPin")) cfg.s.radioPin = p.intv("radioPin", cfg.s.radioPin);
+    if (p.find("password")) {
+      cfg.password = p.strv("password");
+      std::lock_guard<std::mutex> g(sessMu);
+      sessions.clear();
+    }
+    if (p.boolv("clearPassword", false)) {
+      cfg.password.clear();
+      std::lock_guard<std::mutex> g(sessMu);
+      sessions.clear();
+    }
+    if (p.find("source")) {
+      std::string mode = p.strv("source");
+      cfg.s.useCoreScope = mode != "radio";
+      cfg.s.radioOn = mode != "corescope";
+    }
+    if (cfg.port < 1 || cfg.port > 65535) cfg.port = 8787;
+    if (cfg.listen.empty()) cfg.listen = "0.0.0.0";
+    while (!cfg.s.server.empty() && cfg.s.server.back() == '/') cfg.s.server.pop_back();
+    applyAll(false);
+    toast(true, "Settings saved");
+    return;
+  }
+  if (op == "filter") {
+    int g = j.find("group") && j.find("group")->isNum() ? j.intv("group", -1) : groupIndex(j.strv("group"));
+    if (g >= 0 && g < st::G_COUNT) {
+      model.groupOn[g] = j.boolv("on", true);
+      if (g == st::G_CONTROL) model.cfg.showControl = model.groupOn[g];
+      saveAll();
+    }
+    return;
+  }
+  if (op == "mynode") {
+    model.setMyNode(j.strv("key"), j.strv("name"), j.boolv("on", true));
+    refreshCards();
+    return;
+  }
+  if (op == "mention") {
+    model.setMention(j.strv("key"), j.strv("name"), j.boolv("on", true));
+    return;
+  }
+  if (op == "mute") {
+    model.setMuted(j.strv("channel"), j.boolv("on", true));
+    cfg.s.mutedChannels = model.cfg.mutedChannels;
+    saveAll();
+    return;
+  }
+  if (op == "history") {
+    std::string name = j.strv("channel");
+    if (model.cfg.demo || model.cfg.radioOnly()) demo.history(model, name, wallMs());
+    else corescope::requestHistory(name, j.strv("hash"));
+    return;
+  }
+  if (op == "search") {
+    if (!model.cfg.demo && model.cfg.useCoreScope) corescope::requestSearch(j.strv("q"));
+    return;
+  }
+  if (op == "testalert") {
+    model.testAlert();
+    return;
+  }
+  if (op == "pin") {
+    cfg.s.radioPin = j.intv("pin", cfg.s.radioPin);
+    model.cfg.radioPin = cfg.s.radioPin;
+    saveAll();
+    if (usingBle) blelink::configure(true, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
+    radio.setPin((uint32_t)cfg.s.radioPin);
+    toast(true, "PIN saved");
+    return;
+  }
+  if (op == "forget") {
+    cfg.radioAddr.clear();
+    saveAll();
+    blelink::forget();
+    toast(true, "Forgot the paired radio");
+    return;
+  }
+  if (op == "transport") {
+    cfg.transport = j.strv("mode", cfg.transport);
+    if (j.find("device")) cfg.serialDevice = j.strv("device");
+    applyRadioLink();
+    saveAll();
+    return;
+  }
+  if (op == "send") {
+    if (!radio.sendText(j.strv("conv"), j.strv("text"))) toast(false, "Couldn't send that");
+    return;
+  }
+  if (op == "markread") {
+    radio.markRead(j.strv("conv"));
+    return;
+  }
+  if (op == "advert") {
+    radio.sendAdvert(j.boolv("flood", true));
+    return;
+  }
+  if (op == "sync") {
+    radio.syncNow();
+    return;
+  }
+  if (op == "trace") {
+    if (!radio.traceRoute(j.strv("key"))) toast(false, "Can't trace that contact");
+    return;
+  }
+  if (op == "discover") {
+    if (!radio.discover()) toast(false, "Can't ask who hears you right now");
+    return;
+  }
+  if (op == "path") {
+    if (!radio.discoverPath(j.strv("key"))) toast(false, "Can't look for a route to that contact");
+    return;
+  }
+  if (op == "login") {
+    radio.login(j.strv("key"), j.strv("password"));
+    return;
+  }
+  if (op == "statusreq") {
+    radio.requestStatus(j.strv("key"));
+    return;
+  }
+  if (op == "neigh") {
+    radio.requestNeighbours(j.strv("key"));
+    return;
+  }
+  if (op == "cli") {
+    radio.sendCli(j.strv("key"), j.strv("cmd"));
+    return;
+  }
+  if (op == "fav") {
+    radio.setFavorite(j.strv("key"), j.boolv("on", true));
+    return;
+  }
+  if (op == "remove") {
+    radio.removeContact(j.strv("key"));
+    return;
+  }
+  if (op == "resetpath") {
+    radio.resetPath(j.strv("key"));
+    return;
+  }
+  if (op == "stats") {
+    radio.requestStats();
+    return;
+  }
+  if (op == "setname") {
+    radio.setName(j.strv("name"));
+    return;
+  }
+  if (op == "txpower") {
+    radio.setTxPower(j.intv("dbm", radio.txPower));
+    return;
+  }
+  if (op == "setradio") {
+    radio.setRadio(j.numv("freq", radio.freqMHz), j.numv("bw", radio.bwKHz), j.intv("sf", radio.sf), j.intv("cr", radio.cr));
+    return;
+  }
+  if (op == "location") {
+    radio.setLocation(j.boolv("share", true), j.numv("lat", 0), j.numv("lon", 0));
+    return;
+  }
+  if (op == "reboot") {
+    radio.reboot();
+    return;
+  }
+  if (op == "channel") {
+    std::string action = j.strv("action");
+    if (action == "hashtag") radio.addHashtagChannel(j.strv("name"));
+    else if (action == "public") radio.addPublicChannel();
+    else if (action == "private") {
+      uint8_t sec[16];
+      if (hexTo16(j.strv("secret"), sec)) radio.addPrivateChannel(j.strv("name"), sec, false);
+      else radio.createPrivateChannel(j.strv("name"));
+    } else if (action == "remove") radio.removeChannel(j.intv("idx", -1));
+    else if (action == "rename") radio.renameChannel(j.intv("idx", -1), j.strv("name"));
+    return;
+  }
+}
+
+static void restoreChats() {
+  static std::string done;
+  if (radio.state != st::R_READY || radio.selfKey.empty() || done == radio.selfKey) return;
+  done = radio.selfKey;
+  auto lines = st::chatParseAll(store::readFile(store::chatPath(radio.selfKey)));
+  int n = 0;
+  for (auto &l : lines) {
+    st::RMsg m;
+    m.who = l.who;
+    m.text = l.text;
+    m.ts = l.ts;
+    m.mine = l.mine;
+    m.hops = l.hops;
+    m.hasSnr = l.hasSnr;
+    m.snr = l.snr;
+    if (m.mine) m.status = st::MS_SENT;
+    radio.restoreMsg(l.isChannel, l.chanName, l.dmKey, m);
+    n++;
+  }
+  if (n) std::fprintf(stderr, "[chats] restored %d lines for %s\n", n, radio.selfKey.substr(0, 8).c_str());
+}
+
+static void takeRadioEvents() {
+  seriallink::Event se;
+  int n = 0;
+  while (usingSerial && seriallink::poll(se) && n++ < 80) {
+    if (se.type == seriallink::Event::FRAME) radio.frame(se.data.data(), se.data.size());
+    else onLink(se.up, se.text);
+  }
+  blelink::Event be;
+  n = 0;
+  while (usingBle && blelink::poll(be) && n++ < 80) {
+    if (be.type == blelink::Event::FRAME) radio.frame(be.data.data(), be.data.size());
+    else if (be.type == blelink::Event::ADDR) {
+      if (be.text != cfg.radioAddr) {
+        cfg.radioAddr = be.text;
+        saveAll();
+      }
+    } else onLink(be.up, be.text);
+  }
+}
+
+static void takeCoreEvents() {
+  corescope::Event e;
+  int n = 0;
+  while (corescope::poll(e) && n++ < 40) {
+    if (e.type == corescope::EV_STATUS) {
+      if (e.conn >= 0) {
+        csConn = e.conn;
+        csMsg = e.status;
+      } else if (model.cfg.radioOnly()) {
+        csMsg = e.status;
+      }
+      continue;
+    }
+    if (model.cfg.demo) continue;
+    if (e.type == corescope::EV_CENTER) {
+      if (e.ok) {
+        model.center = {e.lat, e.lon};
+        if (!e.text.empty()) model.areaLabel = e.text;
+      }
+    } else if (e.type == corescope::EV_OBSERVERS) {
+      if (model.cfg.useCoreScope) model.setObservers(std::move(e.observers));
+    } else if (e.type == corescope::EV_NODES || e.type == corescope::EV_SEARCH) {
+      if (!model.cfg.useCoreScope) continue;
+      for (auto &node : e.nodes)
+        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, node.last);
+      nodeRev++;
+    } else if (e.type == corescope::EV_DIR_DONE) {
+      if (model.cfg.useCoreScope) {
+        model.markDirectoryReady();
+        model.resolveMyNodes();
+        refreshCards();
+        nodeRev++;
+      }
+    } else if (e.type == corescope::EV_PACKET) {
+      if (model.cfg.useCoreScope) model.handlePacket(e.pkt);
+    } else if (e.type == corescope::EV_CHANNELS) {
+      if (model.cfg.useCoreScope) model.setChannels(std::move(e.channels));
+    } else if (e.type == corescope::EV_HISTORY) {
+      if (model.cfg.useCoreScope) model.setHistory(e.text, std::move(e.msgs));
+    } else if (e.type == corescope::EV_HEALTH) {
+      std::vector<st::MyNodeCard> cards;
+      for (auto &h : e.health) {
+        st::MyNodeCard c;
+        c.key = h.key;
+        c.name = h.name.empty() ? h.key.substr(0, 8) : h.name;
+        c.role = st::parseRole(h.role);
+        c.last = h.last;
+        c.hasSnr = h.hasSnr;
+        c.avgSnr = h.snr;
+        c.today = h.today;
+        c.observers = h.observers;
+        c.hasLoc = h.hasLoc;
+        c.lat = h.lat;
+        c.lon = h.lon;
+        cards.push_back(std::move(c));
+      }
+      model.setMyCards(std::move(cards));
+    }
+  }
+}
+
+static bool tileReq(const http::Request &req, http::Response &resp) {
+  if (!startsWith(req.path, "/tiles/")) return false;
+  int z = 0;
+  unsigned x = 0, y = 0;
+  if (std::sscanf(req.path.c_str(), "/tiles/%d/%u/%u", &z, &x, &y) != 3) {
+    resp.status = 404;
+    return true;
+  }
+  for (auto &p : packs) {
+    if (!p.ok) continue;
+    std::vector<uint8_t> tile;
+    std::string mime;
+    if (!p.pm.get(z, x, y, tile, mime)) continue;
+    resp.status = 200;
+    resp.type = mime;
+    resp.body.assign((const char *)tile.data(), tile.size());
+    return true;
+  }
+  resp.status = 404;
+  resp.body.clear();
+  return true;
+}
+
+static bool handleHttp(const http::Request &req, http::Response &resp) {
+  if (req.path == "/ws") {
+    if (!originOk(req) || !authed(req)) {
+      resp.status = 401;
+      resp.body = "unauthorized";
+    }
+    return true;
+  }
+  if (req.path == "/api/login" && req.method == "POST") {
+    if (!originOk(req) || req.hdr("x-meshtop") != "1") {
+      resp.status = 400;
+      resp.body = "missing X-MESHtop";
+      return true;
+    }
+    Json j;
+    if (!Json::parse(req.body, j) || !pwEq(j.strv("password"), cfg.password)) {
+      resp.status = 401;
+      resp.type = "application/json";
+      resp.body = "{\"ok\":false}";
+      return true;
+    }
+    std::string tok = randHex(16);
+    {
+      std::lock_guard<std::mutex> g(sessMu);
+      sessions.push_back(tok);
+      if (sessions.size() > 32) sessions.erase(sessions.begin());
+    }
+    resp.status = 200;
+    resp.type = "application/json";
+    resp.body = "{\"ok\":true}";
+    resp.extra.push_back({"Set-Cookie", "meshtop=" + tok + "; HttpOnly; SameSite=Lax; Path=/"});
+    return true;
+  }
+  if (startsWith(req.path, "/api/") || startsWith(req.path, "/tiles/")) {
+    if (!authed(req)) {
+      resp.status = 401;
+      resp.type = "application/json";
+      resp.body = "{\"error\":\"login\"}";
+      return true;
+    }
+  }
+  if (req.path == "/api/state") {
+    std::lock_guard<std::mutex> g(pubMu);
+    resp.type = "application/json";
+    resp.body = pubState;
+    return true;
+  }
+  if (req.path == "/api/nodes") {
+    std::lock_guard<std::mutex> g(pubMu);
+    resp.type = "application/json";
+    resp.body = pubNodes;
+    return true;
+  }
+  if (tileReq(req, resp)) return true;
+  if (req.path == "/api/cmd" && req.method == "POST") {
+    if (!originOk(req) || req.hdr("x-meshtop") != "1") {
+      resp.status = 400;
+      resp.body = "missing X-MESHtop";
+      return true;
+    }
+    Json j;
+    if (!Json::parse(req.body, j)) {
+      resp.status = 400;
+      resp.body = "bad json";
+      return true;
+    }
+    pushCmd(std::move(j));
+    resp.type = "application/json";
+    resp.body = "{\"ok\":true}";
+    return true;
+  }
+  if (startsWith(req.path, "/maps/")) {
+    std::string name = req.path.substr(6);
+    if (name.find("..") != std::string::npos || name.find('/') != std::string::npos) {
+      resp.status = 400;
+      return true;
+    }
+    for (auto &p : packs)
+      if (p.name + ".pmtiles" == name || p.name == name) {
+        resp.file = p.path;
+        return true;
+      }
+    resp.status = 404;
+    return true;
+  }
+  return false;
+}
+
+static std::string findWeb(const std::string &opt) {
+  if (!opt.empty()) return opt;
+  if (const char *e = std::getenv("MESHTOP_WEB")) return e;
+  char buf[4096];
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+  if (n > 0) {
+    buf[n] = 0;
+    std::string exe(buf);
+    auto slash = exe.rfind('/');
+    std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);
+    for (const char *rel : {"/web", "/../web", "/../share/meshtop/web", "/../../web"}) {
+      std::string p = dir + rel + "/index.html";
+      if (access(p.c_str(), R_OK) == 0) return dir + rel;
+    }
+  }
+  if (access("/usr/share/meshtop/web/index.html", R_OK) == 0) return "/usr/share/meshtop/web";
+  if (access("pi/web/index.html", R_OK) == 0) return "pi/web";
+  return "pi/web";
+}
+
+static std::string defaultData() {
+  const char *h = std::getenv("HOME");
+  if (h && *h) return std::string(h) + "/.local/share/meshtop";
+  return "/tmp/meshtop";
+}
+
+int run(const Options &opt) {
+  std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGINT, [](int) { stopReq = true; });
+  std::signal(SIGTERM, [](int) { stopReq = true; });
+  stopReq = false;
+  std::string data = opt.dataDir.empty() ? defaultData() : opt.dataDir;
+  store::setDir(data);
+  cfg = store::PiCfg();
+  store::load(cfg);
+  if (!opt.listen.empty()) cfg.listen = opt.listen;
+  if (opt.port >= 0) cfg.port = opt.port;
+  if (opt.demo) {
+    cfg.s.demo = true;
+    cfg.s.radioOn = true;
+    cfg.s.useCoreScope = true;
+  }
+  model = st::Model();
+  radio = st::Companion();
+  model.nowMs = [] { return wallMs(); };
+  model.onSaveLists = [] { saveAll(); };
+  model.onAlert = [](const st::Alert &a) { toast(a.kind != st::A_SILENT, a.title); };
+  radio.nowMs = [] { return wallMs(); };
+  radio.clockValid = [] { return wallMs() > 1577836800000LL; };
+  radio.randomBytes = [](uint8_t *p, size_t n) {
+    FILE *f = std::fopen("/dev/urandom", "rb");
+    if (!f || std::fread(p, 1, n, f) != n)
+      for (size_t i = 0; i < n; i++) p[i] = (uint8_t)(i * 17 + 3);
+    if (f) std::fclose(f);
+  };
+  radio.log = [](const std::string &m) { std::fprintf(stderr, "%s\n", m.c_str()); };
+  radio.write = radioWrite;
+  radio.onResult = [](bool ok, const std::string &t) { toast(ok, t); };
+  radio.onStore = [](const st::Conv &c, const st::RMsg &m) {
+    if (!model.cfg.chatsToSd || radio.selfKey.empty()) return;
+    st::ChatLine l;
+    l.isChannel = c.isChannel;
+    l.chanName = c.isChannel ? c.title : "";
+    l.dmKey = c.isChannel ? "" : c.key;
+    l.title = c.title;
+    l.who = m.who;
+    l.text = m.text;
+    l.ts = m.ts;
+    l.mine = m.mine;
+    l.hops = m.hops;
+    l.hasSnr = m.hasSnr;
+    l.snr = m.snr;
+    store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(l));
+  };
+  radio.onHeard = [](const st::HeardPkt &h) {
+    if (model.cfg.radioOnly() && !model.cfg.demo) st::bridgeHeard(model, radio, h);
+  };
+  applyAll(true);
+  loadPacks();
+  if (model.cfg.demo) refreshCards();
+  corescope::start();
+  std::string web = findWeb(opt.webRoot);
+  server.setWebRoot(web);
+  server.setHandler(handleHttp);
+  server.onWebsocket(
+      [](http::WsSend send) {
+        std::string st, nd;
+        {
+          std::lock_guard<std::mutex> g(pubMu);
+          st = pubState;
+          nd = pubNodes;
+        }
+        send(st);
+        send(nd);
+      },
+      [](const std::string &msg) {
+        Json j;
+        if (Json::parse(msg, j)) pushCmd(std::move(j));
+      });
+  runningHost = cfg.listen.empty() ? "0.0.0.0" : cfg.listen;
+  if (!server.start(runningHost, cfg.port)) {
+    std::fprintf(stderr, "couldn't listen on %s:%d\n", runningHost.c_str(), cfg.port);
+    corescope::stop();
+    return 1;
+  }
+  runningPort = server.port();
+  gPort = runningPort;
+  std::fprintf(stderr, "MESHtop pi  listening on http://%s:%d/   data %s   web %s\n", runningHost.c_str(), runningPort, data.c_str(), web.c_str());
+  if (model.cfg.demo) std::fprintf(stderr, "demo mode: fake traffic, fake companion radio, CoreScope is not contacted\n");
+  publish(true);
+  int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0;
+  std::string restoredFor;
+  (void)restoredFor;
+  while (!stopReq) {
+    Json cmd;
+    bool have = false;
+    {
+      std::lock_guard<std::mutex> g(cmdMu);
+      if (!cmds.empty()) {
+        cmd = std::move(cmds.front());
+        cmds.pop_front();
+        have = true;
+      }
+    }
+    if (have) handleCmd(cmd);
+    takeRadioEvents();
+    takeCoreEvents();
+    int64_t now = wallMs();
+    if (usingFake) {
+      fake.tick();
+      pumpFake();
+    }
+    if (model.cfg.demo && !model.cfg.radioOnly() && now >= nextPkt) nextPkt = now + demo.tick(model, now);
+    if (now >= nextRadio) {
+      radio.tick();
+      nextRadio = now + 200;
+      if (model.cfg.radioOnly() && !model.cfg.demo) st::bridgeContacts(model, radio, false);
+      restoreChats();
+    }
+    if (now >= nextSilent) {
+      model.checkSilent();
+      nextSilent = now + 15000;
+    }
+    if (now >= nextCards) {
+      refreshCards();
+      nextCards = now + 45000;
+    }
+    if (now >= nextCh && model.cfg.useCoreScope && !model.cfg.demo) {
+      corescope::requestChannels();
+      nextCh = now + 120000;
+    }
+    if (now >= nextPub) {
+      publish(false);
+      nextPub = now + 400;
+    }
+    pollfd nap{-1, 0, 0};
+    poll(&nap, 0, 20);
+  }
+  server.stop();
+  corescope::stop();
+  seriallink::configure(false, "");
+  blelink::configure(false, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
+  std::fprintf(stderr, "stopped\n");
+  return 0;
+}
+
+}  // namespace app

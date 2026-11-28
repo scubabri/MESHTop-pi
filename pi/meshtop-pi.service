@@ -1,0 +1,17 @@
+[Unit]
+Description=MESHtop Pi desk screen
+After=network-online.target bluetooth.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=meshtop
+Group=meshtop
+SupplementaryGroups=dialout bluetooth
+ExecStart=/usr/bin/meshtop-pi --data /var/lib/meshtop
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
