@@ -16,10 +16,12 @@ A companion talks to one host at a time. Disconnect the phone app before the Pi 
 
 ## Flash the companion
 
-Use [flasher.meshcore.io](https://flasher.meshcore.io) and pick the Heltec V4.
+Use [flasher.meshcore.io](https://flasher.meshcore.io) and pick your Heltec board.
 
-- **USB:** flash **Companion Radio (USB)**. The Pi speaks the serial frame format (`<` length payload from the Pi, `>` length payload from the radio) at the USB CDC port, usually `/dev/ttyACM0` or a name under `/dev/serial/by-id/`.
-- **Bluetooth:** flash **Companion Radio (BLE)**. Note the PIN (default `123456`). The Pi is a BLE central on the Nordic UART service, the same way the phone app is. The radio uses a fixed PIN with MITM, so the phone app has to be disconnected first: a companion accepts one Bluetooth host at a time.
+**Companion USB is the reliable link on a Pi**, including a Pi 5. The Pi 5's onboard Bluetooth has dropped a bonded Heltec with `le-connection-abort-by-local` (HCI 0x3e) after a successful pair. Flash **Companion Radio (USB)**, plug the radio into the Pi, and leave **Radio link** on auto. If a serial device is present, MESHtop switches the setting to serial and does not keep scanning for Bluetooth. The port is usually `/dev/ttyACM0` or a stable name under `/dev/serial/by-id/` (an Espressif USB JTAG device is normal).
+
+- **USB:** flash **Companion Radio (USB)**. The Pi speaks the serial frame format (`<` length payload from the Pi, `>` length payload from the radio).
+- **Bluetooth:** flash **Companion Radio (BLE)** only if you want it. The PIN is the one on the radio's screen. It is often not `123456` (a Heltec in testing showed `370317`). Put that PIN in Settings before the first connection. The Pi is a BLE central on the Nordic UART service, the same way the phone app is, and the phone has to be disconnected first.
 
 You can switch later. Settings → Radio link: **auto** (USB if a serial device is present, otherwise Bluetooth), **serial**, or **ble**. Put the radio's PIN in Settings before the first Bluetooth connection.
 

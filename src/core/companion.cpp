@@ -294,6 +294,14 @@ void Companion::refreshContacts() {
     if (c.kind == K_CONTACTS) return;
   queue({{CMD_GET_CONTACTS}, K_CONTACTS});
 }
+void Companion::requestChannels() {
+  if (state != R_READY && state != R_SYNCING) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_CHANNEL) return;
+  int n = maxChannels > 0 ? maxChannels : 8;
+  if (n > 40) n = 40;
+  for (int i = 0; i < n; i++) queue({{CMD_GET_CHANNEL, (uint8_t)i}, K_CHANNEL, i});
+}
 
 // ---------------------------------------------------------------- conversations
 Conv *Companion::conv(const std::string &id) {
@@ -1026,6 +1034,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
       } else h.text = all;
       break;
     }
+    if (h.channel.empty() && payLen > 0) h.chanPrefix = pay[0];
   } else if (ptype == 0x02 && payLen >= 2) {
     h.srcHash = pay[1];
   }

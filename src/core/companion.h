@@ -132,6 +132,7 @@ struct HeardPkt {
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::string channel, sender, text;  // channel messages your radio can read
+  int chanPrefix = -1;            // group text we can't decrypt: first byte of the channel MAC, or -1
   int srcHash = -1;               // direct messages: the sender's 1-byte hash
 };
 
@@ -296,6 +297,8 @@ class Companion {
   }
   TraceRun trace;
   void refreshContacts();
+  // CMD_GET_CHANNEL for each slot 0..maxChannels-1. Empty slots and errors are not channels.
+  void requestChannels();
 
   // my radio
   void setName(const std::string &name);

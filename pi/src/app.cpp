@@ -338,7 +338,11 @@ static void applyRadioLink() {
     auto found = seriallink::candidates(cfg.serialDevice);
     if (!found.empty()) {
       serial = true;
-      if (cfg.serialDevice.empty()) cfg.serialDevice = found[0];
+      cfg.serialDevice = found[0];
+      // A USB companion is the reliable path on a Pi. Remember it so the next start does not sit on BLE.
+      cfg.transport = "serial";
+      std::fprintf(stderr, "[radio] USB companion at %s; radio link set to serial\n", cfg.serialDevice.c_str());
+      store::save(cfg);
     } else ble = true;
   }
   usingSerial = serial;
@@ -631,34 +635,93 @@ static std::string buildState() {
   }
   o["feed"] = std::move(feed);
   Json ch = Json::arr();
-  for (auto &c : model.channels) {
-    Json e = Json::obj();
-    e["hash"] = Json::str(c.hash);
-    e["name"] = Json::str(c.name);
-    e["last"] = Json::str(c.last);
-    e["who"] = Json::str(c.who);
-    e["count"] = Json::integer(c.count);
-    e["ts"] = Json::integer(c.ts);
-    e["unread"] = Json::integer(c.unread);
-    ch.push(std::move(e));
+  Json hist = Json::obj();
+  // Radio-only: Chatter is the companion's own channels (CMD_GET_CHANNEL), not CoreScope.
+  if (!model.cfg.useCoreScope) {
+    bool slotSeen[40] = {};
+    auto addHist = [&](const std::string &name, const st::Conv *cv) {
+      if (!cv) return;
+      Json arr = Json::arr();
+      for (auto &m : cv->msgs) {
+        Json e = Json::obj();
+        e["who"] = Json::str(m.who);
+        e["text"] = Json::str(m.text);
+        e["ts"] = Json::integer(m.ts);
+        e["hops"] = Json::integer(m.hops);
+        e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+        arr.push(std::move(e));
+      }
+      hist[st::lower(name)] = arr;
+      if (name != st::lower(name)) hist[name] = std::move(arr);
+    };
+    for (auto &c : radio.channels) {
+      if (c.idx >= 0 && c.idx < 40) slotSeen[c.idx] = true;
+      const st::Conv *cv = radio.conv("c:" + std::to_string(c.idx));
+      Json e = Json::obj();
+      e["hash"] = Json::str(c.name);
+      e["name"] = Json::str(c.name);
+      e["idx"] = Json::integer(c.idx);
+      std::string last, who;
+      int64_t ts = 0;
+      int n = 0;
+      if (cv && !cv->msgs.empty()) {
+        auto &m = cv->msgs.back();
+        last = m.text;
+        who = m.who;
+        ts = m.ts;
+        n = (int)cv->msgs.size();
+      }
+      e["last"] = Json::str(last);
+      e["who"] = Json::str(who);
+      e["count"] = Json::integer(n);
+      e["ts"] = Json::integer(ts);
+      e["unread"] = Json::integer(cv ? cv->unread : 0);
+      ch.push(std::move(e));
+      addHist(c.name, cv);
+    }
+    for (auto &cv : radio.convs) {
+      if (!cv.isChannel || (cv.chIdx >= 0 && cv.chIdx < 40 && slotSeen[cv.chIdx])) continue;
+      Json e = Json::obj();
+      e["hash"] = Json::str(cv.title);
+      e["name"] = Json::str(cv.title.empty() ? (cv.chIdx == 0 ? "Public" : "Channel " + std::to_string(cv.chIdx)) : cv.title);
+      e["idx"] = Json::integer(cv.chIdx);
+      e["last"] = Json::str(cv.msgs.empty() ? "" : cv.msgs.back().text);
+      e["who"] = Json::str(cv.msgs.empty() ? "" : cv.msgs.back().who);
+      e["count"] = Json::integer((int)cv.msgs.size());
+      e["ts"] = Json::integer(cv.lastTs);
+      e["unread"] = Json::integer(cv.unread);
+      ch.push(std::move(e));
+      addHist(e.strv("name"), &cv);
+    }
+  } else {
+    for (auto &c : model.channels) {
+      Json e = Json::obj();
+      e["hash"] = Json::str(c.hash);
+      e["name"] = Json::str(c.name);
+      e["last"] = Json::str(c.last);
+      e["who"] = Json::str(c.who);
+      e["count"] = Json::integer(c.count);
+      e["ts"] = Json::integer(c.ts);
+      e["unread"] = Json::integer(c.unread);
+      ch.push(std::move(e));
+    }
+    for (auto &kv : model.messages) {
+      Json arr = Json::arr();
+      for (auto &m : kv.second) {
+        Json e = Json::obj();
+        e["id"] = Json::str(m.id);
+        e["who"] = Json::str(m.who);
+        e["text"] = Json::str(m.text);
+        e["ts"] = Json::integer(m.ts);
+        e["hops"] = Json::integer(m.hops);
+        e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+        e["rep"] = Json::integer(m.rep);
+        arr.push(std::move(e));
+      }
+      hist[kv.first] = std::move(arr);
+    }
   }
   o["channels"] = std::move(ch);
-  Json hist = Json::obj();
-  for (auto &kv : model.messages) {
-    Json arr = Json::arr();
-    for (auto &m : kv.second) {
-      Json e = Json::obj();
-      e["id"] = Json::str(m.id);
-      e["who"] = Json::str(m.who);
-      e["text"] = Json::str(m.text);
-      e["ts"] = Json::integer(m.ts);
-      e["hops"] = Json::integer(m.hops);
-      e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
-      e["rep"] = Json::integer(m.rep);
-      arr.push(std::move(e));
-    }
-    hist[kv.first] = std::move(arr);
-  }
   o["histories"] = std::move(hist);
   Json alerts = Json::arr();
   for (auto &a : model.alerts) {
@@ -907,7 +970,8 @@ static void handleCmd(const Json &j) {
   }
   if (op == "history") {
     std::string name = j.strv("channel");
-    if (model.cfg.demo || model.cfg.radioOnly()) demo.history(model, name, wallMs());
+    if (!model.cfg.useCoreScope) return;  // radio channels are already in the companion's conversations
+    if (model.cfg.demo) demo.history(model, name, wallMs());
     else corescope::requestHistory(name, j.strv("hash"));
     return;
   }
@@ -1360,7 +1424,9 @@ int run(const Options &opt) {
   std::fprintf(stderr, "MESHtop pi  listening on http://%s:%d/   data %s   web %s\n", runningHost.c_str(), runningPort, data.c_str(), web.c_str());
   if (model.cfg.demo) std::fprintf(stderr, "demo mode: fake traffic, fake companion radio, CoreScope is not contacted\n");
   publish(true);
-  int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0;
+  int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0, nextChan = 0;
+  int channelAsks = 0;
+  bool loggedChannels = false;
   std::string restoredFor;
   (void)restoredFor;
   while (!stopReq) {
@@ -1388,6 +1454,30 @@ int run(const Options &opt) {
       nextRadio = now + 200;
       if (model.cfg.radioOnly() && !model.cfg.demo) st::bridgeContacts(model, radio, false);
       restoreChats();
+      if (radio.state != st::R_READY) {
+        channelAsks = 0;
+        loggedChannels = false;
+      } else if (radio.channels.empty() && channelAsks < 4 && now >= nextChan) {
+        std::fprintf(stderr, "[radio] asking for channel slots 0..%d\n", radio.maxChannels > 0 ? radio.maxChannels - 1 : 7);
+        radio.requestChannels();
+        channelAsks++;
+        nextChan = now + 3000;
+      } else if (!radio.channels.empty() && !loggedChannels) {
+        loggedChannels = true;
+        std::fprintf(stderr, "[radio] %d channel%s:", (int)radio.channels.size(), radio.channels.size() == 1 ? "" : "s");
+        for (auto &c : radio.channels) std::fprintf(stderr, " [%d] %s", c.idx, c.name.c_str());
+        std::fprintf(stderr, "\n");
+      }
+      if ((cfg.transport == "auto" || cfg.transport.empty()) && usingBle && !linkUp && !model.cfg.demo) {
+        auto found = seriallink::candidates(cfg.serialDevice);
+        if (!found.empty()) {
+          cfg.serialDevice = found[0];
+          cfg.transport = "serial";
+          std::fprintf(stderr, "[radio] USB companion at %s; leaving Bluetooth\n", cfg.serialDevice.c_str());
+          applyRadioLink();
+          saveAll();
+        }
+      }
     }
     if (now >= nextSilent) {
       model.checkSilent();

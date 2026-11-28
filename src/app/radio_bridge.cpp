@@ -61,6 +61,12 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
     p.sender = h.sender;
     p.text = h.text;
     p.noChatter = true;  // CHATTER is hidden (MESH shows your radio's chats); keyword and @mention alerts still run
+    if (p.text.empty() && p.channel.empty()) {
+      char b[40];
+      if (h.chanPrefix >= 0) std::snprintf(b, sizeof b, "channel (no key) %02x", h.chanPrefix & 0xFF);
+      else std::snprintf(b, sizeof b, "channel (no key)");
+      p.sender = b;
+    }
   } else if (h.type == 2 && h.srcHash >= 0) {
     // a direct message: name the sender when exactly one contact has that 1-byte hash
     char hx[3];

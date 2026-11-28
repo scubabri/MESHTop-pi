@@ -213,6 +213,21 @@ static void testDemoHttp() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   CHECK(after.find("\"source\":\"radio\"") != std::string::npos);
+  Json st;
+  CHECK(Json::parse(after, st));
+  bool sawPublic = false, sawDesk = false, sawMsg = false;
+  if (const Json *chs = st.find("channels"))
+    for (auto &c : chs->a) {
+      if (c.strv("name") == "Public" && c.intv("idx", -1) == 0) sawPublic = true;
+      if (c.strv("name") == "Desk Crew") sawDesk = true;
+    }
+  if (const Json *hist = st.find("histories"))
+    if (const Json *pub = hist->find("public"))
+      for (auto &m : pub->a)
+        if (m.strv("text").find("Good signal") != std::string::npos) sawMsg = true;
+  CHECK(sawPublic);
+  CHECK(sawDesk);
+  CHECK(sawMsg);
   auto n = corescope::counters();
   CHECK(n.connects == 0);
   app::requestStop();
