@@ -64,6 +64,7 @@ bool save(const PiCfg &c) {
   putInt(o, "port", c.port);
   putStr(o, "password", c.password);
   putStr(o, "transport", c.transport);
+  putStr(o, "chatterScope", c.chatterScope);
   putStr(o, "serialDevice", c.serialDevice);
   putStr(o, "radioAddr", c.radioAddr);
   putInt(o, "groupMask", c.groupMask);
@@ -149,6 +150,7 @@ bool load(PiCfg &c) {
   if (j.find("port")) c.port = j.intv("port", c.port);
   if (j.find("password")) c.password = j.strv("password");
   if (j.find("transport")) c.transport = j.strv("transport", c.transport);
+  if (j.find("chatterScope")) c.chatterScope = j.strv("chatterScope", c.chatterScope);
   if (j.find("serialDevice")) c.serialDevice = j.strv("serialDevice");
   if (j.find("radioAddr")) c.radioAddr = j.strv("radioAddr");
   if (j.find("groupMask")) c.groupMask = (uint8_t)j.intv("groupMask", c.groupMask);
@@ -159,6 +161,7 @@ bool load(PiCfg &c) {
   if (c.port < 1 || c.port > 65535) c.port = 8787;
   if (c.listen.empty()) c.listen = "0.0.0.0";
   if (c.transport != "auto" && c.transport != "serial" && c.transport != "ble") c.transport = "auto";
+  if (c.chatterScope != "radio" && c.chatterScope != "area") c.chatterScope = "all";
   if (s.radioOnly()) s.radioOn = true;
   return true;
 }

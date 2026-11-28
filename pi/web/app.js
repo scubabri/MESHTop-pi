@@ -69,8 +69,34 @@ function paintChrome() {
   const src = S.source === "radio" ? "Radio only" : S.source === "corescope" ? "CoreScope only" : "CoreScope + radio";
   $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
   $("#ppm").textContent = (S.ppm || 0) + " pkt/min · " + (S.nodesKnown || 0) + " nodes";
-  $("#clock").textContent = S.clock || "";
+  noteClock(S.clock);
 }
+// The header clock follows the Pi's configured time zone (the server stamps HH:MM:SS).
+// Tick it here so it moves every second even when no new packets arrive, and across tab switches.
+let clockAnchor = null;
+function noteClock(text) {
+  const m = /^(\d{2}):(\d{2}):(\d{2})$/.exec(text || "");
+  if (!m) return;
+  const secs = (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+  const shown = clockAnchor ? clockNowSecs() : null;
+  let drift = shown == null ? 99 : shown - secs;
+  if (drift > 43200) drift -= 86400;
+  if (drift < -43200) drift += 86400;
+  if (shown == null || Math.abs(drift) > 1) clockAnchor = { at: Date.now(), secs };
+  paintClock();
+}
+function clockNowSecs() {
+  const add = Math.floor((Date.now() - clockAnchor.at) / 1000);
+  return (clockAnchor.secs + add) % 86400;
+}
+function paintClock() {
+  const el = $("#clock");
+  if (!el || !clockAnchor) return;
+  const s = clockNowSecs();
+  const p = (n) => String(n).padStart(2, "0");
+  el.textContent = p(Math.floor(s / 3600)) + ":" + p(Math.floor((s % 3600) / 60)) + ":" + p(s % 60);
+}
+setInterval(paintClock, 1000);
 function toast(title, body) {
   const el = document.createElement("div");
   el.className = "toast";
@@ -98,21 +124,33 @@ function render() {
   else if (screen === "settings") renderSettings();
 }
 
+function ensureMap() {
+  if (mapReady || !document.getElementById("map")) return;
+  map = L.map("map", { zoomControl: true });
+  layerStreaks = L.layerGroup().addTo(map);
+  layerNodes = L.layerGroup().addTo(map);
+  layerObs = L.layerGroup().addTo(map);
+  const c = (S && S.center) || [41.88, -87.63];
+  const r = ((S && S.radiusMi) || 30) / 69;
+  map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
+  map.getContainer().dataset.mapAlive = "1";
+  mapReady = true;
+  setTiles();
+  drawNodes();
+  wakeMap();
+}
+// The map stays in the page when another tab is shown. Leaflet measured it at 0×0 while it was
+// display:none, so the tiles stay grey until we tell it the pane has a size again.
+function wakeMap() {
+  if (!map) return;
+  const fix = () => { if (map) map.invalidateSize({ pan: false, animate: false }); };
+  requestAnimationFrame(fix);
+  setTimeout(fix, 50);
+  setTimeout(fix, 250);
+}
+window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
 function renderMap() {
-  const main = $("#main");
-  if (!mapReady) {
-    main.innerHTML = '<div id="map"></div><div class="map-feed card" id="mapfeed"></div>';
-    map = L.map("map", { zoomControl: true });
-    layerStreaks = L.layerGroup().addTo(map);
-    layerNodes = L.layerGroup().addTo(map);
-    layerObs = L.layerGroup().addTo(map);
-    const c = S.center || [41.88, -87.63];
-    const r = (S.radiusMi || 30) / 69;
-    map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
-    mapReady = true;
-    setTiles();
-    drawNodes();
-  }
+  ensureMap();
   setTiles();
   drawStreaks();
   const feed = $("#mapfeed");
@@ -187,13 +225,51 @@ function renderFeed() {
     const idx = names.indexOf(r.group);
     return idx < 0 || !S.groups || S.groups[idx];
   }).map(feedRow).join("") || "<div class='pad muted'>Nothing in the feed yet.</div>";
-  $("#main").innerHTML = "<div class='pad'><h2>Feed</h2><div class='chips row'>" + chips + "</div></div><div class='list'>" + rows + "</div>";
-  $("#main").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
+  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='chips row'>" + chips + "</div></div><div class='list'>" + rows + "</div>";
+  $("#view").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
     const i = names.indexOf(b.dataset.g);
     send({ op: "filter", group: b.dataset.g, on: !(S.groups && S.groups[i]) });
   });
 }
 
+function chatterScope() {
+  return (S.settings && S.settings.chatterScope) || "all";
+}
+function senderInArea(name) {
+  if (!name || !S.center) return true;
+  const want = name.trim().toLowerCase();
+  if (want.length < 2) return true;
+  let known = false, near = false;
+  const rad = S.radiusMi || 60;
+  for (const n of nodes) {
+    const nm = (n[1] || "").trim().toLowerCase();
+    if (!nm) continue;
+    const hit = nm === want || (nm.length >= 4 && (want.includes(nm) || nm.includes(want)));
+    if (!hit || n[3] == null || n[4] == null) continue;
+    known = true;
+    if (miles(S.center, [n[3], n[4]]) <= rad) near = true;
+  }
+  return !known || near;
+}
+function heardOnRadio(channel, text) {
+  const want = (channel || "").replace(/^#/, "").toLowerCase();
+  for (const cv of ((S.radio && S.radio.convs) || [])) {
+    if (!cv.channel) continue;
+    const title = (cv.title || "").replace(/^#/, "").toLowerCase();
+    if (want && title && title !== want) continue;
+    for (const m of cv.msgs || []) if ((m.text || "") === text) return true;
+  }
+  return false;
+}
+function visibleChat(channel, msgs) {
+  const scope = chatterScope();
+  if (scope === "radio" && (S.source === "radio")) return msgs;
+  return msgs.filter((m) => {
+    if (scope === "radio") return heardOnRadio(channel, m.text);
+    if (scope === "area") return senderInArea(m.who);
+    return true;
+  });
+}
 function renderChatter() {
   const chans = S.channels || [];
   if (!openChan && chans[0]) openChan = chans[0].name;
@@ -201,19 +277,25 @@ function renderChatter() {
     esc(c.name) + "</b><div class='small'>" + esc(c.who) + ": " + esc(c.last) + "</div></div>").join("") || "<div class='pad muted'>No channels yet.</div>";
   const key = (openChan || "").replace(/^#/, "").toLowerCase();
   const hist = (S.histories && (S.histories[key] || S.histories[openChan] || S.histories[(openChan || "").toLowerCase()])) || [];
-  const msgs = hist.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
+  const shown = visibleChat(openChan, hist);
+  const scope = chatterScope();
+  const msgs = shown.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
     "<div class='small'>" + ago(m.ts) + (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + "</div></div>").join("") ||
-    "<div class='pad muted'>Open a channel to load its recent messages.</div>";
+    "<div class='pad muted'>" + (hist.length && !shown.length ? "Nothing in this view. Try All messages." : "Open a channel to load its recent messages.") + "</div>";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
-  $("#main").innerHTML = "<div class='split'><div class='side'>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
-    esc(openChan || "Chatter") + "</h2><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button></div><div class='list'>" + msgs + "</div></div></div>";
-  $("#main").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
+  const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
+    (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
+  $("#view").innerHTML = "<div class='split'><div class='side'>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button></div><div class='list'>" + msgs + "</div></div></div>";
+  $("#view").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
     openChan = el.dataset.n;
     send({ op: "history", channel: el.dataset.n, hash: el.dataset.h });
     renderChatter();
   });
   const mute = $("#mute");
   if (mute) mute.onclick = () => send({ op: "mute", channel: openChan, on: !muted });
+  const sel = $("#chatterScope");
+  if (sel) sel.onchange = () => send({ op: "chatterScope", scope: sel.value });
 }
 
 function renderNodes() {
@@ -226,10 +308,10 @@ function renderNodes() {
       (c.snr != null ? " · " + Number(c.snr).toFixed(1) + " dB" : "") + "</div>" +
       "<div class='row' style='margin-top:8px'><button class='btn' data-k='" + esc(c.key) + "'>Remove</button></div></div>";
   }).join("");
-  $("#main").innerHTML = "<div class='pad'><h2>My Nodes</h2><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" +
+  $("#view").innerHTML = "<div class='pad'><h2>My Nodes</h2><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" +
     "<div class='grid cards'>" + (cards || "<div class='card muted'>None yet. Tap a node on the map.</div>") + "</div>" +
     "<form id='addnode' class='row' style='margin-top:14px'><input name='name' placeholder='Name or key prefix'><button>Add</button></form></div>";
-  $("#main").querySelectorAll(".card button").forEach((b) => b.onclick = () => send({ op: "mynode", key: b.dataset.k, name: "", on: false }));
+  $("#view").querySelectorAll(".card button").forEach((b) => b.onclick = () => send({ op: "mynode", key: b.dataset.k, name: "", on: false }));
   $("#addnode").onsubmit = (ev) => {
     ev.preventDefault();
     const name = new FormData(ev.target).get("name");
@@ -246,8 +328,8 @@ function renderMesh() {
   else if (meshTab === "contacts") body = meshContacts(r);
   else if (meshTab === "repeaters") body = meshRepeaters(r);
   else body = meshRadio(r);
-  $("#main").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
-  $("#main").querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { meshTab = b.dataset.t; renderMesh(); });
+  $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  $("#view").querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { meshTab = b.dataset.t; renderMesh(); });
   wireMesh(r);
 }
 function meshChats(r) {
@@ -313,7 +395,7 @@ function meshRadio(r) {
     "</div></div>";
 }
 function wireMesh(r) {
-  $("#main").querySelectorAll(".conv").forEach((el) => el.onclick = () => {
+  $("#view").querySelectorAll(".conv").forEach((el) => el.onclick = () => {
     openConv = el.dataset.id;
     send({ op: "markread", conv: openConv });
     renderMesh();
@@ -327,7 +409,7 @@ function wireMesh(r) {
   };
   const msgs = $("#msgs");
   if (msgs) msgs.scrollTop = msgs.scrollHeight;
-  $("#main").querySelectorAll(".contact button").forEach((b) => b.onclick = () => {
+  $("#view").querySelectorAll(".contact button").forEach((b) => b.onclick = () => {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
       meshTab = "chats";
@@ -374,7 +456,7 @@ function renderStatus() {
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
     ["Version", S.v]
   ];
-  $("#main").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
+  $("#view").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
     rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl></div>" +
     "<p><button class='btn' id='test'>Test alert</button></p></div>";
   $("#test").onclick = () => send({ op: "testalert" });
@@ -385,8 +467,8 @@ function field(name, label, value, type) {
 }
 function renderSettings() {
   const s = S.settings || {};
-  if (document.activeElement && $("#main").contains(document.activeElement) && document.activeElement.form) return;
-  $("#main").innerHTML = "<div class='pad'><h2>Settings</h2><form id='cfg' class='grid form pad'>" +
+  if (document.activeElement && $("#view").contains(document.activeElement) && document.activeElement.form) return;
+  $("#view").innerHTML = "<div class='pad'><h2>Settings</h2><form id='cfg' class='grid form pad'>" +
     "<label>Live data<select name='source'>" +
     ["both", "corescope", "radio"].map((m) => "<option value='" + m + "'" + (s.source === m ? " selected" : "") + ">" +
       (m === "both" ? "CoreScope and my radio" : m === "corescope" ? "CoreScope only (no radio)" : "My radio only (CoreScope off)") + "</option>").join("") +
@@ -474,9 +556,18 @@ function show(name) {
   screen = name;
   history.replaceState(null, "", "#" + name);
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.s === name));
-  if (name !== "map") mapReady = false;
-  $("#main").innerHTML = "";
-  render();
+  const wrap = document.getElementById("mapwrap");
+  const view = document.getElementById("view");
+  if (name === "map") {
+    if (wrap) wrap.classList.remove("hidden");
+    if (view) view.classList.add("hidden");
+    if (S) renderMap();
+    wakeMap();
+  } else {
+    if (wrap) wrap.classList.add("hidden");
+    if (view) view.classList.remove("hidden");
+    render();
+  }
 }
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
 

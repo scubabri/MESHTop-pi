@@ -16,6 +16,7 @@ struct PiCfg {
   int port = 8787;
   std::string password;          // empty: no login
   std::string transport = "auto";  // auto | serial | ble
+  std::string chatterScope = "all";  // all | radio | area
   std::string serialDevice;      // empty: probe ACM devices
   std::string radioAddr;         // last BLE radio, AA:BB:CC:DD:EE:FF
   std::vector<std::pair<std::string, std::string>> myNodes, mentions;

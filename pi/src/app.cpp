@@ -224,6 +224,7 @@ static Json settingsJson() {
   o["port"] = Json::integer(cfg.port);
   o["passwordSet"] = Json::boolean(!cfg.password.empty());
   o["transport"] = Json::str(cfg.transport);
+  o["chatterScope"] = Json::str(cfg.chatterScope);
   o["serialDevice"] = Json::str(cfg.serialDevice);
   o["radioAddr"] = Json::str(cfg.radioAddr);
   o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
@@ -965,6 +966,12 @@ static void handleCmd(const Json &j) {
   if (op == "mute") {
     model.setMuted(j.strv("channel"), j.boolv("on", true));
     cfg.s.mutedChannels = model.cfg.mutedChannels;
+    saveAll();
+    return;
+  }
+  if (op == "chatterScope") {
+    std::string v = j.strv("scope");
+    cfg.chatterScope = (v == "radio" || v == "area") ? v : "all";
     saveAll();
     return;
   }
