@@ -540,6 +540,10 @@ void Companion::renameChannel(int idx, const std::string &name) {
   memcpy(sec, c->secret, 16);
   setChannelSlot(idx, name.substr(0, 31), sec, "Renamed to " + name);
 }
+void Companion::updateChannel(int idx, const std::string &name, const uint8_t secret[16]) {
+  if (name.empty() || idx < 0) return;
+  setChannelSlot(idx, name.substr(0, 31), secret, "Updated " + name);
+}
 
 // ---------------------------------------------------------------- contacts
 void Companion::removeContact(const std::string &key) {
@@ -568,7 +572,11 @@ void Companion::shareContact(const std::string &key) {
 }
 void Companion::setFavorite(const std::string &key, bool fav) {
   RContact *c = contactByPrefix(key);
-  if (!c || c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
+  if (!c) return;
+  // Remember it now so a desk that renders from the next push agrees with the click.
+  c->flags = fav ? (c->flags | 1) : (c->flags & ~1);
+  if (c->raw.size() > 1 + PUB_KEY + 1) c->raw[1 + PUB_KEY + 1] = (uint8_t)c->flags;
+  if (c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
   std::vector<uint8_t> f(c->raw.begin(), c->raw.end());
   f[0] = CMD_ADD_UPDATE_CONTACT;
   f[1 + PUB_KEY + 1] = fav ? (f[1 + PUB_KEY + 1] | 1) : (f[1 + PUB_KEY + 1] & ~1);
@@ -915,6 +923,15 @@ void Companion::setLocation(bool share, double lat, double lon) {
            locPolicy = share ? 1 : 0;
            if (onChange) onChange();
          });
+}
+void Companion::setClock() {
+  if (!clockValid || !clockValid()) {
+    toast(false, "The Pi's clock isn't set yet");
+    return;
+  }
+  std::vector<uint8_t> t = {CMD_SET_DEVICE_TIME};
+  put32(t, (uint32_t)(now() / 1000));
+  simple(t, "Radio clock set from the Pi", "Couldn't set the radio clock");
 }
 void Companion::setAutoAdd(bool autoAdd) {
   uint8_t m = autoAdd ? 0 : 1;

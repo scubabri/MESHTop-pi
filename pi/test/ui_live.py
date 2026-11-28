@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Open the demo desk in a headless browser and check two things without a reload:
+every pushed event updates each view, and clicking each control changes the DOM.
+"""
+import base64
+import json
+import os
+import socket
+import struct
+import subprocess
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PORT = 8794
+URL = f"http://127.0.0.1:{PORT}/#map"
+
+
+def find_cdp():
+    for port in (9222, 9399, 9333):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=0.4) as r:
+                pages = json.load(r)
+                return port, pages, None
+        except Exception:
+            continue
+    return None, None, None
+
+fails = []
+
+
+def check(cond, msg):
+    if not cond:
+        fails.append(msg)
+        print("FAIL", msg)
+    else:
+        print("ok", msg)
+
+
+class CDP:
+    def __init__(self, url):
+        rest = url[len("ws://"):]
+        hostport, path = rest.split("/", 1)
+        host, port = hostport.split(":")
+        self.s = socket.create_connection((host, int(port)))
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.s.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.s.recv(4096)
+        self.buf = buf.split(b"\r\n\r\n", 1)[1]
+        self.n = 0
+        self.s.settimeout(8)
+
+    def call(self, method, **params):
+        self.n += 1
+        mid = self.n
+        payload = json.dumps({"id": mid, "method": method, "params": params}).encode()
+        mask = os.urandom(4)
+        hdr = bytearray([0x81])
+        ln = len(payload)
+        if ln < 126:
+            hdr.append(0x80 | ln)
+        elif ln < 65536:
+            hdr.append(0x80 | 126)
+            hdr += struct.pack(">H", ln)
+        else:
+            hdr.append(0x80 | 127)
+            hdr += struct.pack(">Q", ln)
+        hdr += mask
+        self.s.sendall(bytes(hdr) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        while True:
+            msg = self.recv()
+            if msg.get("id") == mid:
+                return msg
+
+    def recv(self):
+        while True:
+            if len(self.buf) < 2:
+                self.buf += self.s.recv(65536)
+                continue
+            op = self.buf[0] & 0x0F
+            ln, hdr = self.buf[1] & 0x7F, 2
+            if ln == 126:
+                if len(self.buf) < 4:
+                    self.buf += self.s.recv(65536)
+                    continue
+                ln, hdr = struct.unpack(">H", self.buf[2:4])[0], 4
+            elif ln == 127:
+                if len(self.buf) < 10:
+                    self.buf += self.s.recv(65536)
+                    continue
+                ln, hdr = struct.unpack(">Q", self.buf[2:10])[0], 10
+            masked = self.buf[1] & 0x80
+            if masked:
+                hdr += 4
+            if len(self.buf) < hdr + ln:
+                self.buf += self.s.recv(65536)
+                continue
+            data = bytearray(self.buf[hdr:hdr + ln])
+            if masked:
+                m = self.buf[hdr - 4:hdr]
+                data = bytearray(b ^ m[i % 4] for i, b in enumerate(data))
+            self.buf = self.buf[hdr + ln:]
+            if op == 1:
+                return json.loads(data)
+            if op == 8:
+                raise SystemExit("cdp closed")
+
+    def ev(self, expr):
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        res = r.get("result", {}).get("result", {})
+        if res.get("subtype") == "error" or "description" in res and res.get("type") == "object" and res.get("className") == "TypeError":
+            raise RuntimeError(res.get("description"))
+        if "exceptionDetails" in r.get("result", {}):
+            d = r["result"]["exceptionDetails"]
+            raise RuntimeError(d.get("text") or d)
+        return res.get("value")
+
+
+def wait_until(cdp, expr, seconds, label):
+    end = time.time() + seconds
+    last = None
+    while time.time() < end:
+        last = cdp.ev(expr)
+        if last:
+            return last
+        time.sleep(0.15)
+    check(False, f"timeout {label}: {last!r}")
+    return last
+
+
+def main():
+    os.chdir(ROOT)
+    subprocess.run(["rm", "-rf", "/tmp/meshtop-ui-live"], check=False)
+    server = subprocess.Popen(
+        ["./build/meshtop-pi", "--demo", "--data", "/tmp/meshtop-ui-live", "--listen", "127.0.0.1",
+         "--port", str(PORT), "--web", os.path.join(ROOT, "web")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    cdp_port, pages, _ = find_cdp()
+    chrome = None
+    chrome_log = None
+    if cdp_port is None:
+        chrome_log = open("/tmp/meshtop-ui-chrome.log", "w")
+        cdp_port = 9333
+        bin_ = "/usr/bin/google-chrome-stable"
+        if not os.path.exists(bin_):
+            bin_ = "google-chrome"
+        chrome = subprocess.Popen(
+            [bin_, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+             f"--remote-debugging-port={cdp_port}", f"--user-data-dir=/tmp/meshtop-ui-chrome-{os.getpid()}", "about:blank"],
+            stdout=chrome_log, stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/state", timeout=0.5) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            err = server.stderr.read().decode()[-400:]
+            raise SystemExit("server did not start\n" + err)
+        if pages is None:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json", timeout=0.5) as r:
+                        pages = json.load(r)
+                        break
+                except Exception:
+                    time.sleep(0.15)
+            else:
+                if chrome_log:
+                    chrome_log.flush()
+                tail = open("/tmp/meshtop-ui-chrome.log").read()[-500:] if chrome_log else ""
+                raise SystemExit("chrome did not open a debug port\n" + tail)
+        page = next(p for p in pages if p.get("type") == "page")
+        cdp = CDP(page["webSocketDebuggerUrl"])
+        cdp.call("Page.enable")
+        cdp.call("Page.navigate", url=URL)
+        time.sleep(0.8)
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 8, "badge demo")
+        navs = cdp.ev("performance.getEntriesByType('navigation').length")
+        n1 = cdp.ev("document.querySelector('#ppm').dataset.now")
+        time.sleep(0.9)
+        n2 = cdp.ev("document.querySelector('#ppm').dataset.now")
+        check(n1 and n2 and n1 != n2, f"header advances from the stream ({n1} -> {n2})")
+
+        # Map traces and markers, including the clear control.
+        wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) > 0 && Number(document.querySelector('#map').dataset.nodes) > 0", 6, "map has traces and nodes")
+        after = cdp.ev("(() => { const before = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; document.querySelector('#clearTraces').click(); const now = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; return {before, now}; })()")
+        before, after = after["before"], after["now"]
+        check(after["t"] < before["t"] and after["n"] == before["n"] and after["n"] > 0,
+              f"clear traces drops paths ({before['t']} -> {after['t']}) and keeps {after['n']} markers")
+
+        # Feed filters are multi-select and the list itself moves.
+        cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
+        check(cdp.ev("document.querySelector('#view h2') && document.querySelector('#view h2').textContent") == "Feed", "feed tab shows")
+        check(cdp.ev("document.querySelectorAll('#filters button').length") == 6, "six feed filters")
+        wait_until(cdp, "document.querySelectorAll('#feedlist .feed-item').length > 0", 4, "feed list has rows")
+        snap = cdp.ev("document.querySelector('#feedlist').innerText.slice(0, 120)")
+        advert = cdp.ev("(() => { document.querySelector('#filters button[data-g=ADVERT]').click(); return document.querySelector('#filters button[data-g=ADVERT]').classList.contains('on'); })()")
+        check(advert is False, "ADVERT turns off immediately")
+        time.sleep(0.8)
+        check(cdp.ev("document.querySelector('#filters button[data-g=ADVERT]').classList.contains('on')") is False, "ADVERT stays off after the push")
+        control = cdp.ev("(() => { document.querySelector('#filters button[data-g=CONTROL]').click(); return document.querySelector('#filters button[data-g=CONTROL]').classList.contains('on'); })()")
+        check(control is True, "CONTROL turns on immediately")
+        moved = False
+        end = time.time() + 4
+        while time.time() < end:
+            cur = cdp.ev("document.querySelector('#feedlist').innerText.slice(0, 120)")
+            if cur and cur != snap:
+                moved = True
+                break
+            time.sleep(0.2)
+        check(moved, "feed list changes without reload")
+
+        # Chatter: channel switch, mute, scope.
+        cdp.ev("document.querySelector('nav button[data-s=chatter]').click()")
+        check(cdp.ev("document.querySelectorAll('#view .chan').length") >= 2, "chatter lists channels")
+        switched = cdp.ev("(() => { var before = document.querySelector('#view h2').textContent; var el = [...document.querySelectorAll('#view .chan')].find(n => n.dataset.n !== before); if (el) el.click(); return {before, after: document.querySelector('#view h2').textContent}; })()")
+        check(switched and switched["before"] != switched["after"], f"channel switch updates the heading ({switched})")
+        mute = cdp.ev("(() => { document.querySelector('#mute').click(); return document.querySelector('#mute').textContent; })()")
+        check(mute == "Unmute", "mute button flips immediately")
+        time.sleep(0.6)
+        check(cdp.ev("document.querySelector('#mute').textContent") == "Unmute", "mute stays after the push")
+        cdp.ev("(() => { var s=document.querySelector('#chatterScope'); s.value='area'; s.dispatchEvent(new Event('change')); return true; })()")
+        time.sleep(0.5)
+        check(cdp.ev("document.querySelector('#chatterScope').value") == "area", "chatter scope applies")
+
+        # My Nodes.
+        cdp.ev("document.querySelector('nav button[data-s=nodes]').click()")
+        check(cdp.ev("document.querySelector('#view h2').textContent") == "My Nodes", "my nodes tab")
+        cdp.ev("(() => { var f=document.querySelector('#addnode'); f.querySelector('input').value='Ridge-RPT'; f.requestSubmit(); return true; })()")
+        wait_until(cdp, "document.querySelector('#view').innerText.includes('Ridge-RPT')", 4, "added node appears")
+
+        # Mesh tabs and a contact control.
+        cdp.ev("document.querySelector('nav button[data-s=mesh]').click()")
+        for tab, expr in (
+            ("chats", "!!document.querySelector('#say')"),
+            ("contacts", "!!document.querySelector('#view .contact button[data-act=fav]')"),
+            ("repeaters", "!!document.querySelector('#trace')"),
+            ("radio", "(() => { var d = document.querySelector('#radiodesk'); return d ? (d.querySelector('h2') ? true : d.textContent.slice(0, 400)) : false; })()"),
+        ):
+            cdp.ev(f"document.querySelector('#view .tabs button[data-t={tab}]').click()")
+            got = cdp.ev(expr)
+            check(got is True, f"mesh {tab} renders")
+            if got is not True:
+                print("detail", got)
+        cdp.ev("document.querySelector('#view .tabs button[data-t=contacts]').click()")
+        toggled = cdp.ev("(() => { var bs = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')]; var before = bs.filter(b => b.textContent === 'Unfavourite').length; var b = bs.find(x => x.textContent === 'Favourite'); if (!b) return false; b.click(); var after = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')].filter(x => x.textContent === 'Unfavourite').length; return after > before; })()")
+        check(toggled is True, "favourite toggles immediately")
+
+        # Status counters and the test-alert control. Header keeps moving on this tab.
+        cdp.ev("document.querySelector('nav button[data-s=status]').click()")
+        check("Packets / min" in (cdp.ev("document.querySelector('#view').innerText") or ""), "status shows the packet counter")
+        before_now = cdp.ev("document.querySelector('#ppm').dataset.now")
+        cdp.ev("document.querySelector('#test').click()")
+        wait_until(cdp, "document.querySelector('#toasts').innerText.includes('Test')", 3, "test alert toast")
+        time.sleep(0.8)
+        after_now = cdp.ev("document.querySelector('#ppm').dataset.now")
+        check(after_now and after_now != before_now, "header keeps updating while Status is open")
+
+        # Settings save feedback, including the trace lifetime.
+        cdp.ev("document.querySelector('nav button[data-s=settings]').click()")
+        check(cdp.ev("document.querySelector('input[name=traceMin]').value") == "10", "trace lifetime defaults to 10 minutes")
+        cdp.ev("(() => { var field=document.querySelector('input[name=traceMin]'); field.focus(); field.value='4'; document.querySelector('#cfg').requestSubmit(); return true; })()")
+        wait_until(cdp, "document.querySelector('#toasts').innerText.includes('Saving settings')", 2, "save click shows feedback")
+        saved = wait_until(cdp, "document.querySelector('#toasts').innerText.includes('Settings saved')", 4, "server confirms the save over the stream")
+        if not saved:
+            print("toasts:", cdp.ev("document.querySelector('#toasts') && document.querySelector('#toasts').innerText"))
+            print("server toasts:", cdp.ev("JSON.stringify((S && S.toasts) || null)"))
+        check(cdp.ev("document.querySelector('input[name=traceMin]').value") == "4", "saved trace lifetime is shown")
+
+        # Stream drop: the badge leaves 'demo' and data still moves, with no navigation.
+        before_now = cdp.ev("document.querySelector('#ppm').dataset.now")
+        cdp.ev("dropStream(); true")
+        seen = set()
+        end = time.time() + 2.5
+        while time.time() < end:
+            seen.add(cdp.ev("document.querySelector('#pill').textContent"))
+            time.sleep(0.1)
+        check("reconnecting" in seen or "polling" in seen, f"badge shows the stream drop ({sorted(seen)})")
+        later = cdp.ev("document.querySelector('#ppm').dataset.now")
+        check(later and later != before_now, "polling or a new stream keeps the desk moving")
+        check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=2)
+        except Exception:
+            server.kill()
+        if chrome:
+            chrome.terminate()
+            try:
+                chrome.wait(timeout=2)
+            except Exception:
+                chrome.kill()
+    if fails:
+        print(f"{len(fails)} UI checks failed")
+        raise SystemExit(1)
+    print("ui live checks OK")
+
+
+if __name__ == "__main__":
+    main()

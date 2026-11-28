@@ -331,6 +331,7 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
     case 14:
     case 15:
     case 16:
+    case 19:
     case 37:
     case 38: r = {0}; break;
     default: r = {1, 1};

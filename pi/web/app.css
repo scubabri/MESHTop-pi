@@ -34,6 +34,12 @@ header {
 .pill.live, .pill.demo { color: var(--green); border-color: #1f6b4a; background: #10281d; }
 .pill.err { color: var(--red); border-color: #6b3034; background: #2a1416; }
 .pill.wait { color: var(--amber); border-color: #6b5424; background: #2a220f; }
+.pill.down { color: #9aa8b8; border-color: #3a4654; background: #1a222c; }
+.clear-traces {
+  margin-top: 10px; padding: 6px 10px; background: #1b2633; color: #e7eef6;
+  border: 1px solid #2a3a4c; border-radius: 8px; cursor: pointer; font-size: 13px;
+}
+.clear-traces:hover { border-color: var(--amber); color: var(--amber); }
 .src { color: var(--muted); font-size: 13px; }
 .grow { flex: 1; }
 .stat, .clock { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }

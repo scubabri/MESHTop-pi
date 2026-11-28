@@ -17,6 +17,7 @@ struct PiCfg {
   std::string password;          // empty: no login
   std::string transport = "auto";  // auto | serial | ble
   std::string chatterScope = "all";  // all | radio | area
+  int traceMin = 10;                 // map path lines fade after this many minutes; 0 keeps them
   std::string serialDevice;      // empty: probe ACM devices
   std::string radioAddr;         // last BLE radio, AA:BB:CC:DD:EE:FF
   std::vector<std::pair<std::string, std::string>> myNodes, mentions;

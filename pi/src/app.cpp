@@ -225,6 +225,7 @@ static Json settingsJson() {
   o["passwordSet"] = Json::boolean(!cfg.password.empty());
   o["transport"] = Json::str(cfg.transport);
   o["chatterScope"] = Json::str(cfg.chatterScope);
+  o["traceMin"] = Json::integer(cfg.traceMin);
   o["serialDevice"] = Json::str(cfg.serialDevice);
   o["radioAddr"] = Json::str(cfg.radioAddr);
   o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
@@ -450,6 +451,9 @@ static Json radioJson() {
   o["cr"] = Json::integer(radio.cr);
   o["txPower"] = Json::integer(radio.txPower);
   o["maxTx"] = Json::integer(radio.maxTxPower);
+  o["locPolicy"] = Json::integer(radio.locPolicy);
+  o["manualAdd"] = Json::integer(radio.manualAdd);
+  o["telemetry"] = Json::integer(radio.telemetry);
   o["hasLoc"] = Json::boolean(radio.hasSelfLoc);
   o["lat"] = Json::num(radio.selfLat);
   o["lon"] = Json::num(radio.selfLon);
@@ -904,6 +908,7 @@ static void handleCmd(const Json &j) {
     str("keywords", cfg.s.keywords);
     str("mentionNames", cfg.s.mentionNames);
     str("mapStyle", cfg.s.mapStyle);
+    if (p.find("traceMin")) cfg.traceMin = std::max(0, p.intv("traceMin", cfg.traceMin));
     boolean("showControl", cfg.s.showControl);
     boolean("alertMyNodes", cfg.s.alertMyNodes);
     integer("quietMin", cfg.s.quietMin);
@@ -1014,7 +1019,14 @@ static void handleCmd(const Json &j) {
     return;
   }
   if (op == "send") {
-    if (!radio.sendText(j.strv("conv"), j.strv("text"))) toast(false, "Couldn't send that");
+    std::string id = j.strv("conv");
+    if (id.empty() && !j.strv("key").empty()) {
+      if (st::RContact *c = radio.contactByPrefix(j.strv("key"))) {
+        radio.openDm(*c);
+        id = "d:" + c->key.str().substr(0, 12);
+      }
+    }
+    if (!radio.sendText(id, j.strv("text"))) toast(false, "Couldn't send that");
     return;
   }
   if (op == "markread") {
@@ -1027,6 +1039,18 @@ static void handleCmd(const Json &j) {
   }
   if (op == "sync") {
     radio.syncNow();
+    return;
+  }
+  if (op == "clock") {
+    radio.setClock();
+    return;
+  }
+  if (op == "autoadd") {
+    radio.setAutoAdd(j.boolv("on", true));
+    return;
+  }
+  if (op == "share") {
+    radio.shareContact(j.strv("key"));
     return;
   }
   if (op == "trace") {
@@ -1103,6 +1127,11 @@ static void handleCmd(const Json &j) {
       else radio.createPrivateChannel(j.strv("name"));
     } else if (action == "remove") radio.removeChannel(j.intv("idx", -1));
     else if (action == "rename") radio.renameChannel(j.intv("idx", -1), j.strv("name"));
+    else if (action == "update") {
+      uint8_t sec[16];
+      if (!hexTo16(j.strv("secret"), sec)) toast(false, "A channel secret is 32 hex characters");
+      else radio.updateChannel(j.intv("idx", -1), j.strv("name"), sec);
+    }
     return;
   }
 }
@@ -1437,17 +1466,22 @@ int run(const Options &opt) {
   std::string restoredFor;
   (void)restoredFor;
   while (!stopReq) {
-    Json cmd;
-    bool have = false;
-    {
-      std::lock_guard<std::mutex> g(cmdMu);
-      if (!cmds.empty()) {
-        cmd = std::move(cmds.front());
-        cmds.pop_front();
-        have = true;
+    bool ranCmd = false;
+    for (;;) {
+      Json cmd;
+      bool have = false;
+      {
+        std::lock_guard<std::mutex> g(cmdMu);
+        if (!cmds.empty()) {
+          cmd = std::move(cmds.front());
+          cmds.pop_front();
+          have = true;
+        }
       }
+      if (!have) break;
+      handleCmd(cmd);
+      ranCmd = true;
     }
-    if (have) handleCmd(cmd);
     takeRadioEvents();
     takeCoreEvents();
     int64_t now = wallMs();
@@ -1498,9 +1532,9 @@ int run(const Options &opt) {
       corescope::requestChannels();
       nextCh = now + 120000;
     }
-    if (now >= nextPub) {
+    if (ranCmd || now >= nextPub) {
       publish(false);
-      nextPub = now + 400;
+      nextPub = wallMs() + 400;
     }
     pollfd nap{-1, 0, 0};
     poll(&nap, 0, 20);

@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include <algorithm>
@@ -33,7 +34,13 @@ struct WsConn {
   int fd = -1;
   std::mutex mu;
   std::atomic<bool> open{true};
+  std::string out;
+  size_t outOff = 0;
 };
+
+// One stalled browser must not freeze the radio loop. Sends are non-blocking;
+// a client that stops reading is dropped once its queue passes this cap.
+static constexpr size_t kWsOutCap = 1536 * 1024;
 
 struct Server::Shared {
   std::mutex mu;
@@ -77,26 +84,58 @@ static std::string wsAccept(const std::string &key) {
   return b64(md, SHA_DIGEST_LENGTH);
 }
 
-static bool sendWs(WsConn &c, uint8_t op, const uint8_t *d, size_t n) {
-  std::vector<uint8_t> fr;
-  fr.push_back((uint8_t)(0x80 | op));
-  if (n < 126) fr.push_back((uint8_t)n);
-  else if (n < 65536) {
-    fr.push_back(126);
-    fr.push_back((uint8_t)(n >> 8));
-    fr.push_back((uint8_t)n);
-  } else {
-    fr.push_back(127);
-    for (int i = 7; i >= 0; i--) fr.push_back((uint8_t)((n >> (8 * i)) & 0xFF));
+static void dropWs(WsConn &c) {
+  if (!c.open) return;
+  c.open = false;
+  if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+}
+
+static void flushWs(WsConn &c) {
+  while (c.fd >= 0 && c.outOff < c.out.size()) {
+    ssize_t w = ::send(c.fd, c.out.data() + c.outOff, c.out.size() - c.outOff, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      dropWs(c);
+      return;
+    }
+    if (w == 0) {
+      dropWs(c);
+      return;
+    }
+    c.outOff += (size_t)w;
   }
-  fr.insert(fr.end(), d, d + n);
+  if (c.outOff > 0 && c.outOff >= c.out.size()) {
+    c.out.clear();
+    c.outOff = 0;
+  } else if (c.outOff > 65536) {
+    c.out.erase(0, c.outOff);
+    c.outOff = 0;
+  }
+}
+
+static bool sendWs(WsConn &c, uint8_t op, const uint8_t *d, size_t n) {
+  std::string fr;
+  fr.push_back((char)(0x80 | op));
+  if (n < 126) fr.push_back((char)n);
+  else if (n < 65536) {
+    fr.push_back((char)126);
+    fr.push_back((char)((n >> 8) & 0xFF));
+    fr.push_back((char)(n & 0xFF));
+  } else {
+    fr.push_back((char)127);
+    for (int i = 7; i >= 0; i--) fr.push_back((char)((n >> (8 * i)) & 0xFF));
+  }
+  fr.append((const char *)d, n);
   std::lock_guard<std::mutex> g(c.mu);
-  if (!c.open) return false;
-  if (!writeAll(c.fd, fr.data(), fr.size())) {
-    c.open = false;
+  if (!c.open || c.fd < 0) return false;
+  if (c.out.size() - c.outOff + fr.size() > kWsOutCap) {
+    dropWs(c);
     return false;
   }
-  return true;
+  c.out.append(fr);
+  flushWs(c);
+  return (bool)c.open;
 }
 
 static const char *mimeOf(const std::string &path) {
@@ -262,6 +301,9 @@ static bool readHeaders(int fd, std::string &buf) {
 }
 
 void Server::client(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
   std::string buf;
   if (!readHeaders(fd, buf)) {
     ::close(fd);
@@ -347,6 +389,8 @@ void Server::client(int fd) {
       ::close(fd);
       return;
     }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     auto conn = std::make_shared<WsConn>();
     conn->fd = fd;
     {
@@ -402,20 +446,51 @@ void Server::client(int fd) {
     // For an upgrade, Content-Length is absent and `rest` may already hold frames.
     if (need == 0 && !rest.empty()) takeFrames(rest);
     char tmp[4096];
+    int64_t nextPing = wallMs() + 10000;
     while (conn->open && run_) {
-      pollfd pfd{fd, POLLIN, 0};
-      if (poll(&pfd, 1, 200) <= 0) continue;
-      ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
-      if (n <= 0) break;
-      takeFrames(std::string(tmp, tmp + n));
+      short ev = POLLIN;
+      {
+        std::lock_guard<std::mutex> g(conn->mu);
+        if (conn->outOff < conn->out.size()) ev = (short)(POLLIN | POLLOUT);
+      }
+      pollfd pfd{fd, ev, 0};
+      int pr = poll(&pfd, 1, 200);
+      if (!conn->open || !run_) break;
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (pfd.revents & POLLOUT) {
+        std::lock_guard<std::mutex> g(conn->mu);
+        flushWs(*conn);
+      }
+      if (pfd.revents & POLLIN) {
+        ssize_t n = ::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
+        if (n < 0) {
+          if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+        } else if (n == 0) break;
+        else takeFrames(std::string(tmp, tmp + n));
+      } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+      if (conn->open && wallMs() >= nextPing) {
+        static const uint8_t ping[] = {'h', 'b'};
+        sendWs(*conn, 0x9, ping, sizeof ping);
+        nextPing = wallMs() + 10000;
+      }
     }
-    conn->open = false;
+    {
+      std::lock_guard<std::mutex> g(conn->mu);
+      conn->open = false;
+      if (conn->fd >= 0) {
+        ::shutdown(conn->fd, SHUT_RDWR);
+        ::close(conn->fd);
+        conn->fd = -1;
+      }
+    }
     {
       std::lock_guard<std::mutex> g(shared_->mu);
       auto &v = shared_->clients;
       v.erase(std::remove_if(v.begin(), v.end(), [&](auto &c) { return c.get() == conn.get(); }), v.end());
     }
-    ::close(fd);
     return;
   }
 

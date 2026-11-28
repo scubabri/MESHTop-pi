@@ -12,11 +12,15 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -163,6 +167,215 @@ static void testSerialPty() {
   ::close(slave);
 }
 
+static int dialLocal(int port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  if (connect(fd, (sockaddr *)&addr, sizeof addr) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static bool wsHandshake(int fd, int port, std::string &leftover) {
+  std::string req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                    "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1:" + std::to_string(port) +
+                    "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != (ssize_t)req.size()) return false;
+  std::string buf;
+  char tmp[4096];
+  while (buf.find("\r\n\r\n") == std::string::npos) {
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, 2000) <= 0) return false;
+    ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+    if (n <= 0) return false;
+    buf.append(tmp, tmp + n);
+  }
+  auto hdr = buf.find("\r\n\r\n");
+  leftover = buf.substr(hdr + 4);
+  return buf.find(" 101 ") != std::string::npos;
+}
+
+static void wsSendText(int fd, const std::string &payload) {
+  uint8_t mask[4] = {9, 8, 7, 6};
+  std::string fr;
+  fr.push_back((char)0x81);
+  if (payload.size() < 126) fr.push_back((char)(0x80 | payload.size()));
+  else {
+    fr.push_back((char)(0x80 | 126));
+    fr.push_back((char)((payload.size() >> 8) & 0xFF));
+    fr.push_back((char)(payload.size() & 0xFF));
+  }
+  fr.append((char *)mask, 4);
+  for (size_t i = 0; i < payload.size(); i++) fr.push_back((char)(payload[i] ^ mask[i & 3]));
+  ::send(fd, fr.data(), fr.size(), MSG_NOSIGNAL);
+}
+
+// Reads one text frame, skipping pings. A client that never reads must not be required for this to succeed.
+static bool wsNextText(int fd, std::string &acc, std::string &out, int timeoutMs) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  for (;;) {
+    while (acc.size() >= 2) {
+      const uint8_t *d = (const uint8_t *)acc.data();
+      uint8_t op = d[0] & 0x0F;
+      uint64_t len = d[1] & 0x7F;
+      size_t hdr = 2;
+      if (len == 126) {
+        if (acc.size() < 4) break;
+        len = ((uint64_t)d[2] << 8) | d[3];
+        hdr = 4;
+      } else if (len == 127) {
+        if (acc.size() < 10) break;
+        len = 0;
+        for (int i = 0; i < 8; i++) len = (len << 8) | d[2 + i];
+        hdr = 10;
+      }
+      if (acc.size() < hdr + len) break;
+      std::string pl = acc.substr(hdr, (size_t)len);
+      acc.erase(0, hdr + (size_t)len);
+      if (op == 0x8) return false;
+      if (op == 0x1) {
+        out = std::move(pl);
+        return true;
+      }
+    }
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0) return false;
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, (int)std::min<int64_t>(left, 200)) <= 0) continue;
+    char tmp[8192];
+    ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+    if (n <= 0) return false;
+    acc.append(tmp, tmp + n);
+  }
+}
+
+// A socket that never reads used to block the app thread inside send(), so nobody got another push until refresh.
+static void testLivePush(int port) {
+  int stuck = dialLocal(port);
+  CHECK(stuck >= 0);
+  std::string discarded;
+  CHECK(wsHandshake(stuck, port, discarded));
+  int live = dialLocal(port);
+  CHECK(live >= 0);
+  std::string acc, msg;
+  CHECK(wsHandshake(live, port, acc));
+  long long first = 0, second = 0;
+  bool traceMin = false, tracePts = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < deadline && (second == 0 || second == first)) {
+    if (!wsNextText(live, acc, msg, 1000)) break;
+    Json j;
+    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
+    long long now = j.find("now") ? j.find("now")->i : 0;
+    if (!first) first = now;
+    else if (now != first) second = now;
+    if (const Json *s = j.find("settings"))
+      if (const Json *tm = s->find("traceMin")) traceMin = tm->i == 10;
+    if (const Json *feed = j.find("feed"))
+      for (auto &r : feed->a)
+        if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) tracePts = true;
+  }
+  CHECK(first > 0);
+  CHECK(second > first);
+  CHECK(traceMin);
+  CHECK(tracePts);
+  wsSendText(live, "{\"op\":\"filter\",\"group\":\"ADVERT\",\"on\":false}");
+  bool advertOff = false;
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline && !advertOff) {
+    if (!wsNextText(live, acc, msg, 500)) break;
+    Json j;
+    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
+    const Json *g = j.find("groups");
+    if (g && !g->a.empty() && g->a[0].isBool() && !g->a[0].b) advertOff = true;
+    long long now = j.find("now") ? j.find("now")->i : 0;
+    if (now > second) second = now;
+  }
+  CHECK(advertOff);
+  long long third = second;
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline && third <= second) {
+    if (!wsNextText(live, acc, msg, 500)) break;
+    Json j;
+    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
+    long long now = j.find("now") ? j.find("now")->i : 0;
+    if (now > second) third = now;
+  }
+  CHECK(third > second);
+  ::close(live);
+  ::close(stuck);
+}
+
+static bool stateSoon(int fd, std::string &acc, const std::function<bool(const Json &)> &pred, int ms) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  std::string msg;
+  while (std::chrono::steady_clock::now() < deadline) {
+    int left = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    if (left < 50) left = 50;
+    if (!wsNextText(fd, acc, msg, std::min(left, 800))) continue;
+    Json j;
+    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
+    if (pred(j)) return true;
+  }
+  return false;
+}
+
+// The fake companion acks the same frames a Heltec answers. The browser is not required.
+static void testRadioDesk(int port) {
+  int fd = dialLocal(port);
+  CHECK(fd >= 0);
+  std::string acc;
+  CHECK(wsHandshake(fd, port, acc));
+  wsSendText(fd, "{\"op\":\"setname\",\"name\":\"Desk Radio\"}");
+  CHECK(stateSoon(fd, acc, [](const Json &j) {
+    const Json *r = j.find("radio");
+    return r && r->strv("selfName") == "Desk Radio";
+  }, 3000));
+  wsSendText(fd, "{\"op\":\"setradio\",\"freq\":910.525,\"bw\":62.5,\"sf\":7,\"cr\":5}");
+  CHECK(stateSoon(fd, acc, [](const Json &j) {
+    const Json *r = j.find("radio");
+    return r && std::fabs(r->numv("freq", 0) - 910.525) < 0.01 && r->intv("sf", 0) == 7;
+  }, 3000));
+  wsSendText(fd, "{\"op\":\"location\",\"share\":true,\"lat\":43.6,\"lon\":-116.2}");
+  CHECK(stateSoon(fd, acc, [](const Json &j) {
+    const Json *r = j.find("radio");
+    return r && r->intv("locPolicy", 0) == 1 && std::fabs(r->numv("lat", 0) - 43.6) < 0.01;
+  }, 3000));
+  wsSendText(fd, "{\"op\":\"clock\"}");
+  wsSendText(fd, "{\"op\":\"advert\",\"flood\":false}");
+  wsSendText(fd, "{\"op\":\"channel\",\"action\":\"hashtag\",\"name\":\"#idaho\"}");
+  CHECK(stateSoon(fd, acc, [](const Json &j) {
+    const Json *r = j.find("radio");
+    if (!r) return false;
+    const Json *ch = r->find("channels");
+    if (!ch) return false;
+    for (auto &c : ch->a)
+      if (c.strv("name") == "#idaho") return true;
+    return false;
+  }, 3000));
+  wsSendText(fd, "{\"op\":\"send\",\"conv\":\"c:0\",\"text\":\"from the desk\"}");
+  CHECK(stateSoon(fd, acc, [](const Json &j) {
+    const Json *r = j.find("radio");
+    if (!r) return false;
+    const Json *cv = r->find("convs");
+    if (!cv) return false;
+    for (auto &c : cv->a) {
+      if (c.strv("id") != "c:0") continue;
+      const Json *msgs = c.find("msgs");
+      if (!msgs) return false;
+      for (auto &m : msgs->a)
+        if (m.strv("text") == "from the desk" && m.boolv("mine", false)) return true;
+    }
+    return false;
+  }, 3000));
+  ::close(fd);
+}
+
 static void testDemoHttp() {
   app::Options opt;
   opt.dataDir = "/tmp/meshtop-pi-test-" + std::to_string(getpid());
@@ -192,6 +405,9 @@ static void testDemoHttp() {
   if (page.find("MESHtop") == std::string::npos) std::cerr << "index page was: " << page.substr(0, 180) << "\n";
   CHECK(page.find("MESHtop") != std::string::npos);
   CHECK(page.find("My Nodes") != std::string::npos);
+  CHECK(body.find("\"traceMin\":10") != std::string::npos);
+  testRadioDesk(port);
+  testLivePush(port);
   // switch to radio only and confirm the published source
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};

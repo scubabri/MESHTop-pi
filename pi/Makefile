@@ -28,6 +28,9 @@ $(BUILD)/meshtop-pi-test: $(PI) test/test_main.cpp $(CORE) | $(BUILD)
 
 test: $(BUILD)/meshtop-pi-test $(BUILD)/meshtop-pi
 	./$(BUILD)/meshtop-pi-test
+	@if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then \
+	  python3 test/ui_live.py; \
+	else echo "ui_live.py skipped (no Chrome)"; fi
 
 install: $(BUILD)/meshtop-pi
 	install -d $(DESTDIR)/usr/bin $(DESTDIR)/usr/share/meshtop/web $(DESTDIR)/lib/systemd/system

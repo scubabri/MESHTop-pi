@@ -265,6 +265,7 @@ class Companion {
   bool createPrivateChannel(const std::string &name);
   void removeChannel(int idx);
   void renameChannel(int idx, const std::string &name);
+  void updateChannel(int idx, const std::string &name, const uint8_t secret[16]);
   RChannel *channelByIdx(int idx);
   static ChanKind classify(const std::string &name, const uint8_t secret[16]);
 
@@ -305,6 +306,7 @@ class Companion {
   void setRadio(double freqMHz, double bwKHz, int sf, int cr);
   void setTxPower(int dbm);
   void setLocation(bool share, double lat, double lon);
+  void setClock();
   void setAutoAdd(bool autoAdd);
   void setPin(uint32_t pin);
   void reboot();

@@ -7,14 +7,23 @@ let ws;
 let map, layerNodes, layerObs, layerStreaks, tileLayer;
 let mapReady = false;
 let seenToast = 0;
+let toastedUpTo = 0;
+let primedToasts = false;
 let meshTab = "chats";
 let openConv = "";
 let openChan = "";
 let pickedRepeater = "";
+let link = "connecting";
+let lastPush = 0;
+let pollTimer = null;
+let connectTimer = null;
+let via = "ws";
+let traceClearAt = 0;
 
 function send(op) {
   const body = JSON.stringify(op);
-  if (ws && ws.readyState === 1) ws.send(body);
+  const socketLive = ws && ws.readyState === 1 && link === "live" && ws.bufferedAmount < 256000;
+  if (socketLive) ws.send(body);
   else fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body });
 }
 function esc(s) {
@@ -43,15 +52,23 @@ function miles(a, b) {
 
 function apply(msg) {
   if (!msg || typeof msg !== "object") return;
+  if (via === "ws") {
+    lastPush = Date.now();
+    if (link !== "live") {
+      link = "live";
+      stopPoll();
+    }
+  }
   if (msg.t === "nodes") {
     nodes = msg.nodes || [];
-    if (screen === "map") drawNodes();
+    if (mapReady) drawNodes();
     return;
   }
   if (msg.t && msg.t !== "state") return;
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   paintChrome();
+  showServerToasts();
   if (S.alerts && S.alerts[0]) {
     const id = S.alerts[0].ts + S.alerts[0].title;
     if (id !== prevAlert && S.alerts[0].ts !== seenToast) {
@@ -61,15 +78,44 @@ function apply(msg) {
     }
   }
   render();
+  refreshMapLive();
+}
+function showServerToasts() {
+  const list = (S && S.toasts) || [];
+  if (!primedToasts) {
+    primedToasts = true;
+    for (const t of list) if (t.ts > toastedUpTo) toastedUpTo = t.ts;
+    return;
+  }
+  for (const t of list) {
+    if (!t.ts || t.ts <= toastedUpTo) continue;
+    toastedUpTo = t.ts;
+    toast(t.text, "");
+  }
 }
 function paintChrome() {
   const pill = $("#pill");
-  pill.className = "pill " + (S.conn || "wait");
-  pill.textContent = S.conn === "demo" ? "demo" : S.conn === "live" ? "live" : S.conn === "err" ? "offline" : "connecting";
+  if (!S) return;
+  if (link !== "live") {
+    pill.className = "pill down";
+    pill.textContent = link === "polling" ? "polling" : link === "connecting" ? "connecting" : "reconnecting";
+  } else {
+    pill.className = "pill " + (S.conn || "wait");
+    pill.textContent = S.conn === "demo" ? "demo" : S.conn === "live" ? "live" : S.conn === "err" ? "offline" : "connecting";
+  }
   const src = S.source === "radio" ? "Radio only" : S.source === "corescope" ? "CoreScope only" : "CoreScope + radio";
   $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
-  $("#ppm").textContent = (S.ppm || 0) + " pkt/min · " + (S.nodesKnown || 0) + " nodes";
+  const ppm = $("#ppm");
+  ppm.textContent = (S.ppm || 0) + " pkt/min · " + (S.nodesKnown || 0) + " nodes";
+  ppm.dataset.now = String(S.now || 0);
   noteClock(S.clock);
+}
+function viewBusy() {
+  const a = document.activeElement;
+  const view = document.getElementById("view");
+  if (!a || !view || !view.contains(a)) return false;
+  const t = a.tagName;
+  return t === "INPUT" || t === "TEXTAREA" || t === "SELECT";
 }
 // The header clock follows the Pi's configured time zone (the server stamps HH:MM:SS).
 // Tick it here so it moves every second even when no new packets arrive, and across tab switches.
@@ -117,10 +163,29 @@ function render() {
   if (!S) return;
   if (screen === "map") renderMap();
   else if (screen === "feed") renderFeed();
-  else if (screen === "chatter") renderChatter();
-  else if (screen === "nodes") renderNodes();
-  else if (screen === "mesh") renderMesh();
-  else if (screen === "status") renderStatus();
+  else if (screen === "chatter") {
+    if (viewBusy()) return;
+    renderChatter();
+  } else if (screen === "nodes") {
+    if (viewBusy()) return;
+    renderNodes();
+  } else if (screen === "mesh") {
+    if (viewBusy()) {
+      const box = document.getElementById("msgs");
+      if (box && meshTab === "chats") {
+        const hold = box.scrollTop;
+        const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+        const conv = ((S.radio && S.radio.convs) || []).find((c) => c.id === openConv);
+        box.innerHTML = ((conv && conv.msgs) || []).map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
+          "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
+          (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("") ||
+          "<div class='muted'>Pick a chat.</div>";
+        box.scrollTop = atEnd ? box.scrollHeight : hold;
+      }
+      return;
+    }
+    renderMesh();
+  } else if (screen === "status") renderStatus();
   else if (screen === "settings") renderSettings();
 }
 
@@ -135,8 +200,26 @@ function ensureMap() {
   map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
   map.getContainer().dataset.mapAlive = "1";
   mapReady = true;
+  const ClearCtl = L.Control.extend({
+    onAdd: function () {
+      const b = L.DomUtil.create("button", "clear-traces");
+      b.type = "button";
+      b.id = "clearTraces";
+      b.textContent = "Clear traces";
+      b.title = "Remove path lines. Node markers stay.";
+      L.DomEvent.disableClickPropagation(b);
+      L.DomEvent.on(b, "click", (ev) => {
+        L.DomEvent.stop(ev);
+        traceClearAt = Date.now();
+        drawStreaks();
+      });
+      return b;
+    }
+  });
+  map.addControl(new ClearCtl({ position: "topright" }));
   setTiles();
   drawNodes();
+  drawStreaks();
   wakeMap();
 }
 // The map stays in the page when another tab is shown. Leaflet measured it at 0×0 while it was
@@ -149,15 +232,19 @@ function wakeMap() {
   setTimeout(fix, 250);
 }
 window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
+function refreshMapLive() {
+  if (!S || !mapReady) return;
+  drawNodes();
+  drawStreaks();
+  const feed = document.getElementById("mapfeed");
+  if (!feed) return;
+  const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
+  feed.innerHTML = rows;
+}
 function renderMap() {
   ensureMap();
   setTiles();
-  drawStreaks();
-  const feed = $("#mapfeed");
-  if (feed) {
-    const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
-    feed.innerHTML = rows;
-  }
+  refreshMapLive();
 }
 let tileStyle = "";
 function setTiles() {
@@ -195,22 +282,33 @@ function drawNodes() {
       .bindPopup("<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h")
       .addTo(layerObs);
   }
+  if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
 }
 window.watchNode = (key, name, mine) => {
   if (mine) send({ op: "mynode", key, name, on: true });
   else send({ op: "mention", key, name, on: true });
   toast(mine ? "Saved to My Nodes" : "Watching " + name, name);
 };
+function traceVisible(r) {
+  if (!r || !r.pts || r.pts.length < 2) return false;
+  if (traceClearAt && r.ts && r.ts <= traceClearAt) return false;
+  const mins = S && S.settings && S.settings.traceMin != null ? Number(S.settings.traceMin) : 10;
+  if (mins > 0 && r.ts && Date.now() - r.ts > mins * 60000) return false;
+  return true;
+}
 function drawStreaks() {
-  if (!layerStreaks) return;
+  if (!layerStreaks || !S) return;
   layerStreaks.clearLayers();
   (S.feed || []).slice(0, 40).forEach((r, i) => {
-    if (!r.pts || r.pts.length < 2) return;
+    if (!traceVisible(r)) return;
     L.polyline(r.pts, { color: r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - i / 40) })
       .bindTooltip((r.who || r.label || "") + (r.txt ? ": " + r.txt : ""), { sticky: true })
       .addTo(layerStreaks);
   });
+  if (map) map.getContainer().dataset.traces = String(layerStreaks.getLayers().length);
 }
+function dropStream() { if (ws) ws.close(); }
+setInterval(() => { if (mapReady) drawStreaks(); }, 2000);
 function feedRow(r) {
   return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
     "<b>" + esc(r.who || "—") + "</b> <span class='small'>" + esc(r.txt || "") + "</span>" +
@@ -220,15 +318,21 @@ function feedRow(r) {
 
 function renderFeed() {
   const names = ["ADVERT", "CHANNEL", "DM", "TRACE", "PATH", "CONTROL"];
-  const chips = names.map((n, i) => "<button data-g='" + n + "' class='" + (S.groups && S.groups[i] ? "on" : "") + "'>" + n + "</button>").join("");
-  const rows = (S.feed || []).filter((r, i) => {
+  if (!S.groups || S.groups.length < names.length) S.groups = [true, true, true, true, true, false];
+  const chips = names.map((n, i) => "<button data-g='" + n + "' class='" + (S.groups[i] ? "on" : "") + "'>" + n + "</button>").join("");
+  const matched = (S.feed || []).filter((r) => {
     const idx = names.indexOf(r.group);
-    return idx < 0 || !S.groups || S.groups[idx];
-  }).map(feedRow).join("") || "<div class='pad muted'>Nothing in the feed yet.</div>";
-  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='chips row'>" + chips + "</div></div><div class='list'>" + rows + "</div>";
+    return idx < 0 || S.groups[idx];
+  });
+  const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
+    ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
+  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='chips row' id='filters'>" + chips + "</div></div><div class='list' id='feedlist'>" + rows + "</div>";
   $("#view").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
     const i = names.indexOf(b.dataset.g);
-    send({ op: "filter", group: b.dataset.g, on: !(S.groups && S.groups[i]) });
+    S.groups[i] = !S.groups[i];
+    if (b.dataset.g === "CONTROL" && S.settings) S.settings.showControl = S.groups[i];
+    send({ op: "filter", group: b.dataset.g, on: !!S.groups[i] });
+    renderFeed();
   });
 }
 
@@ -282,20 +386,51 @@ function renderChatter() {
   const msgs = shown.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
     "<div class='small'>" + ago(m.ts) + (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + "</div></div>").join("") ||
     "<div class='pad muted'>" + (hist.length && !shown.length ? "Nothing in this view. Try All messages." : "Open a channel to load its recent messages.") + "</div>";
+  const radioCh = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === key);
+  const radioConv = radioCh && ((S.radio.convs) || []).find((c) => c.channel && c.id === "c:" + radioCh.idx);
+  const statusName = ["", "sending", "sent", "delivered", "failed"];
+  const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => "<div class='small'>" + esc(m.text) + " · " +
+    esc(statusName[m.status] || "") + "</div>").join("");
+  const composer = radioCh
+    ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
+      (mine ? "<div class='pad'>" + mine + "</div>" : "")
+    : "<div class='pad small'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
   const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
     (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
   $("#view").innerHTML = "<div class='split'><div class='side'>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
-    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button></div><div class='list'>" + msgs + "</div></div></div>";
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button></div><div class='list'>" + msgs + "</div>" + composer + "</div></div>";
   $("#view").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
     openChan = el.dataset.n;
     send({ op: "history", channel: el.dataset.n, hash: el.dataset.h });
     renderChatter();
   });
   const mute = $("#mute");
-  if (mute) mute.onclick = () => send({ op: "mute", channel: openChan, on: !muted });
+  if (mute) mute.onclick = () => {
+    const name = openChan || "";
+    const cur = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const next = muted ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : cur.concat([name]);
+    if (!S.settings) S.settings = {};
+    S.settings.mutedChannels = next.join(", ");
+    send({ op: "mute", channel: name, on: !muted });
+    renderChatter();
+  };
   const sel = $("#chatterScope");
-  if (sel) sel.onchange = () => send({ op: "chatterScope", scope: sel.value });
+  if (sel) sel.onchange = () => {
+    if (!S.settings) S.settings = {};
+    S.settings.chatterScope = sel.value;
+    send({ op: "chatterScope", scope: sel.value });
+    renderChatter();
+  };
+  const say = document.getElementById("chatsay");
+  if (say) say.onsubmit = (ev) => {
+    ev.preventDefault();
+    const text = new FormData(say).get("text");
+    const ch = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === (openChan || "").replace(/^#/, "").toLowerCase());
+    if (text && ch) send({ op: "send", conv: "c:" + ch.idx, text });
+    say.reset();
+    toast("Sending", "");
+  };
 }
 
 function renderNodes() {
@@ -311,7 +446,11 @@ function renderNodes() {
   $("#view").innerHTML = "<div class='pad'><h2>My Nodes</h2><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" +
     "<div class='grid cards'>" + (cards || "<div class='card muted'>None yet. Tap a node on the map.</div>") + "</div>" +
     "<form id='addnode' class='row' style='margin-top:14px'><input name='name' placeholder='Name or key prefix'><button>Add</button></form></div>";
-  $("#view").querySelectorAll(".card button").forEach((b) => b.onclick = () => send({ op: "mynode", key: b.dataset.k, name: "", on: false }));
+  $("#view").querySelectorAll(".card button").forEach((b) => b.onclick = () => {
+    S.myNodes = (S.myNodes || []).filter((c) => c.key !== b.dataset.k);
+    send({ op: "mynode", key: b.dataset.k, name: "", on: false });
+    renderNodes();
+  });
   $("#addnode").onsubmit = (ev) => {
     ev.preventDefault();
     const name = new FormData(ev.target).get("name");
@@ -327,7 +466,10 @@ function renderMesh() {
   if (meshTab === "chats") body = meshChats(r);
   else if (meshTab === "contacts") body = meshContacts(r);
   else if (meshTab === "repeaters") body = meshRepeaters(r);
-  else body = meshRadio(r);
+  else {
+    try { body = meshRadio(r); }
+    catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
+  }
   $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
   $("#view").querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { meshTab = b.dataset.t; renderMesh(); });
   wireMesh(r);
@@ -350,9 +492,10 @@ function meshContacts(r) {
     "</span><div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
+    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
-  return "<div class='list'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
+  return "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
 }
 function meshRepeaters(r) {
   const reps = (r.contacts || []).filter((c) => c.type === 2 || c.type === 3);
@@ -377,23 +520,197 @@ function meshRepeaters(r) {
     "<p class='small'>" + esc(((r.trace && r.trace.route) || []).join(" → ")) + "</p>" +
     "<p class='small'>Path discovery: " + esc((r.path && r.path.note) || "") + " " + esc(((r.path && r.path.out) || []).join(" ")) + "</p></div></div>";
 }
-function meshRadio(r) {
-  const pct = r.battMv > 3000 ? Math.round(Math.max(0, Math.min(100, (r.battMv - 3300) / 9))) : null;
-  return "<div class='pad grid'><div class='card'><b>" + esc(r.selfName || "Radio") + "</b><div class='small'>" + esc(r.status || "") +
-    "</div><div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + "</div>" +
-    "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "battery unknown") +
-    " · " + esc(r.transport || "") + "</div>" +
-    "<div class='small mono'>" + esc(r.selfKey || "") + "</div></div>" +
-    "<div class='row'><button class='btn' id='advert'>Advert</button><button class='btn' id='stats'>Stats</button><button class='btn' id='sync'>Sync</button>" +
-    "<button class='btn' id='reboot'>Reboot radio</button></div>" +
-    "<form id='name' class='row'><input name='name' placeholder='Advert name' value='" + esc(r.selfName || "") + "'><button>Rename</button></form>" +
-    "<form id='pwr' class='row'><input name='dbm' type='number' value='" + (r.txPower || 0) + "'><button>TX power</button></form>" +
-    "<div class='card small'>Noise " + (r.stats ? r.stats.noise : "—") + " dBm · RSSI " + (r.stats ? r.stats.lastRssi : "—") +
-    " · SNR " + (r.stats ? r.stats.lastSnr : "—") + "<br>Heard " + (r.stats ? r.stats.recv : "—") + " · sent " + (r.stats ? r.stats.sent : "—") +
-    "<br>" + esc((r.discovery && r.discovery.note) || "") +
-    ((r.discovery && r.discovery.found) || []).map((n) => "<div>" + esc(n.key) + " they " + n.they + " / we " + n.we + " dB</div>").join("") +
-    "</div></div>";
+const RADIO_PRESETS = [
+  ["USA / Canada", 910.525, 62.5, 7, 5],
+  ["EU / UK (Narrow)", 869.618, 62.5, 8, 5],
+  ["Australia (Narrow)", 916.575, 62.5, 7, 5],
+  ["New Zealand (Narrow)", 917.375, 62.5, 7, 5],
+  ["Australia", 915.8, 250, 10, 5],
+  ["EU / UK (Long Range)", 869.525, 250, 11, 5]
+];
+function presetIndex(r) {
+  return RADIO_PRESETS.findIndex((p) => Math.abs(p[1] - (r.freq || 0)) < 0.002 && Math.abs(p[2] - (r.bw || 0)) < 0.1 && p[3] === r.sf);
 }
+function radioDesk(r) {
+  r = r || {};
+  const pct = r.battMv > 3000 ? Math.round(Math.max(0, Math.min(100, (r.battMv - 3300) / 9))) : null;
+  const kinds = ["public", "hashtag", "private"];
+  const cur = presetIndex(r);
+  const presets = RADIO_PRESETS.map((p, i) => "<button type='button' class='btn" + (i === cur ? " primary" : "") + "' data-preset='" + i + "'>" +
+    esc(p[0]) + (i === cur ? " · current" : "") + "</button>").join("");
+  const chans = (r.channels || []).map((c) => "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " +
+    esc(kinds[c.kind] || "channel") + "</span>" +
+    (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
+    "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
+    "<input name='secret' placeholder='new secret hex, optional'><button>Save</button></form>" +
+    "<button class='btn' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
+    "<div class='muted'>No channels on the radio yet.</div>";
+  const people = (r.contacts || []).map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+    ["", "companion", "repeater", "room", "sensor"][c.type] + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") + "</span>" +
+    "<div class='row' style='margin-top:6px'>" +
+    "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
+    "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
+    "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("") ||
+    "<div class='muted'>No contacts yet.</div>";
+  const st = r.stats || {};
+  return "<div class='grid' id='radiodesk'>" +
+    "<div class='card'><h2>This radio</h2><b>" + esc(r.selfName || "No name yet") + "</b>" +
+    "<div class='small'>" + esc(r.status || "offline") + " · " + esc(r.transport || "") + (r.link ? " · " + esc(r.link) : "") + "</div>" +
+    "<div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + (r.fwCode ? " · firmware code " + r.fwCode : "") + "</div>" +
+    "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "Battery not reported yet") + "</div>" +
+    "<div class='small mono'>" + esc(r.selfKey || "") + "</div>" +
+    "<div class='small'>Noise " + (st.noise != null ? st.noise + " dBm" : "—") + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
+    " · SNR " + (st.lastSnr != null ? st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
+    "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
+    "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
+    "<button class='btn' id='rdreboot'>Reboot radio</button></div></div>" +
+    "<div class='card'><h2>Name and hello</h2><p class='small'>The name is what other radios see. Say hello after you change it or the location.</p>" +
+    "<form id='rdname' class='row'><input name='name' maxlength='31' value='" + esc(r.selfName || "") + "'><button>Save name</button></form>" +
+    "<div class='row'><button class='btn' id='rdnear'>Hello nearby (zero hop)</button><button class='btn primary' id='rdflood'>Hello everywhere (flood)</button></div></div>" +
+    "<div class='card'><h2>Location</h2><p class='small'>" + (r.locPolicy ? "Location is included when you say hello." : "Location is not included in hellos.") + "</p>" +
+    "<form id='rdloc' class='grid'><div class='row'><input name='lat' type='number' step='0.000001' value='" + (r.hasLoc ? r.lat : "") + "' placeholder='Latitude'>" +
+    "<input name='lon' type='number' step='0.000001' value='" + (r.hasLoc ? r.lon : "") + "' placeholder='Longitude'></div>" +
+    "<label class='row'><input type='checkbox' name='share'" + (r.locPolicy ? " checked" : "") + "> Include location in adverts</label>" +
+    "<div class='row'><button type='button' class='btn' id='rdarea'>Use area location</button><button type='submit'>Save location</button></div></form>" +
+    "<p class='small'>" + (r.manualAdd ? "New radios are not added automatically." : "New radios you hear are added to contacts automatically.") + "</p>" +
+    "<button class='btn' id='rdauto'>" + (r.manualAdd ? "Add them automatically" : "Stop auto-adding") + "</button></div>" +
+    "<div class='card'><h2>Region</h2><p class='small'>Now " + (r.freq ? Number(r.freq).toFixed(3) + " MHz, BW " + r.bw + " kHz, SF" + r.sf + ", CR" + r.cr : "not reported yet") +
+    ". Everyone nearby has to use the same settings, or you will not hear each other. If a local group gave you different numbers, use theirs.</p>" +
+    "<div class='row' id='rdpresets'>" + presets + "</div>" +
+    "<form id='rdcustom' class='row'><input name='freq' type='number' step='0.001' value='" + (r.freq || "") + "' placeholder='MHz'>" +
+    "<input name='bw' type='number' step='0.1' value='" + (r.bw || "") + "' placeholder='BW kHz'>" +
+    "<input name='sf' type='number' value='" + (r.sf || "") + "' placeholder='SF'>" +
+    "<input name='cr' type='number' value='" + (r.cr || "") + "' placeholder='CR'><button>Save custom</button></form>" +
+    "<p class='small'>Transmit power is " + (r.txPower || 0) + " dBm (max " + (r.maxTx || 22) + "). Higher reaches further and uses more battery.</p>" +
+    "<div class='row'><button class='btn' data-dbm='10'>Low 10 dBm</button><button class='btn' data-dbm='17'>Normal 17 dBm</button>" +
+    "<button class='btn' data-dbm='" + (r.maxTx || 22) + "'>Max " + (r.maxTx || 22) + " dBm</button></div></div>" +
+    "<div class='card'><h2>Channels</h2><p class='small'>Public, a #hashtag, or a private channel with a secret. A meshcore:// link from someone else pastes in here.</p>" +
+    "<form id='rdjoin' class='row'><input name='link' placeholder='#hashtag or meshcore://channel/add?…'><button>Add</button></form>" +
+    "<div class='row'><form id='rdpriv' class='row'><input name='name' placeholder='New private channel'><button>Create</button></form>" +
+    "<button class='btn' id='rdpub'>Add Public</button></div>" + chans + "</div>" +
+    "<div class='card'><h2>Contacts on the radio</h2><div class='list' id='rdcontacts'>" + people + "</div></div>" +
+    "<div class='card'><h2>Bluetooth PIN on the radio</h2><p class='small'>This changes the PIN stored on the Heltec. The next Bluetooth connection has to use it. USB does not use this PIN. Also put the new PIN in Settings so the Pi can answer it.</p>" +
+    "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='6 digits'><button>Change radio PIN</button></form></div>" +
+    "</div>";
+}
+function wireRadioDesk() {
+  const root = document.getElementById("radiodesk");
+  if (!root) return;
+  const click = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  const name = document.getElementById("rdname");
+  if (name) name.onsubmit = (ev) => {
+    ev.preventDefault();
+    const n = new FormData(name).get("name");
+    if (!n) return;
+    send({ op: "setname", name: n });
+    toast("Saving name", "Say hello so other radios see it.");
+  };
+  click("rdnear", () => { send({ op: "advert", flood: false }); toast("Hello sent nearby", ""); });
+  click("rdflood", () => { send({ op: "advert", flood: true }); toast("Hello sent across the mesh", ""); });
+  click("rdstats", () => { send({ op: "stats" }); toast("Asked the radio for stats", ""); });
+  click("rdclock", () => { send({ op: "clock" }); toast("Setting the radio clock", ""); });
+  click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
+  click("rdarea", () => {
+    const c = (S && S.center) || [0, 0];
+    const lat = root.querySelector("input[name=lat]");
+    const lon = root.querySelector("input[name=lon]");
+    if (lat) lat.value = (Math.round(c[0] * 100) / 100).toFixed(2);
+    if (lon) lon.value = (Math.round(c[1] * 100) / 100).toFixed(2);
+    const share = root.querySelector("input[name=share]");
+    if (share) share.checked = true;
+  });
+  const loc = document.getElementById("rdloc");
+  if (loc) loc.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(loc);
+    send({ op: "location", share: fd.get("share") === "on", lat: Number(fd.get("lat")), lon: Number(fd.get("lon")) });
+    toast("Saving location", "");
+  };
+  click("rdauto", () => {
+    const manual = S && S.radio && S.radio.manualAdd;
+    send({ op: "autoadd", on: !!manual });
+    toast(manual ? "New radios will be added" : "Auto-add turned off", "");
+  });
+  root.querySelectorAll("#rdpresets button").forEach((b) => b.onclick = () => {
+    const p = RADIO_PRESETS[Number(b.dataset.preset)];
+    if (!p) return;
+    if (!confirm("Switch the radio to " + p[0] + " (" + p[1] + " MHz, BW " + p[2] + ", SF" + p[3] + ", CR" + p[4] + ")?\n\nEveryone near you has to use the same settings, or you will not hear each other.")) return;
+    send({ op: "setradio", freq: p[1], bw: p[2], sf: p[3], cr: p[4] });
+    toast("Saving " + p[0], "");
+  });
+  const custom = document.getElementById("rdcustom");
+  if (custom) custom.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(custom);
+    const freq = Number(fd.get("freq")), bw = Number(fd.get("bw")), sf = Number(fd.get("sf")), cr = Number(fd.get("cr"));
+    if (!confirm("Save custom radio settings (" + freq + " MHz, BW " + bw + ", SF" + sf + ", CR" + cr + ")?\n\nA mismatch with the rest of your area means you will stop hearing them.")) return;
+    send({ op: "setradio", freq, bw, sf, cr });
+  };
+  root.querySelectorAll("[data-dbm]").forEach((b) => b.onclick = () => send({ op: "txpower", dbm: Number(b.dataset.dbm) }));
+  const join = document.getElementById("rdjoin");
+  if (join) join.onsubmit = (ev) => {
+    ev.preventDefault();
+    const raw = String(new FormData(join).get("link") || "").trim();
+    if (!raw) return;
+    if (raw.startsWith("meshcore://")) {
+      let name = "", secret = "";
+      try {
+        const u = new URL(raw);
+        name = u.searchParams.get("name") || "";
+        secret = u.searchParams.get("secret") || "";
+      } catch (e) { toast("That link could not be read", ""); return; }
+      if (secret) send({ op: "channel", action: "private", name, secret });
+      else send({ op: "channel", action: "hashtag", name });
+    } else send({ op: "channel", action: "hashtag", name: raw });
+    join.reset();
+  };
+  const priv = document.getElementById("rdpriv");
+  if (priv) priv.onsubmit = (ev) => {
+    ev.preventDefault();
+    send({ op: "channel", action: "private", name: new FormData(priv).get("name") });
+    priv.reset();
+  };
+  click("rdpub", () => send({ op: "channel", action: "public" }));
+  root.querySelectorAll(".rdrename").forEach((form) => form.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const secret = String(fd.get("secret") || "").trim();
+    if (secret) send({ op: "channel", action: "update", idx: Number(form.dataset.idx), name: fd.get("name"), secret });
+    else send({ op: "channel", action: "rename", idx: Number(form.dataset.idx), name: fd.get("name") });
+  });
+  root.querySelectorAll("[data-act=chremove]").forEach((b) => b.onclick = () => {
+    if (!confirm("Remove " + (b.dataset.name || "this channel") + " from the radio?")) return;
+    send({ op: "channel", action: "remove", idx: Number(b.dataset.idx) });
+  });
+  root.querySelectorAll("#rdcontacts button").forEach((b) => b.onclick = () => {
+    const k = b.dataset.k;
+    if (b.dataset.act === "dm") {
+      meshTab = "chats";
+      openConv = "d:" + k.slice(0, 12);
+      show("mesh");
+    } else if (b.dataset.act === "share") {
+      send({ op: "share", key: k });
+      toast("Sharing with radios in range", "");
+    } else if (b.dataset.act === "reset") {
+      if (!confirm("Forget the saved route to this contact? The next message searches the mesh.")) return;
+      send({ op: "resetpath", key: k });
+    } else if (b.dataset.act === "drop") {
+      if (!confirm("Remove this contact from the radio?")) return;
+      send({ op: "remove", key: k });
+    }
+  });
+  const pin = document.getElementById("rdpin");
+  if (pin) pin.onsubmit = (ev) => {
+    ev.preventDefault();
+    const p = String(new FormData(pin).get("pin") || "");
+    if (!/^\d{6}$/.test(p)) { toast("The PIN must be 6 digits", ""); return; }
+    if (!confirm("Change the Bluetooth PIN stored on the radio? USB keeps working. The next Bluetooth connection needs this PIN.")) return;
+    send({ op: "pin", pin: Number(p) });
+    pin.reset();
+  };
+}
+function meshRadio(r) { return radioDesk(r); }
 function wireMesh(r) {
   $("#view").querySelectorAll(".conv").forEach((el) => el.onclick = () => {
     openConv = el.dataset.id;
@@ -409,36 +726,44 @@ function wireMesh(r) {
   };
   const msgs = $("#msgs");
   if (msgs) msgs.scrollTop = msgs.scrollHeight;
-  $("#view").querySelectorAll(".contact button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll("#meshcontacts button").forEach((b) => b.onclick = () => {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
       meshTab = "chats";
       openConv = "d:" + k.slice(0, 12);
       renderMesh();
-    } else if (b.dataset.act === "fav") send({ op: "fav", key: k, on: b.dataset.on === "1" });
-    else if (b.dataset.act === "reset") send({ op: "resetpath", key: k });
-    else if (b.dataset.act === "drop") send({ op: "remove", key: k });
+    } else if (b.dataset.act === "fav") {
+      const c = (r.contacts || []).find((x) => x.key === k);
+      if (c) c.fav = b.dataset.on === "1";
+      send({ op: "fav", key: k, on: b.dataset.on === "1" });
+      renderMesh();
+    } else if (b.dataset.act === "share") {
+      send({ op: "share", key: k });
+      toast("Sharing with radios in range", "");
+    } else if (b.dataset.act === "reset") {
+      if (!confirm("Forget the saved route to this contact? The next message searches the mesh.")) return;
+      send({ op: "resetpath", key: k });
+    } else if (b.dataset.act === "drop") {
+      if (!confirm("Remove this contact from the radio?")) return;
+      if (r.contacts) r.contacts = r.contacts.filter((x) => x.key !== k);
+      send({ op: "remove", key: k });
+      renderMesh();
+    }
   });
   const rep = $("#rep");
   if (rep) rep.onchange = () => { pickedRepeater = rep.value; renderMesh(); };
   const key = pickedRepeater;
   const click = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
-  click("#trace", () => send({ op: "trace", key }));
-  click("#path", () => send({ op: "path", key }));
-  click("#who", () => send({ op: "discover" }));
+  click("#trace", () => { send({ op: "trace", key }); toast("Tracing", ""); });
+  click("#path", () => { send({ op: "path", key }); toast("Finding a route", ""); });
+  click("#who", () => { send({ op: "discover" }); toast("Asking who can hear this radio", ""); });
   click("#login", () => send({ op: "login", key, password: $("#rpw").value }));
   click("#rstat", () => send({ op: "statusreq", key }));
   click("#rneigh", () => send({ op: "neigh", key }));
   const cli = $("#cli");
   if (cli) cli.onsubmit = (ev) => { ev.preventDefault(); send({ op: "cli", key, cmd: new FormData(cli).get("cmd") }); };
-  click("#advert", () => send({ op: "advert", flood: true }));
-  click("#stats", () => send({ op: "stats" }));
-  click("#sync", () => send({ op: "sync" }));
-  click("#reboot", () => { if (confirm("Reboot the companion radio?")) send({ op: "reboot" }); });
-  const name = $("#name");
-  if (name) name.onsubmit = (ev) => { ev.preventDefault(); send({ op: "setname", name: new FormData(name).get("name") }); };
-  const pwr = $("#pwr");
-  if (pwr) pwr.onsubmit = (ev) => { ev.preventDefault(); send({ op: "txpower", dbm: Number(new FormData(pwr).get("dbm")) }); };
+  click("#sync", () => { send({ op: "sync" }); toast("Fetching the next message", ""); });
+  wireRadioDesk();
 }
 
 function renderStatus() {
@@ -459,7 +784,10 @@ function renderStatus() {
   $("#view").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
     rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl></div>" +
     "<p><button class='btn' id='test'>Test alert</button></p></div>";
-  $("#test").onclick = () => send({ op: "testalert" });
+  $("#test").onclick = () => {
+    send({ op: "testalert" });
+    toast("Test alert", "If the stream is up, the server confirms it here too.");
+  };
 }
 
 function field(name, label, value, type) {
@@ -488,6 +816,7 @@ function renderSettings() {
     field("mutedChannels", "Muted channels", s.mutedChannels) +
     "<label>Map<select name='mapStyle'><option" + (s.mapStyle === "dark" ? " selected" : "") + ">dark</option><option" +
     (s.mapStyle === "light" ? " selected" : "") + ">light</option><option" + (s.mapStyle === "none" ? " selected" : "") + ">none</option></select></label>" +
+    field("traceMin", "Map traces fade after (minutes, 0 keeps them)", s.traceMin != null ? s.traceMin : 10, "number") +
     field("tz", "Time zone (POSIX)", s.tz) +
     field("listen", "Listen address (applies on restart)", s.listen) +
     field("port", "Port (applies on restart)", s.port, "number") +
@@ -505,9 +834,8 @@ function renderSettings() {
     "<div class='row'><button type='submit'>Save</button><button type='button' id='forget' class='btn'>Forget Bluetooth radio</button></div>" +
     "<p class='small'>Nothing from your radio is sent to CoreScope. Radio only never contacts it. The page listens on your LAN" +
     (s.runningListen ? " (" + esc(s.runningListen) + ")" : "") + ". Set a password if other people share the network.</p></form>" +
-    "<div class='card' style='margin-top:12px'><h2>Channels on the radio</h2><form id='htag' class='row'><input name='name' placeholder='#hashtag'><button>Join hashtag</button></form>" +
-    "<form id='priv' class='row'><input name='name' placeholder='Private channel name'><button>Create private</button></form>" +
-    "<button class='btn' id='pub'>Add Public</button></div></div>";
+    "<h2 style='margin-top:18px'>Radio</h2><p class='muted'>The companion on USB or Bluetooth. Same commands the MeshCore phone app sends. Nothing here is forwarded to CoreScope.</p>" +
+    radioDesk(S.radio) + "</div>";
   $("#cfg").onsubmit = (ev) => {
     ev.preventDefault();
     const fd = new FormData(ev.target);
@@ -527,6 +855,7 @@ function renderSettings() {
       myNodesText: fd.get("myNodesText"),
       mutedChannels: fd.get("mutedChannels"),
       mapStyle: fd.get("mapStyle"),
+      traceMin: Number(fd.get("traceMin")),
       tz: fd.get("tz"),
       listen: fd.get("listen"),
       port: Number(fd.get("port")),
@@ -544,12 +873,13 @@ function renderSettings() {
     const pw = fd.get("password");
     if (pw) body.password = pw;
     send(body);
+    if (!S.settings) S.settings = {};
+    S.settings.traceMin = body.traceMin;
+    S.settings.mapStyle = body.mapStyle;
     toast("Saving settings", "");
   };
-  $("#forget").onclick = () => send({ op: "forget" });
-  $("#htag").onsubmit = (ev) => { ev.preventDefault(); send({ op: "channel", action: "hashtag", name: new FormData(ev.target).get("name") }); };
-  $("#priv").onsubmit = (ev) => { ev.preventDefault(); send({ op: "channel", action: "private", name: new FormData(ev.target).get("name") }); };
-  $("#pub").onclick = () => send({ op: "channel", action: "public" });
+  $("#forget").onclick = () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); };
+  wireRadioDesk();
 }
 
 function show(name) {
@@ -571,23 +901,80 @@ function show(name) {
 }
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
 
+function stopPoll() {
+  if (!pollTimer) return;
+  clearInterval(pollTimer);
+  pollTimer = null;
+}
+function startPoll() {
+  if (pollTimer) return;
+  const tick = async () => {
+    via = "poll";
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.ok) {
+        apply(await res.json());
+        if (link !== "live") link = "polling";
+      }
+      const nr = await fetch("/api/nodes", { cache: "no-store" });
+      if (nr.ok) apply(await nr.json());
+      if (S) paintChrome();
+    } catch (e) {
+      link = "reconnecting";
+      if (S) paintChrome();
+    } finally {
+      via = "ws";
+    }
+  };
+  pollTimer = setInterval(tick, 1000);
+  tick();
+}
+function connect() {
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let sock;
+  try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
+  catch (e) { link = "reconnecting"; startPoll(); scheduleConnect(); return; }
+  ws = sock;
+  sock.onmessage = (ev) => {
+    if (sock !== ws) return;
+    via = "ws";
+    try { apply(JSON.parse(ev.data)); } catch (e) {}
+  };
+  sock.onclose = () => {
+    if (sock !== ws) return;
+    if (link === "live" || link === "connecting") link = "reconnecting";
+    if (S) paintChrome();
+    startPoll();
+    scheduleConnect();
+  };
+  sock.onerror = () => { try { sock.close(); } catch (e) {} };
+}
+function scheduleConnect() {
+  if (connectTimer) return;
+  connectTimer = setTimeout(() => { connectTimer = null; connect(); }, 1500);
+}
+setInterval(() => {
+  if (link === "live" && lastPush && Date.now() - lastPush > 3000) {
+    link = "reconnecting";
+    if (S) paintChrome();
+    startPoll();
+    if (ws && ws.readyState === 1) { try { ws.close(); } catch (e) {} }
+  } else if (link !== "live" && !pollTimer) startPoll();
+}, 1000);
 async function boot() {
-  const res = await fetch("/api/state");
+  const res = await fetch("/api/state", { cache: "no-store" });
   if (res.status === 401) {
     $("#login").classList.remove("hidden");
     return;
   }
   $("#login").classList.add("hidden");
+  via = "poll";
   apply(await res.json());
-  const nr = await fetch("/api/nodes");
+  const nr = await fetch("/api/nodes", { cache: "no-store" });
   if (nr.ok) apply(await nr.json());
+  via = "ws";
   connect();
-}
-function connect() {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(proto + "://" + location.host + "/ws");
-  ws.onmessage = (ev) => { try { apply(JSON.parse(ev.data)); } catch (e) {} };
-  ws.onclose = () => setTimeout(connect, 1500);
 }
 $("#loginForm").onsubmit = async (ev) => {
   ev.preventDefault();

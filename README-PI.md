@@ -121,6 +121,44 @@ Settings → **Live data**, the same three modes as the panel:
 
 Your radio's packets, contacts, and chats are never attached to a CoreScope request. Area lookup (a city or postcode that is not already `lat, lon`) goes to Nominatim and sends only that place name.
 
+## Radio desk
+
+Settings → **Radio**, and the same panel on Mesh → **Radio**, talks to the companion the way the MeshCore phone app does. USB (Companion Radio USB on a Heltec) and Bluetooth use the same commands. Nothing on this panel is sent to CoreScope.
+
+- **Name** (`CMD_SET_ADVERT_NAME`). Save it, then say hello so other radios pick it up.
+- **Hello nearby** is a zero-hop advert. **Hello everywhere** is a flood advert (`CMD_SEND_SELF_ADVERT`).
+- **Location.** Type latitude and longitude, or **Use area location** to copy the map area (rounded to about a kilometre). **Include location in adverts** is the companion's location policy (`CMD_SET_ADVERT_LATLON` and `CMD_SET_OTHER_PARAMS`).
+- **Region.** The same presets as the phone app (USA / Canada, EU / UK narrow and long range, Australia, New Zealand). A custom MHz / bandwidth / SF / CR row is there too. Both ask you to confirm, because a mismatch with the rest of your area means you stop hearing them (`CMD_SET_RADIO_PARAMS`). Transmit power is Low, Normal, or Max (`CMD_SET_RADIO_TX_POWER`).
+- **Set clock from the Pi** (`CMD_SET_DEVICE_TIME`). The same command is sent once when the radio connects, if the Pi's clock is set.
+- **This radio** shows model, firmware, battery, public key, and the stats block (noise, RSSI, SNR, uptime, heard, sent) when the firmware answers `CMD_GET_STATS`.
+- **Channels.** Add Public, a `#hashtag`, a new private channel, or paste a `meshcore://channel/add?name=…&secret=…` link. Rename a slot, optionally replace its secret, or remove it (`CMD_SET_CHANNEL`). Remove asks first.
+- **Contacts.** List, open a chat, share with radios in direct range (`CMD_SHARE_CONTACT`), reset the saved path (`CMD_RESET_PATH`), or remove (`CMD_REMOVE_CONTACT`). Remove and reset path ask first. Favourite is on Mesh → Contacts.
+- **Messages.** Mesh → Chats sends direct messages and channel messages and shows sending / sent / delivered / failed. Chatter has a composer when that channel is also on the radio, and shows the delivery word on messages you sent. A direct message can also be started from a contact.
+- **Repeaters and rooms.** Mesh → Repeaters: login (guest or admin), status, neighbours, CLI, trace, and path discovery. **Who can hear me** is on that tab too.
+- **Reboot** asks first (`CMD_REBOOT`). **Change radio PIN** asks first and only affects the next Bluetooth connection (`CMD_SET_DEVICE_PIN`). Put the same PIN in Settings so the Pi can answer it.
+- **Auto-add.** Turn off if you do not want every heard radio kept as a contact.
+
+Checked against the fake companion (it acks these frames and the published state updates). Not re-run on a Heltec V3 over USB in this pass. The bytes are the same ones the panel sends.
+
+### Phone-app checklist
+
+| Phone app | On this desk |
+|---|---|
+| DMs and channel messages, with sending / sent / delivered / failed | Yes. Delivered and failed need a real ack from the mesh. The fake companion only advances a send to sent. |
+| Contacts: list, favourite, remove, reset path, share | Yes |
+| Adverts, zero-hop and flood | Yes |
+| Name, location, include location in adverts | Yes |
+| Region presets, custom radio params, TX power | Yes, with a confirm on region changes |
+| Clock set from the phone | Yes, from the Pi's clock |
+| Battery, model, firmware, stats | Yes, when the firmware reports them |
+| Channels: public, hashtag, private, share link, rename, remove | Yes. Paste a share link. There is no camera QR scanner. |
+| Repeater / room login, status, neighbours, admin CLI | Yes |
+| Trace and path discovery, who can hear me | Yes |
+| Reboot, Bluetooth PIN on the radio | Yes, both ask first |
+| Push notifications, background BLE while the phone is locked | Not applicable. The Pi keeps the USB or Bluetooth session. |
+| Flashing firmware, or a full file browser of the radio's flash | Not in the companion command set this client speaks |
+| Sensor telemetry charts | Not decoded. The telemetry flag in the companion's other-params byte is kept and sent back unchanged when location or auto-add is saved. Map markers still show a sensor's role. |
+
 ## CoreScope
 
 Set **CoreScope server** to the instance for your region, and **Area** to a city, postcode, or `lat, lon`. **Radius** is how far around that point the My Nodes silence check and the first map view use.
@@ -163,13 +201,13 @@ GitHub Actions (`.github/workflows/pi.yml`) builds and runs that on `ubuntu-late
 
 - `pi/src` — Linux process: settings on disk, CoreScope client, USB serial, BlueZ, HTTP + WebSocket, demo radio
 - `pi/web` — the browser UI (Leaflet 1.9.4 is vendored under `pi/web/vendor`)
-- `src/core`, `src/app/demo.cpp`, `src/app/radio_bridge.cpp` — shared with the panel, unmodified
+- `src/core` — shared with the panel. The Pi desk calls a few extra companion methods (clock, updating a channel secret). The panel build still compiles them.
 
 The browser UI is not the LVGL UI. LVGL stays the panel and the desktop simulator.
 
 ## What was not run on hardware
 
-This tree was built and tested on x86_64 Linux, including the demo web UI and a pseudoterminal standing in for USB. It was **not** plugged into a Heltec V4, and BlueZ was not paired with a live radio. Expect to confirm on the Pi:
+This tree was built and tested on x86_64 Linux, including the demo web UI, a pseudoterminal standing in for USB, and the fake companion answering name, region, location, clock, advert, channel, and channel-send frames. The new Radio desk buttons were **not** clicked on a live Heltec V3. Companion USB on a Pi 5 and Chatter's channel list were confirmed earlier. Expect to confirm on the Pi:
 
 - The USB port name (`/dev/serial/by-id/…` is the stable one).
 - BLE pairing on a Pi 3 with a Heltec V4. The agent is KeyboardOnly, answers `RequestPasskey` with a uint32 while Connect or Pair is still in flight, and skips Pair when BlueZ already has the radio paired or trusted. That path is not confirmed on Brian's radio yet. If it still fails, pair once with `bluetoothctl` (see above) and restart the service.
