@@ -169,7 +169,9 @@ static void testDemoHttp() {
   opt.listen = "127.0.0.1";
   opt.port = 0;
   opt.demo = true;
-  opt.webRoot = "/workspace/pi/web";
+  // make -C pi runs with cwd = pi/. A GitHub checkout is not /workspace.
+  if (access("web/index.html", R_OK) == 0) opt.webRoot = "web";
+  else if (access("pi/web/index.html", R_OK) == 0) opt.webRoot = "pi/web";
   std::thread t([&] { app::run(opt); });
   for (int i = 0; i < 50 && app::boundPort() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   int port = app::boundPort();
@@ -187,6 +189,7 @@ static void testDemoHttp() {
   CHECK(body.find("Public") != std::string::npos);
   CHECK(body.find("\"source\":\"both\"") != std::string::npos);
   std::string page = httpGet("127.0.0.1", port, "/");
+  if (page.find("MESHtop") == std::string::npos) std::cerr << "index page was: " << page.substr(0, 180) << "\n";
   CHECK(page.find("MESHtop") != std::string::npos);
   CHECK(page.find("My Nodes") != std::string::npos);
   // switch to radio only and confirm the published source
