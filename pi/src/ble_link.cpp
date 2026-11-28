@@ -70,59 +70,130 @@ static const char *AGENT = "/org/meshtop/agent";
 static std::atomic<uint32_t> pinAtom{123456};
 static std::string txPath, rxPath;
 
+static const char *AGENT_XML =
+    "<node>"
+    "<interface name=\"org.bluez.Agent1\">"
+    "<method name=\"Release\"/>"
+    "<method name=\"RequestPinCode\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"pincode\" type=\"s\" direction=\"out\"/></method>"
+    "<method name=\"DisplayPinCode\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"pincode\" type=\"s\" direction=\"in\"/></method>"
+    "<method name=\"RequestPasskey\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"passkey\" type=\"u\" direction=\"out\"/></method>"
+    "<method name=\"DisplayPasskey\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"passkey\" type=\"u\" direction=\"in\"/><arg name=\"entered\" type=\"q\" direction=\"in\"/></method>"
+    "<method name=\"RequestConfirmation\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"passkey\" type=\"u\" direction=\"in\"/></method>"
+    "<method name=\"RequestAuthorization\"><arg name=\"device\" type=\"o\" direction=\"in\"/></method>"
+    "<method name=\"AuthorizeService\"><arg name=\"device\" type=\"o\" direction=\"in\"/>"
+    "<arg name=\"uuid\" type=\"s\" direction=\"in\"/></method>"
+    "<method name=\"Cancel\"/>"
+    "</interface>"
+    "<interface name=\"org.freedesktop.DBus.Introspectable\">"
+    "<method name=\"Introspect\"><arg name=\"xml\" type=\"s\" direction=\"out\"/></method>"
+    "</interface></node>";
+
+static std::string agentDevice(DBusMessage *msg) {
+  DBusMessageIter it;
+  if (!dbus_message_iter_init(msg, &it)) return "";
+  if (dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_OBJECT_PATH) return "";
+  const char *p = "";
+  dbus_message_iter_get_basic(&it, &p);
+  return p ? p : "";
+}
+static bool replySend(DBusConnection *c, DBusMessage *r) {
+  dbus_bool_t ok = r && dbus_connection_send(c, r, nullptr);
+  if (r) dbus_message_unref(r);
+  if (ok) dbus_connection_flush(c);
+  return ok;
+}
+
 static DBusHandlerResult agentMsg(DBusConnection *c, DBusMessage *msg, void *) {
   const char *iface = dbus_message_get_interface(msg);
   const char *member = dbus_message_get_member(msg);
-  if (!iface || !member || std::strcmp(iface, "org.bluez.Agent1") != 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
-  auto empty = [&]() {
+  if (!member) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  if (std::strcmp(member, "Introspect") == 0) {
     DBusMessage *r = dbus_message_new_method_return(msg);
-    if (r) {
-      dbus_connection_send(c, r, nullptr);
-      dbus_connection_flush(c);
-      dbus_message_unref(r);
-    }
+    const char *xml = AGENT_XML;
+    dbus_message_append_args(r, DBUS_TYPE_STRING, &xml, DBUS_TYPE_INVALID);
+    replySend(c, r);
     return DBUS_HANDLER_RESULT_HANDLED;
-  };
+  }
+  if (!iface || std::strcmp(iface, "org.bluez.Agent1") != 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  std::fprintf(stderr, "[ble] agent %s %s\n", member, agentDevice(msg).c_str());
   if (std::strcmp(member, "RequestPasskey") == 0) {
-    DBusMessage *r = dbus_message_new_method_return(msg);
+    // MeshCore's companion uses a static passkey and MITM. BlueZ asks the KeyboardOnly agent for a uint32.
     uint32_t p = pinAtom.load();
+    DBusMessage *r = dbus_message_new_method_return(msg);
     dbus_message_append_args(r, DBUS_TYPE_UINT32, &p, DBUS_TYPE_INVALID);
-    dbus_connection_send(c, r, nullptr);
-    dbus_connection_flush(c);
-    dbus_message_unref(r);
-    std::fprintf(stderr, "[ble] passkey requested, sending the saved PIN\n");
+    bool ok = replySend(c, r);
+    std::fprintf(stderr, "[ble] agent RequestPasskey reply uint32 %s\n", ok ? "sent" : "FAILED");
     return DBUS_HANDLER_RESULT_HANDLED;
   }
   if (std::strcmp(member, "RequestPinCode") == 0) {
-    DBusMessage *r = dbus_message_new_method_return(msg);
     std::string ps = std::to_string(pinAtom.load());
     const char *s = ps.c_str();
+    DBusMessage *r = dbus_message_new_method_return(msg);
     dbus_message_append_args(r, DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID);
-    dbus_connection_send(c, r, nullptr);
-    dbus_connection_flush(c);
-    dbus_message_unref(r);
+    bool ok = replySend(c, r);
+    std::fprintf(stderr, "[ble] agent RequestPinCode reply string %s\n", ok ? "sent" : "FAILED");
     return DBUS_HANDLER_RESULT_HANDLED;
   }
   if (std::strcmp(member, "RequestConfirmation") == 0 || std::strcmp(member, "RequestAuthorization") == 0 ||
       std::strcmp(member, "AuthorizeService") == 0 || std::strcmp(member, "Cancel") == 0 || std::strcmp(member, "Release") == 0 ||
-      std::strcmp(member, "DisplayPinCode") == 0 || std::strcmp(member, "DisplayPasskey") == 0)
-    return empty();
+      std::strcmp(member, "DisplayPinCode") == 0 || std::strcmp(member, "DisplayPasskey") == 0) {
+    DBusMessage *r = dbus_message_new_method_return(msg);
+    bool ok = replySend(c, r);
+    std::fprintf(stderr, "[ble] agent %s reply %s\n", member, ok ? "sent" : "FAILED");
+    return DBUS_HANDLER_RESULT_HANDLED;
+  }
+  std::fprintf(stderr, "[ble] agent %s not handled\n", member);
   return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
+static int64_t monoMs() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+// Pair and Connect block in BlueZ until the agent answers. send_with_reply_and_block can return
+// "Authentication Canceled" before this process dispatches RequestPasskey. Pump the bus ourselves
+// so the agent reply goes out while the call is still in flight.
 static DBusMessage *call(DBusConnection *c, const char *path, const char *iface, const char *method, DBusMessage *msg, int ms, std::string *err) {
-  DBusError e;
-  dbus_error_init(&e);
-  DBusMessage *r = dbus_connection_send_with_reply_and_block(c, msg, ms, &e);
-  dbus_message_unref(msg);
-  if (!r && err) {
-    *err = e.message ? e.message : e.name ? e.name : "dbus call failed";
-    std::fprintf(stderr, "[ble] %s.%s: %s\n", iface, method, err->c_str());
-  }
-  if (dbus_error_is_set(&e)) dbus_error_free(&e);
   (void)path;
-  (void)iface;
-  (void)method;
+  DBusPendingCall *pending = nullptr;
+  if (!dbus_connection_send_with_reply(c, msg, &pending, ms) || !pending) {
+    dbus_message_unref(msg);
+    if (err) *err = "couldn't send";
+    std::fprintf(stderr, "[ble] %s.%s: couldn't send\n", iface, method);
+    return nullptr;
+  }
+  dbus_message_unref(msg);
+  int64_t deadline = monoMs() + ms;
+  while (!dbus_pending_call_get_completed(pending)) {
+    int64_t left = deadline - monoMs();
+    if (left <= 0) break;
+    int wait = left > 200 ? 200 : (int)left;
+    dbus_connection_read_write_dispatch(c, wait);
+  }
+  DBusMessage *r = dbus_pending_call_steal_reply(pending);
+  dbus_pending_call_unref(pending);
+  if (!r) {
+    if (err) *err = "no reply";
+    std::fprintf(stderr, "[ble] %s.%s: no reply\n", iface, method);
+    return nullptr;
+  }
+  if (dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_ERROR) {
+    const char *name = dbus_message_get_error_name(r);
+    const char *text = nullptr;
+    DBusMessageIter it;
+    if (dbus_message_iter_init(r, &it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_STRING) dbus_message_iter_get_basic(&it, &text);
+    std::string why = text && text[0] ? text : (name ? name : "error");
+    if (err) *err = why;
+    std::fprintf(stderr, "[ble] %s.%s: %s\n", iface, method, why.c_str());
+    dbus_message_unref(r);
+    return nullptr;
+  }
   return r;
 }
 
@@ -231,7 +302,7 @@ static bool getProp(DBusConnection *c, const char *path, const char *iface, cons
 struct Dev {
   std::string path, name, addr;
   int rssi = -127;
-  bool paired = false, connected = false, resolved = false;
+  bool paired = false, trusted = false, connected = false, resolved = false;
   bool mesh = false;
 };
 
@@ -285,6 +356,7 @@ static std::vector<Dev> listDevices(DBusConnection *c) {
           else if (key && std::strcmp(key, "Address") == 0) d.addr = pv.s;
           else if (key && std::strcmp(key, "RSSI") == 0) d.rssi = pv.n;
           else if (key && std::strcmp(key, "Paired") == 0) d.paired = pv.b;
+          else if (key && std::strcmp(key, "Trusted") == 0) d.trusted = pv.b;
           else if (key && std::strcmp(key, "Connected") == 0) d.connected = pv.b;
           else if (key && std::strcmp(key, "ServicesResolved") == 0) d.resolved = pv.b;
           else if (key && std::strcmp(key, "UUIDs") == 0) {
@@ -471,8 +543,12 @@ static void loop() {
   DBusObjectPathVTable vt{};
   vt.message_function = agentMsg;
   dbus_error_init(&err);
-  dbus_connection_try_register_object_path(conn, AGENT, &vt, nullptr, &err);
-  if (dbus_error_is_set(&err)) dbus_error_free(&err);
+  if (!dbus_connection_try_register_object_path(conn, AGENT, &vt, nullptr, &err)) {
+    std::fprintf(stderr, "[ble] agent path not registered: %s\n", err.message ? err.message : "dbus error");
+    if (dbus_error_is_set(&err)) dbus_error_free(&err);
+  } else {
+    std::fprintf(stderr, "[ble] agent path %s\n", AGENT);
+  }
   dbus_connection_add_filter(conn, onSignal, nullptr, nullptr);
   dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'", nullptr);
   std::string adapter;
@@ -531,17 +607,25 @@ static void loop() {
         continue;
       }
       setBool(conn, adapter.c_str(), "org.bluez.Adapter1", "Powered", true);
-      const char *cap = "KeyboardOnly";
-      DBusMessage *m = dbus_message_new_method_call("org.bluez", "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent");
       const char *path = AGENT;
-      dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_STRING, &cap, DBUS_TYPE_INVALID);
+      const char *cap = "KeyboardOnly";
+      DBusMessage *m = dbus_message_new_method_call("org.bluez", "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent");
+      dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID);
       std::string e;
-      DBusMessage *r = call(conn, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", m, 8000, &e);
+      DBusMessage *r = call(conn, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", m, 4000, &e);
+      if (r) dbus_message_unref(r);
+      m = dbus_message_new_method_call("org.bluez", "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent");
+      dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_STRING, &cap, DBUS_TYPE_INVALID);
+      r = call(conn, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", m, 8000, &e);
+      bool registered = r != nullptr;
       if (r) dbus_message_unref(r);
       m = dbus_message_new_method_call("org.bluez", "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent");
       dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID);
       r = call(conn, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", m, 8000, &e);
+      bool isDefault = r != nullptr;
       if (r) dbus_message_unref(r);
+      std::fprintf(stderr, "[ble] agent %s KeyboardOnly, default %s\n", registered ? "registered" : "NOT registered", isDefault ? "yes" : "NO");
+      if (!registered || !isDefault) status(false, "Bluetooth agent didn't register. Pairing will fail until bluetoothd accepts it.");
       // LE only
       m = dbus_message_new_method_call("org.bluez", adapter.c_str(), "org.bluez.Adapter1", "SetDiscoveryFilter");
       DBusMessageIter args, dict, entry, var;
@@ -609,21 +693,33 @@ static void loop() {
     nextScan = 0;
     devPath = best->path;
     devName = best->name.empty() ? best->addr : best->name;
+    bool bonded = best->paired || best->trusted;
     call0(conn, adapter.c_str(), "org.bluez.Adapter1", "StopDiscovery", 4000, nullptr);
-    status(false, "Connecting to " + devName + "...");
-    if (!best->paired) {
-      status(false, "Pairing with " + devName + " (PIN)...");
-      std::string e;
-      DBusMessage *r = call0(conn, devPath.c_str(), "org.bluez.Device1", "Pair", 60000, &e);
-      if (!r) {
-        status(false, "Couldn't pair with " + devName + (e.empty() ? "" : " (" + e + ")"));
-        nextScan = now() + 5000;
-        continue;
-      }
-      dbus_message_unref(r);
-    }
+    auto connectDev = [&](std::string &err) {
+      return call0(conn, devPath.c_str(), "org.bluez.Device1", "Connect", 45000, &err);
+    };
     std::string e;
-    DBusMessage *r = call0(conn, devPath.c_str(), "org.bluez.Device1", "Connect", 45000, &e);
+    DBusMessage *r = nullptr;
+    if (bonded) {
+      std::fprintf(stderr, "[ble] %s is already %s in BlueZ, skipping Pair\n", devName.c_str(), best->paired ? "paired" : "trusted");
+      status(false, "Connecting to " + devName + " (already paired)...");
+      r = connectDev(e);
+    } else {
+      // The companion's link encrypts on connect (static passkey, MITM). Connect first so the
+      // agent can answer while that call is still open. Pair only if connect itself is refused.
+      std::fprintf(stderr, "[ble] connecting to %s; PIN is sent if the radio asks\n", devName.c_str());
+      status(false, "Connecting to " + devName + "...");
+      r = connectDev(e);
+      if (!r) {
+        std::fprintf(stderr, "[ble] connect failed, calling Pair\n");
+        status(false, "Pairing with " + devName + " (PIN)...");
+        DBusMessage *pr = call0(conn, devPath.c_str(), "org.bluez.Device1", "Pair", 60000, &e);
+        if (pr) {
+          dbus_message_unref(pr);
+          r = connectDev(e);
+        }
+      }
+    }
     if (!r) {
       status(false, "Couldn't connect to " + devName + (e.empty() ? "" : " (" + e + ")"));
       nextScan = now() + 5000;

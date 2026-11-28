@@ -19,9 +19,37 @@ A companion talks to one host at a time. Disconnect the phone app before the Pi 
 Use [flasher.meshcore.io](https://flasher.meshcore.io) and pick the Heltec V4.
 
 - **USB:** flash **Companion Radio (USB)**. The Pi speaks the serial frame format (`<` length payload from the Pi, `>` length payload from the radio) at the USB CDC port, usually `/dev/ttyACM0` or a name under `/dev/serial/by-id/`.
-- **Bluetooth:** flash **Companion Radio (BLE)**. Note the PIN (default `123456`). The Pi is a BLE central on the Nordic UART service, the same way the phone app is.
+- **Bluetooth:** flash **Companion Radio (BLE)**. Note the PIN (default `123456`). The Pi is a BLE central on the Nordic UART service, the same way the phone app is. The radio uses a fixed PIN with MITM, so the phone app has to be disconnected first: a companion accepts one Bluetooth host at a time.
 
-You can switch later. Settings → Radio link: **auto** (USB if a serial device is present, otherwise Bluetooth), **serial**, or **ble**.
+You can switch later. Settings → Radio link: **auto** (USB if a serial device is present, otherwise Bluetooth), **serial**, or **ble**. Put the radio's PIN in Settings before the first Bluetooth connection.
+
+### If Bluetooth pairing fails
+
+`journalctl -u meshtop-pi -f` should show `agent RequestPasskey` and then `reply uint32 sent` while it is still connecting. If the journal says `Authentication Canceled` and the passkey line comes after that, or pairing never finishes, bond the radio once with `bluetoothctl` and MESHtop will reuse it:
+
+```
+bluetoothctl
+power on
+agent KeyboardOnly
+default-agent
+scan on
+```
+
+Wait until the radio shows up (the name starts with `MeshCore`), then, using its address:
+
+```
+pair AA:BB:CC:DD:EE:FF
+```
+
+Type the radio's PIN and press enter.
+
+```
+trust AA:BB:CC:DD:EE:FF
+quit
+sudo systemctl restart meshtop-pi
+```
+
+A radio BlueZ already marks paired or trusted is connected without calling Pair again. Set **Radio link** to **ble** if a USB serial gadget is also plugged in and auto mode keeps choosing that.
 
 ## Install
 
@@ -142,7 +170,7 @@ The browser UI is not the LVGL UI. LVGL stays the panel and the desktop simulato
 This tree was built and tested on x86_64 Linux, including the demo web UI and a pseudoterminal standing in for USB. It was **not** plugged into a Heltec V4, and BlueZ was not paired with a live radio. Expect to confirm on the Pi:
 
 - The USB port name (`/dev/serial/by-id/…` is the stable one).
-- BLE pairing. The Pi registers a KeyboardOnly agent and sends the saved PIN when BlueZ asks for a passkey. Some adapters need `bluetoothd` running and the radio disconnected from the phone. If pairing fails, `journalctl -u meshtop-pi` prints the BlueZ error.
+- BLE pairing on a Pi 3 with a Heltec V4. The agent is KeyboardOnly, answers `RequestPasskey` with a uint32 while Connect or Pair is still in flight, and skips Pair when BlueZ already has the radio paired or trusted. That path is not confirmed on Brian's radio yet. If it still fails, pair once with `bluetoothctl` (see above) and restart the service.
 - ATT MTU. Bookworm's BlueZ negotiates it. A very small MTU would truncate companion frames; USB does not have that limit.
 - A real CoreScope directory for your region (the parser follows the same fields as the panel).
 
