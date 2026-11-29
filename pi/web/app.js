@@ -339,6 +339,7 @@ function ensureMap() {
     }
   });
   map.addControl(new ClearCtl({ position: "topright" }));
+  installLegend();
   setTiles();
   drawNodes();
   ensureFx();
@@ -392,21 +393,103 @@ const nodeMarkers = new Map();
 const obsMarkers = new Map();
 const streakLines = new Map();
 const popupOpts = { autoClose: true, closeOnClick: true, autoPan: false };
-function nodeColor(role) {
-  return role === "repeater" ? "#e6b15a" : role === "room" ? "#b78cff" : role === "sensor" ? "#3ecf8e" : role === "observer" ? "#8ea0b5" : "#39d0ff";
+const NODE_DISC = "#667b89";
+const NODE_PX = 32;
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
 }
-function keepMarker(markers, layer, key, ll, style, html) {
+function nameColor(name) {
+  return "hsl(" + (fnv1a(name || "?") % 360) + " 60% 50%)";
+}
+function initials(name) {
+  const words = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  const chars = (w) => Array.from(w);
+  const first = chars(words[0])[0] || "?";
+  if (words.length === 1) return first;
+  return first + (chars(words[words.length - 1])[0] || "");
+}
+function stationKind(role) {
+  if (role === "repeater") return "repeater";
+  if (role === "companion" || role === "chat") return "companion";
+  if (role === "room" || role === "room_server") return "room";
+  if (role === "sensor") return "sensor";
+  if (role === "observer") return "observer";
+  return "unknown";
+}
+function glyph(kind) {
+  if (kind === "repeater") {
+    return "<svg viewBox='0 0 24 24'><path d='M7.6 9.1a4.2 4.2 0 0 0 0 5.8M4.6 6.2a8 8 0 0 0 0 11.6M16.4 9.1a4.2 4.2 0 0 1 0 5.8M19.4 6.2a8 8 0 0 1 0 11.6' fill='none' stroke='#fff' stroke-width='1.6' stroke-linecap='round'/><path d='M12 13.2 9.4 19.4h5.2z' fill='#fff'/></svg>";
+  }
+  if (kind === "room") {
+    return "<svg viewBox='0 0 24 24'><circle cx='12' cy='7.2' r='2.2' fill='#fff'/><path d='M7.4 18.6v-1c0-2 2-3.4 4.6-3.4s4.6 1.4 4.6 3.4v1z' fill='#fff'/><circle cx='6.1' cy='9.2' r='1.5' fill='#fff'/><circle cx='17.9' cy='9.2' r='1.5' fill='#fff'/><path d='M3.4 18.2v-.5c0-1.4 1.2-2.4 2.7-2.6M20.6 18.2v-.5c0-1.4-1.2-2.4-2.7-2.6' fill='none' stroke='#fff' stroke-width='1.5' stroke-linecap='round'/></svg>";
+  }
+  if (kind === "sensor") {
+    return "<svg viewBox='0 0 24 24'><rect x='7.5' y='7.5' width='9' height='9' rx='1' fill='none' stroke='#fff' stroke-width='1.6'/><rect x='10.2' y='10.2' width='3.6' height='3.6' fill='#fff'/><path d='M9.2 7.5V4.6M12 7.5V4.6M14.8 7.5V4.6M9.2 19.4v-2.9M12 19.4v-2.9M14.8 19.4v-2.9M7.5 9.2H4.6M7.5 12H4.6M7.5 14.8H4.6M19.4 9.2H16.5M19.4 12H16.5M19.4 14.8H16.5' fill='none' stroke='#fff' stroke-width='1.4' stroke-linecap='round'/></svg>";
+  }
+  if (kind === "observer") {
+    return "<svg viewBox='0 0 24 24'><ellipse cx='12' cy='12' rx='7' ry='4.2' fill='none' stroke='#fff' stroke-width='1.7'/><circle cx='12' cy='12' r='2' fill='#fff'/></svg>";
+  }
+  return "<span class='node-q'>?</span>";
+}
+function badge(kind, name) {
+  const bg = kind === "companion" ? nameColor(name || "Companion") : NODE_DISC;
+  const inner = kind === "companion" ? esc(initials(name)) : glyph(kind);
+  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + "' style='background:" + bg + "'>" + inner + "</span>";
+}
+function markerIcon(html) {
+  return L.divIcon({
+    className: "node-pin",
+    html: html,
+    iconSize: [NODE_PX, NODE_PX],
+    iconAnchor: [NODE_PX / 2, NODE_PX / 2],
+    popupAnchor: [0, -NODE_PX / 2]
+  });
+}
+function installLegend() {
+  if (!map || map._meshLegend) return;
+  const Legend = L.Control.extend({
+    options: { position: "bottomright" },
+    onAdd: function () {
+      const el = L.DomUtil.create("div", "map-legend");
+      const rows = [
+        ["repeater", "Repeater", ""],
+        ["companion", "Companion", "Ada"],
+        ["room", "Room server", ""],
+        ["sensor", "Sensor", ""],
+        ["observer", "Observer", ""],
+        ["unknown", "Unknown", ""]
+      ];
+      el.innerHTML = rows.map(([k, label, name]) =>
+        "<div class='leg-row'>" + badge(k, name) + "<span>" + label + "</span></div>").join("");
+      L.DomEvent.disableClickPropagation(el);
+      return el;
+    }
+  });
+  map._meshLegend = new Legend();
+  map.addControl(map._meshLegend);
+}
+function keepMarker(markers, layer, key, ll, iconHtml, html) {
   let m = markers.get(key);
   if (!m) {
-    m = L.circleMarker(ll, style).bindPopup(html, popupOpts);
+    m = L.marker(ll, { icon: markerIcon(iconHtml), keyboard: true }).bindPopup(html, popupOpts);
     m._meshHtml = html;
+    m._meshIcon = iconHtml;
     m.addTo(layer);
     markers.set(key, m);
     return;
   }
   const at = m.getLatLng();
   if (!at || Math.abs(at.lat - ll[0]) > 1e-7 || Math.abs(at.lng - ll[1]) > 1e-7) m.setLatLng(ll);
-  m.setStyle(style);
+  if (m._meshIcon !== iconHtml) {
+    m._meshIcon = iconHtml;
+    m.setIcon(markerIcon(iconHtml));
+  }
   if (m._meshHtml !== html) {
     m._meshHtml = html;
     m.setPopupContent(html);
@@ -428,14 +511,13 @@ function drawNodes() {
     if (!key) continue;
     seen.add(key);
     const role = n[2];
-    const color = nodeColor(role);
+    const kind = stationKind(role);
     const name = n[1] || key.slice(0, 8);
     const dist = miles(center, [n[3], n[4]]).toFixed(1);
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
       "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
-    keepMarker(nodeMarkers, layerNodes, key, [n[3], n[4]],
-      { radius: role === "repeater" ? 7 : 5, color, fillColor: color, weight: 2, fillOpacity: 0.85 }, html);
+    keepMarker(nodeMarkers, layerNodes, key, [n[3], n[4]], badge(kind, name), html);
   }
   dropMissing(nodeMarkers, layerNodes, seen);
   const seenObs = new Set();
@@ -444,8 +526,7 @@ function drawNodes() {
     const key = o.id || o.name || (o.lat + "," + o.lon);
     seenObs.add(key);
     const html = "<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h";
-    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon],
-      { radius: 6, color: "#8ea0b5", fillColor: "#0c1218", weight: 2, fillOpacity: 0.9 }, html);
+    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon], badge("observer", o.name), html);
   }
   dropMissing(obsMarkers, layerObs, seenObs);
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);

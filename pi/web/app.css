@@ -139,6 +139,49 @@ dd { margin: 0; }
 .raw-row .hex { display: none; margin-top: 6px; white-space: pre-wrap; }
 .raw-row.open .hex { display: block; }
 .mono { font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+.node-pin { background: none !important; border: 0 !important; }
+.node-badge {
+  width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+  color: #fff; font-weight: 700; font-size: 13px; line-height: 1;
+}
+.node-badge svg { width: 22px; height: 22px; display: block; }
+.node-badge .node-q { font-size: 16px; line-height: 1; }
+.map-legend {
+  background: #141c26ee; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; color: var(--text); font-size: 12px;
+  display: grid; gap: 4px; box-shadow: var(--shadow);
+}
+.map-legend .leg-row { display: flex; align-items: center; gap: 8px; }
+.map-legend .node-badge { width: 18px; height: 18px; font-size: 9px; box-shadow: none; }
+.map-legend .node-badge svg { width: 12px; height: 12px; }
+.map-legend .node-q { font-size: 11px; }
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: #141c26;
+  color: #e7eef6;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .45);
+}
+.leaflet-popup-content-wrapper { border: 1px solid #2a3a4c; border-radius: 10px; }
+.leaflet-popup-content { color: #e7eef6; margin: 12px 16px 12px 12px; font-size: 13px; line-height: 1.4; }
+.leaflet-popup-content b { color: #fff; }
+.leaflet-popup-content .btn {
+  background: #243044; color: #e7eef6; border: 1px solid #3d5270; margin-top: 6px;
+}
+.leaflet-popup-content .btn:hover { border-color: var(--amber); color: var(--amber); }
+.leaflet-container a.leaflet-popup-close-button {
+  color: #e7eef6; font-size: 18px; width: 22px; height: 22px; padding: 2px 0 0;
+}
+.leaflet-container a.leaflet-popup-close-button:hover { color: var(--amber); }
+.leaflet-tooltip {
+  background: #141c26; color: #e7eef6; border: 1px solid #2a3a4c;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .35);
+}
+.leaflet-tooltip-top:before { border-top-color: #141c26; }
+.leaflet-tooltip-bottom:before { border-bottom-color: #141c26; }
+.leaflet-tooltip-left:before { border-left-color: #141c26; }
+.leaflet-tooltip-right:before { border-right-color: #141c26; }
 @media (max-width: 800px) {
   .app { grid-template-columns: 1fr; grid-template-rows: 56px auto 1fr; }
   nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }

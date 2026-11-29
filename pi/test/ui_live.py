@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=12#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=13#map"
 
 
 def find_cdp():
@@ -200,7 +200,11 @@ def main():
         primed = cdp.ev("(() => { var a = Number(document.querySelector('#map').dataset.anims)||0; var t = Number(document.querySelector('#map').dataset.traces)||0; return {a: a, t: t}; })()")
         check(primed and primed["t"] > primed["a"], f"lines already on the map do not replay ({primed})")
         opened = cdp.ev("(() => { var m = null; nodeMarkers.forEach(function (mk) { if (!m) m = mk; }); if (!m) return false; m.openPopup(); return !!document.querySelector('.leaflet-popup-content'); })()")
+        check(cdp.ev("!!document.querySelector('.node-badge')") is True, "station type icon")
+        check(cdp.ev("!!document.querySelector('.map-legend .leg-row')") is True, "map legend")
         check(opened is True, "node popup opens")
+        tone = cdp.ev("(() => { var w = document.querySelector('.leaflet-popup-content-wrapper'); if (!w) return ''; var s = getComputedStyle(w); return s.backgroundColor + '|' + s.color; })()")
+        check(tone and "20, 28, 38" in tone and "231, 238, 246" in tone, f"popup uses the dark theme ({tone})")
         time.sleep(1.2)
         check(cdp.ev("!!document.querySelector('.leaflet-popup-content')") is True, "node popup stays open across updates")
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
