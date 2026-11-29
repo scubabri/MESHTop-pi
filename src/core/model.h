@@ -44,10 +44,14 @@ struct Observer {
 // One decoded packet from CoreScope's live feed (already parsed from JSON)
 struct PacketIn {
   std::string hash, typeName, observerId, observerName;
-  std::vector<std::string> hops;      // hop prefixes (hex)
+  std::vector<std::string> hops;      // hop prefixes (hex), 1-3 bytes, sender's side first
   std::vector<std::string> resolved;  // full keys per hop, "" when unknown
   bool hasSnr = false;
   float snr = 0;
+  bool hasRssi = false;
+  int rssi = 0;
+  std::string origin;   // "radio", "corescope", or ""
+  std::string rawHex;   // payload hex, capped by the producer
   // decoded payload
   std::string pubKey, name, channel, sender, text;
   bool hasLoc = false;
@@ -174,9 +178,14 @@ class Model {
   // stats
   std::vector<int64_t> pktTimes;
   int pktPerMin(int64_t now);
+  uint32_t linesSeen = 0;         // packets offered to the map
+  uint32_t linesDrawn = 0;        // paths with at least two positions, kept
+  uint32_t linesUnresolved = 0;   // not enough located hops to draw a line
+  uint32_t linesOutside = 0;      // a line existed but nothing on it was inside the area
 
   // callbacks to the UI / platform
   std::function<void(const Route &)> onRoute;
+  std::function<void(const PacketIn &)> onPacket;
   std::function<void(const Alert &)> onAlert;
   std::function<void(const std::string &channel, const ChatMsg &)> onChatMsg;
   std::function<void()> onSaveLists;  // persist savedMyNodes / savedMentions
@@ -210,7 +219,9 @@ class Model {
     myLastHeard_.clear();
     silentAlerted_.clear();
     pktTimes.clear();
+    linesSeen = linesDrawn = linesUnresolved = linesOutside = 0;
   }
+  std::string nameForPrefix(const std::string &prefix, const LatLon *near);
   int64_t lastHeardMine(const std::string &key) const {  // when one of My Nodes was last heard on any path (0 = not yet)
     auto it = myLastHeard_.find(key);
     return it == myLastHeard_.end() ? 0 : it->second;

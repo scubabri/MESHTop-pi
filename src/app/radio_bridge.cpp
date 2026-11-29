@@ -50,6 +50,10 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
   p.snr = h.snr;
   p.observerId = r.selfKey;
   p.observerName = "Your radio";
+  p.origin = "radio";
+  p.rawHex = h.raw;
+  p.hasRssi = true;
+  p.rssi = h.rssi;
   if (h.type == 4) {
     p.pubKey = h.key;
     p.name = h.name;
@@ -78,7 +82,10 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
         who = &c;
         count++;
       }
-    if (count == 1) p.name = who->name.str();
+    if (count == 1) {
+      p.name = who->name.str();
+      p.pubKey = who->key.str();
+    }
   }
   m.handlePacket(p);
   if (h.type == 4 && !h.key.empty() && h.role) m.upsertNode(h.key, "", roleFor(h.role), false, 0, 0, 0);

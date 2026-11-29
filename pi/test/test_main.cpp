@@ -7,6 +7,7 @@
 #include "serial_link.hpp"
 
 #include "core/companion.h"
+#include "core/model.h"
 
 #include <pty.h>
 
@@ -28,6 +29,55 @@
 
 static int fails = 0;
 #define CHECK(cond) do { if (!(cond)) { std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << " " << #cond << "\n"; fails++; } } while (0)
+
+static void testPathLines() {
+  st::Model m;
+  m.nowMs = [] { return 1700000000000LL; };
+  m.cfg.radiusMi = 60;
+  m.center = {40.60, -112.46};
+  std::string local(64, '0');
+  local[0] = 'a';
+  local[1] = 'b';
+  local[2] = '1';
+  std::string far(64, '0');
+  far[0] = 'a';
+  far[1] = 'b';
+  far[2] = '9';
+  std::string me(64, 'd');
+  m.upsertNode(local, "Local-RPT", "repeater", true, 40.70, -112.40, 1);
+  m.upsertNode(far, "Seattle-RPT", "repeater", true, 47.60, -122.33, 1);
+  m.upsertNode(me, "My radio", "companion", true, 40.60, -112.46, 1);
+  st::PacketIn p;
+  p.typeName = "GRP_TXT";
+  p.hash = "hop1";
+  p.hops = {"ab"};
+  p.observerId = me;
+  p.sender = "Someone";
+  m.handlePacket(p);
+  CHECK(!m.feed.empty());
+  CHECK(m.feed[0].pts.size() >= 2);
+  CHECK(m.linesDrawn >= 1);
+  CHECK(m.linesUnresolved == 0);
+  st::PacketIn lone;
+  lone.typeName = "GRP_TXT";
+  lone.hash = "hop2";
+  lone.hops = {"ff"};
+  lone.observerId = me;
+  m.handlePacket(lone);
+  CHECK(m.linesUnresolved >= 1);
+  st::PacketIn ad;
+  ad.typeName = "ADVERT";
+  ad.hash = "adv1";
+  ad.pubKey = std::string(64, 'e');
+  ad.name = "Hill";
+  ad.hasLoc = true;
+  ad.lat = 40.65;
+  ad.lon = -112.50;
+  ad.observerId = me;
+  m.handlePacket(ad);
+  CHECK(m.feed[0].pts.size() >= 2);
+  CHECK(m.linesDrawn >= 2);
+}
 
 static void testJson() {
   Json j;
@@ -450,6 +500,14 @@ static void testDemoHttp() {
   CHECK(page.find("MESHtop") != std::string::npos);
   CHECK(page.find("My Nodes") != std::string::npos);
   CHECK(body.find("\"traceMin\":10") != std::string::npos);
+  bool drew = false;
+  for (int i = 0; i < 25 && !drew; i++) {
+    std::string b = httpGet("127.0.0.1", port, "/api/state");
+    Json j;
+    if (Json::parse(b, j) && j.intv("linesDrawn", 0) >= 1 && j.intv("linesSeen", 0) >= 1) drew = true;
+    else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  CHECK(drew);
   testRadioDesk(port);
   testLivePush(port);
   testClearTraces(port);
@@ -496,6 +554,7 @@ static void testDemoHttp() {
 }
 
 int main() {
+  testPathLines();
   testJson();
   testFraming();
   testFakeRadio();

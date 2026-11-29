@@ -85,6 +85,11 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 .dot.ok { background: var(--green); } .dot.warn { background: var(--amber); } .dot.bad { background: var(--red); }
 #map { height: calc(100vh - 56px); width: 100%; background: #0e1620; }
+.map-stat {
+  position: absolute; top: 12px; left: 56px; z-index: 500;
+  background: #141c26ee; border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 10px; font-size: 12px; color: var(--muted); pointer-events: none;
+}
 .map-feed {
   position: absolute; left: 12px; bottom: 12px; width: min(420px, calc(100% - 24px));
   max-height: 32vh; overflow: auto; z-index: 500; box-shadow: var(--shadow);
@@ -127,6 +132,10 @@ dd { margin: 0; }
 .login form { width: min(360px, 92vw); background: var(--panel); padding: 22px; border-radius: 14px; border: 1px solid var(--line); }
 .hidden { display: none !important; }
 .err { color: var(--red); min-height: 1.2em; }
+.raw-row { padding: 8px 12px; border-bottom: 1px solid #223041; cursor: pointer; }
+.raw-row.open { background: #1c2836; }
+.raw-row .hex { display: none; margin-top: 6px; white-space: pre-wrap; }
+.raw-row.open .hex { display: block; }
 .mono { font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-size: 12px; word-break: break-all; }
 @media (max-width: 800px) {
   .app { grid-template-columns: 1fr; grid-template-rows: 56px auto 1fr; }

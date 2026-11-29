@@ -6,8 +6,8 @@
 
 namespace st {
 
-static const double MAX_HOP_MILES = 250;
-static const int MAX_ROUTES_PER_SEC = 10;
+static const double MAX_HOP_MILES = 800;  // Idaho to the coast still draws; a wrong-continent match does not
+static const int MAX_ROUTES_PER_SEC = 40;
 
 Role parseRole(const std::string &r0) {
   std::string r = lower(r0);
@@ -201,11 +201,9 @@ Node *Model::nodeByPrefix(const std::string &prefix0, const LatLon *near) {
   if (p.empty()) return nullptr;
   Node *best = nullptr;
   double bestD = 1e18;
-  int count = 0;
   LatLon ref = near ? *near : center;
   for (auto &n : nodes) {
     if (!n.hasLoc || !startsWith(n.key, p)) continue;
-    count++;
     double d = milesBetween(ref, {n.lat, n.lon});
     if (d < bestD) {
       bestD = d;
@@ -213,9 +211,14 @@ Node *Model::nodeByPrefix(const std::string &prefix0, const LatLon *near) {
     }
   }
   if (!best) return nullptr;
-  if (p.size() <= 2 && count > 1 && bestD > 40) return nullptr;  // 1-byte prefixes collide a lot
-  if (bestD > 250) return nullptr;
+  if (bestD > MAX_HOP_MILES) return nullptr;
   return best;
+}
+
+std::string Model::nameForPrefix(const std::string &prefix, const LatLon *near) {
+  Node *n = nodeByPrefix(prefix, near);
+  if (!n) return "";
+  return n->name.empty() ? n->key.substr(0, 8) : n->name.str();
 }
 
 // ---------------- packets ----------------
@@ -240,6 +243,8 @@ struct Pt {
 
 void Model::handlePacket(const PacketIn &p) {
   int64_t now = nowMs ? nowMs() : 0;
+  linesSeen++;
+  if (onPacket) onPacket(p);
   pktTimes.push_back(now);
   if (pktTimes.size() > 4000) pktTimes.erase(pktTimes.begin(), pktTimes.begin() + 1000);
 
@@ -273,43 +278,74 @@ void Model::handlePacket(const PacketIn &p) {
   std::string label;
   Group g = groupOfType(p.typeName, label);
 
-  // Build the path: sender -> relays -> observer
+  // Path hashes are the first 1-3 bytes of a key, so several nodes can share one. Walk from the
+  // receiver backward and keep the nearest located match, the same way the panel's route view does.
+  // Unresolved hops are skipped; the line is drawn between the positions we do have.
+  std::string senderKey = lower(p.pubKey);
+  std::string oid = lower(p.observerId);
+  LatLon here = center;
+  auto placeOf = [&](const std::string &id, LatLon &out) {
+    if (id.empty()) return false;
+    if (Observer *o = findObserver(id); o && o->hasLoc) {
+      out = {o->lat, o->lon};
+      return true;
+    }
+    if (Node *n = findKey(id); n && n->hasLoc) {
+      out = {n->lat, n->lon};
+      return true;
+    }
+    return false;
+  };
+  placeOf(oid, here);
+
+  struct HopPt {
+    bool ok = false;
+    LatLon ll{};
+    std::string key;
+  };
+  std::vector<HopPt> hopPts(p.hops.size());
+  bool useResolved = p.resolved.size() == p.hops.size();
+  for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
+    Node *n = nullptr;
+    if (useResolved && !p.resolved[i].empty()) {
+      n = findKey(lower(p.resolved[i]));
+      if (n && !n->hasLoc) n = nullptr;
+    }
+    if (!n) n = nodeByPrefix(p.hops[i], &here);
+    if (!n || !n->hasLoc) continue;
+    hopPts[i] = {true, {n->lat, n->lon}, n->key};
+    here = hopPts[i].ll;
+  }
+
   std::vector<Pt> pts;
   auto push = [&](LatLon ll, const std::string &key) {
     if (!pts.empty()) {
       auto &last = pts.back();
       if (last.key == key || (last.ll.lat == ll.lat && last.ll.lon == ll.lon)) return;
-      if (milesBetween(last.ll, ll) > MAX_HOP_MILES) return;  // bad match or internet bridge
+      if (milesBetween(last.ll, ll) > MAX_HOP_MILES) return;
     }
     pts.push_back({ll, key});
   };
-  std::string senderKey = lower(p.pubKey);
   if (!senderKey.empty()) {
     if (p.hasLoc && validLL(p.lat, p.lon)) push({p.lat, p.lon}, senderKey);
     else if (Node *s = findKey(senderKey); s && s->hasLoc) push({s->lat, s->lon}, senderKey);
+  } else {
+    std::string who = !p.sender.empty() ? p.sender : p.name;
+    if (Node *s = findByName(who); s && s->hasLoc) push({s->lat, s->lon}, s->key);
   }
-  bool useResolved = p.resolved.size() == p.hops.size();
-  for (size_t i = 0; i < p.hops.size(); i++) {
-    Node *n = nullptr;
-    if (useResolved && !p.resolved[i].empty()) n = findKey(lower(p.resolved[i]));
-    if (!n) {
-      LatLon nearLL = pts.empty() ? center : pts.back().ll;
-      n = nodeByPrefix(p.hops[i], &nearLL);
-    }
-    if (n && n->hasLoc) push({n->lat, n->lon}, n->key);
-  }
-  std::string oid = lower(p.observerId);
-  if (!oid.empty()) {
-    Observer *o = findObserver(oid);
-    if (o && o->hasLoc) push({o->lat, o->lon}, oid);
-    else if (Node *on = findKey(oid); on && on->hasLoc) push({on->lat, on->lon}, oid);
-  }
+  for (auto &h : hopPts)
+    if (h.ok) push(h.ll, h.key);
+  LatLon end;
+  if (placeOf(oid, end)) push(end, oid);
 
   if (!myKeys.empty()) {
     if (!senderKey.empty()) noteHeard(senderKey);
     for (auto &pt : pts) noteHeard(pt.key);
   }
-  if (pts.empty()) return;
+  if (pts.size() < 2) {
+    linesUnresolved++;
+    return;
+  }
   if (!groupOn[g]) return;
 
   // Area / repeater filter
@@ -324,7 +360,10 @@ void Model::handlePacket(const PacketIn &p) {
     bool in = false;
     for (auto &pt : pts)
       if (milesBetween(center, pt.ll) <= cfg.radiusMi) in = true;
-    if (!in) return;
+    if (!in) {
+      linesOutside++;
+      return;
+    }
   }
 
   // The same transmission is heard by many observers: keep up to 6 distinct paths
@@ -374,8 +413,9 @@ void Model::handlePacket(const PacketIn &p) {
   r.feed = seen <= 1;
   r.ts = now;
   if (r.feed) {
+    linesDrawn++;
     feed.insert(feed.begin(), r);
-    if (feed.size() > 60) feed.pop_back();
+    if (feed.size() > 200) feed.pop_back();
   }
   if (onRoute) onRoute(r);
 }

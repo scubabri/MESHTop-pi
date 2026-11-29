@@ -134,6 +134,7 @@ struct HeardPkt {
   std::string channel, sender, text;  // channel messages your radio can read
   int chanPrefix = -1;            // group text we can't decrypt: first byte of the channel MAC, or -1
   int srcHash = -1;               // direct messages: the sender's 1-byte hash
+  std::string raw;                // payload hex, capped
 };
 
 // Your radio's own counters (CMD_GET_STATS, companion firmware code 8+; MeshCore companion_radio/MyMesh.cpp)

@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=4#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=6#map"
 
 
 def find_cdp():
@@ -213,6 +213,18 @@ def main():
         back = cdp.ev("(() => { var cut = Number(S && S.traceClearAt); var old = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts <= cut).length; return {cut: cut, old: old, drawn: Number(document.querySelector('#map').dataset.traces || 0)}; })()")
         check(back and back["cut"] > 0 and back["old"] == 0 and back["drawn"] >= 1,
               f"reload does not restore lines from before the clear ({back})")
+
+        check("lines" in (cdp.ev("document.querySelector('#mapstat') && document.querySelector('#mapstat').textContent") or ""), "map shows the line counter")
+        cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
+        wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
+        check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")
+        cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
+        check(cdp.ev("document.querySelector('#feedlist .sort-toggle, .sort-toggle[data-sort=feed]').textContent") == "Newest first", "feed starts newest first")
+        cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")
+        check(cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').textContent") == "Oldest first", "feed sort flips to oldest first")
+        check(cdp.ev("localStorage.getItem('meshtop-sort-feed')") == "asc", "feed sort is remembered")
+        cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")
+        cdp.ev("document.querySelector('nav button[data-s=map]').click()")
 
         # Feed filters are multi-select and the list itself moves.
         cdp.ev("document.querySelector('nav button[data-s=feed]').click()")

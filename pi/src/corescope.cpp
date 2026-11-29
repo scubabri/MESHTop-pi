@@ -629,6 +629,7 @@ static void onPacketText(const std::string &text) {
     if (path && path->isObj()) strList(path->find("hops"), p.hops);
   }
   if (p.typeName.empty()) p.typeName = "UNKNOWN";
+  p.origin = "corescope";
   Json decodedStr;
   if ((!pl || !pl->isObj()) && data->find("decoded_json") && data->find("decoded_json")->isStr()) {
     if (Json::parse(data->find("decoded_json")->s, decodedStr) && decodedStr.isObj()) pl = &decodedStr;
@@ -646,6 +647,14 @@ static void onPacketText(const std::string &text) {
       p.lon = lo;
     }
   }
+  double rssi = jn(*data, "rssi");
+  if (!std::isnan(rssi)) {
+    p.hasRssi = true;
+    p.rssi = (int)rssi;
+  }
+  p.rawHex = js(*data, "raw");
+  if (p.rawHex.empty()) p.rawHex = js(*data, "payload_hex");
+  if (p.rawHex.size() > 480) p.rawHex.resize(480);
   strList(data->find("path_json"), p.hops);
   strList(data->find("resolved_path"), p.resolved);
   if (p.resolved.size() != p.hops.size()) p.resolved.clear();

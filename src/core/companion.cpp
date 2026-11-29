@@ -1012,6 +1012,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
   if (flood)
     for (int k = 0; k < hops; k++) h.hops.push_back(toHex(path + k * hsz, hsz));
   h.id = packetId(ptype, pay, payLen);
+  h.raw = toHex(pay, payLen > 240 ? 240 : payLen);
   if (ptype == 0x04 && payLen > 100) {
     h.key = toHex(pay, 32);
     const uint8_t *ad = pay + 100;

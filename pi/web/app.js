@@ -19,6 +19,12 @@ let pollTimer = null;
 let connectTimer = null;
 let via = "ws";
 let traceClearAt = 0;
+let rawLog = [];
+let rawSeq = 0;
+let rawPaused = false;
+let rawSrc = "all";
+let rawType = "all";
+let rawOpen = 0;
 
 function send(op) {
   const body = JSON.stringify(op);
@@ -59,6 +65,7 @@ function apply(msg) {
       stopPoll();
     }
   }
+  if (msg.t === "raw") { takeRaw(msg.items || []); return; }
   if (msg.t === "nodes") {
     nodes = msg.nodes || [];
     if (mapReady) drawNodes();
@@ -68,6 +75,7 @@ function apply(msg) {
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
+  if (Array.isArray(S.raw)) takeRaw(S.raw);
   paintChrome();
   showServerToasts();
   if (S.alerts && S.alerts[0]) {
@@ -160,10 +168,57 @@ function beep() {
   } catch (e) {}
 }
 
+function takeRaw(items) {
+  for (const it of items) {
+    if (!it || !(it.seq > rawSeq)) continue;
+    rawSeq = it.seq;
+    rawLog.push(it);
+  }
+  if (rawLog.length > 500) rawLog.splice(0, rawLog.length - 500);
+  if (screen === "packets" && !rawPaused) renderPackets();
+}
+function renderPackets() {
+  const types = ["all", "ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"];
+  const srcs = ["all", "radio", "corescope", "demo"];
+  const chips = srcs.map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
+    types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
+  const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
+  const rows = timeSort(rawLog.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType)), (r) => r.ts, "packets").map((r) => {
+    const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
+    const rssi = r.rssi == null ? "" : " · " + r.rssi + " dBm";
+    return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
+      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
+      "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
+      "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
+  }).join("") || "<div class='pad muted'>No packets in this view yet.</div>";
+  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet from the radio's receive log and from CoreScope. Last 500.</p>" +
+    "<div class='chips row' id='rawchips'>" + chips + "</div>" +
+    "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
+    sortButton("packets") + "<span class='small'>" + rawLog.length + " buffered</span></div></div><div class='list' id='rawlist'>" + rows + "</div>";
+  follow();
+  wireSort("packets", renderPackets);
+  document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
+    if (b.dataset.src) rawSrc = b.dataset.src;
+    if (b.dataset.ty) rawType = b.dataset.ty;
+    renderPackets();
+  });
+  const pause = document.getElementById("rawpause");
+  if (pause) pause.onclick = () => { rawPaused = !rawPaused; renderPackets(); };
+  const clear = document.getElementById("rawclear");
+  if (clear) clear.onclick = () => { rawLog = []; send({ op: "clearRaw" }); renderPackets(); };
+  document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
+    const seq = Number(row.dataset.seq);
+    rawOpen = rawOpen === seq ? 0 : seq;
+    renderPackets();
+  });
+}
 function render() {
   if (!S) return;
   if (screen === "map") renderMap();
   else if (screen === "feed") renderFeed();
+  else if (screen === "packets") {
+    if (!rawPaused) renderPackets();
+  }
   else if (screen === "chatter") {
     if (viewBusy()) return;
     renderChatter();
@@ -245,6 +300,11 @@ function refreshMapLive() {
   if (!feed) return;
   const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
   feed.innerHTML = rows;
+  const stat = document.getElementById("mapstat");
+  if (stat) {
+    const seen = S.linesSeen || 0, drawn = S.linesDrawn || 0, miss = S.linesUnresolved || 0, out = S.linesOutside || 0;
+    stat.textContent = drawn + " lines · " + seen + " pkts · " + miss + " no position" + (out ? " · " + out + " outside area" : "");
+  }
 }
 function renderMap() {
   ensureMap();
@@ -307,7 +367,7 @@ function drawStreaks() {
   if (!map || !S) return;
   if (!layerStreaks || !map.hasLayer(layerStreaks)) layerStreaks = L.layerGroup().addTo(map);
   layerStreaks.clearLayers();
-  (S.feed || []).slice(0, 40).forEach((r, i) => {
+  (S.feed || []).slice(0, 160).forEach((r, i) => {
     if (!traceVisible(r)) return;
     L.polyline(r.pts, { color: r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - i / 40) })
       .bindTooltip((r.who || r.label || "") + (r.txt ? ": " + r.txt : ""), { sticky: true })
@@ -317,6 +377,48 @@ function drawStreaks() {
 }
 function dropStream() { if (ws) ws.close(); }
 setInterval(() => { if (mapReady) drawStreaks(); }, 2000);
+function sortPref(view) {
+  try { return localStorage.getItem("meshtop-sort-" + view) === "asc" ? "asc" : "desc"; }
+  catch (e) { return "desc"; }
+}
+function setSortPref(view, dir) {
+  try { localStorage.setItem("meshtop-sort-" + view, dir); } catch (e) {}
+}
+function timeSort(arr, getTs, view) {
+  const dir = sortPref(view);
+  return (arr || []).slice().sort((a, b) => {
+    const d = (Number(getTs(a)) || 0) - (Number(getTs(b)) || 0);
+    return dir === "asc" ? d : -d;
+  });
+}
+function sortButton(view) {
+  const asc = sortPref(view) === "asc";
+  return "<button type='button' class='btn sort-toggle' data-sort='" + view + "'>" + (asc ? "Oldest first" : "Newest first") + "</button>";
+}
+let forceFollow = "";
+function wireSort(view, rerender) {
+  document.querySelectorAll(".sort-toggle[data-sort='" + view + "']").forEach((b) => b.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setSortPref(view, sortPref(view) === "asc" ? "desc" : "asc");
+    forceFollow = view;
+    rerender();
+    forceFollow = "";
+  });
+}
+function listFollow(id, newestAtEnd, view) {
+  const el = document.getElementById(id);
+  const gap = 48;
+  const forced = forceFollow === view;
+  const atNewest = forced || !el || (newestAtEnd ? el.scrollHeight - el.scrollTop - el.clientHeight < gap : el.scrollTop < gap);
+  const top = el ? el.scrollTop : 0;
+  return () => {
+    const box = document.getElementById(id);
+    if (!box) return;
+    if (atNewest) box.scrollTop = newestAtEnd ? box.scrollHeight : 0;
+    else box.scrollTop = top;
+  };
+}
 function feedRow(r) {
   return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
     "<b>" + esc(r.who || "—") + "</b> <span class='small'>" + esc(r.txt || "") + "</span>" +
@@ -328,13 +430,16 @@ function renderFeed() {
   const names = ["ADVERT", "CHANNEL", "DM", "TRACE", "PATH", "CONTROL"];
   if (!S.groups || S.groups.length < names.length) S.groups = [true, true, true, true, true, false];
   const chips = names.map((n, i) => "<button data-g='" + n + "' class='" + (S.groups[i] ? "on" : "") + "'>" + n + "</button>").join("");
-  const matched = (S.feed || []).filter((r) => {
+  const follow = listFollow("feedlist", sortPref("feed") === "asc", "feed");
+  const matched = timeSort((S.feed || []).filter((r) => {
     const idx = names.indexOf(r.group);
     return idx < 0 || S.groups[idx];
-  });
+  }), (r) => r.ts, "feed");
   const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
     ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
-  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='chips row' id='filters'>" + chips + "</div></div><div class='list' id='feedlist'>" + rows + "</div>";
+  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='row'><div class='chips row' id='filters'>" + chips + "</div>" + sortButton("feed") + "</div></div><div class='list' id='feedlist'>" + rows + "</div>";
+  follow();
+  wireSort("feed", renderFeed);
   $("#view").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
     const i = names.indexOf(b.dataset.g);
     S.groups[i] = !S.groups[i];
@@ -383,13 +488,15 @@ function visibleChat(channel, msgs) {
   });
 }
 function renderChatter() {
-  const chans = S.channels || [];
+  const followChan = listFollow("chanlist", sortPref("chatter-channels") === "asc", "chatter-channels");
+  const followMsg = listFollow("chatlist", sortPref("chatter-msgs") === "asc", "chatter-msgs");
+  const chans = timeSort(S.channels || [], (c) => c.ts, "chatter-channels");
   if (!openChan && chans[0]) openChan = chans[0].name;
   const side = chans.map((c) => "<div class='chan" + (c.name === openChan ? " on" : "") + "' data-n='" + esc(c.name) + "' data-h='" + esc(c.hash) + "'><b>" +
     esc(c.name) + "</b><div class='small'>" + esc(c.who) + ": " + esc(c.last) + "</div></div>").join("") || "<div class='pad muted'>No channels yet.</div>";
   const key = (openChan || "").replace(/^#/, "").toLowerCase();
   const hist = (S.histories && (S.histories[key] || S.histories[openChan] || S.histories[(openChan || "").toLowerCase()])) || [];
-  const shown = visibleChat(openChan, hist);
+  const shown = timeSort(visibleChat(openChan, hist), (m) => m.ts, "chatter-msgs");
   const scope = chatterScope();
   const msgs = shown.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
     "<div class='small'>" + ago(m.ts) + (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + "</div></div>").join("") ||
@@ -406,8 +513,12 @@ function renderChatter() {
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
   const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
     (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
-  $("#view").innerHTML = "<div class='split'><div class='side'>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
-    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button></div><div class='list'>" + msgs + "</div>" + composer + "</div></div>";
+  $("#view").innerHTML = "<div class='split'><div class='side' id='chanlist'><div class='pad row'>" + sortButton("chatter-channels") + "</div>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list' id='chatlist'>" + msgs + "</div>" + composer + "</div></div>";
+  followChan();
+  followMsg();
+  wireSort("chatter-channels", renderChatter);
+  wireSort("chatter-msgs", renderChatter);
   $("#view").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
     openChan = el.dataset.n;
     send({ op: "history", channel: el.dataset.n, hash: el.dataset.h });
@@ -442,7 +553,7 @@ function renderChatter() {
 }
 
 function renderNodes() {
-  const cards = (S.myNodes || []).map((c) => {
+  const cards = timeSort(S.myNodes || [], (c) => c.last, "nodes").map((c) => {
     const st = c.status === 0 ? "ok" : c.status === 1 ? "warn" : "bad";
     const label = c.status === 0 ? "active" : c.status === 1 ? "quiet" : "silent";
     return "<div class='card'><div><span class='dot " + st + "'></span><b>" + esc(c.name) + "</b></div>" +
@@ -451,7 +562,7 @@ function renderNodes() {
       (c.snr != null ? " · " + Number(c.snr).toFixed(1) + " dB" : "") + "</div>" +
       "<div class='row' style='margin-top:8px'><button class='btn' data-k='" + esc(c.key) + "'>Remove</button></div></div>";
   }).join("");
-  $("#view").innerHTML = "<div class='pad'><h2>My Nodes</h2><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" +
+  $("#view").innerHTML = "<div class='pad'><h2>My Nodes</h2><div class='row'><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" + sortButton("nodes") + "</div>" +
     "<div class='grid cards'>" + (cards || "<div class='card muted'>None yet. Tap a node on the map.</div>") + "</div>" +
     "<form id='addnode' class='row' style='margin-top:14px'><input name='name' placeholder='Name or key prefix'><button>Add</button></form></div>";
   $("#view").querySelectorAll(".card button").forEach((b) => b.onclick = () => {
@@ -459,6 +570,7 @@ function renderNodes() {
     send({ op: "mynode", key: b.dataset.k, name: "", on: false });
     renderNodes();
   });
+  wireSort("nodes", renderNodes);
   $("#addnode").onsubmit = (ev) => {
     ev.preventDefault();
     const name = new FormData(ev.target).get("name");
@@ -467,6 +579,9 @@ function renderNodes() {
 }
 
 function renderMesh() {
+  const followMsgs = listFollow("msgs", sortPref("mesh-msgs") === "asc", "mesh-msgs");
+  const followSide = listFollow("meshside", sortPref("mesh-convs") === "asc", "mesh-convs");
+  const followContacts = listFollow("meshcontacts", sortPref("mesh-contacts") === "asc", "mesh-contacts");
   const r = S.radio || {};
   const tabs = ["chats", "contacts", "repeaters", "radio"].map((t) =>
     "<button data-t='" + t + "' class='" + (meshTab === t ? "on" : "") + "'>" + t[0].toUpperCase() + t.slice(1) + "</button>").join("");
@@ -479,23 +594,32 @@ function renderMesh() {
     catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
   }
   $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  followMsgs();
+  followSide();
+  followContacts();
   $("#view").querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { meshTab = b.dataset.t; renderMesh(); });
+  wireSort("mesh-convs", renderMesh);
+  wireSort("mesh-msgs", renderMesh);
+  wireSort("mesh-contacts", renderMesh);
+  wireSort("mesh-repeaters", renderMesh);
+  wireSort("neighbours", renderMesh);
+  wireSort("repeater-log", renderMesh);
   wireMesh(r);
 }
 function meshChats(r) {
-  const convs = r.convs || [];
+  const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs");
   if (!openConv && convs[0]) openConv = convs[0].id;
   const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
     "</b>" + (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
-  const conv = convs.find((c) => c.id === openConv);
-  const msgs = ((conv && conv.msgs) || []).map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
+  const conv = (r.convs || []).find((c) => c.id === openConv);
+  const msgs = timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs").map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
     "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
     (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("");
-  return "<div class='split'><div class='side'>" + side + "</div><div class='thread'><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
     "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form></div></div>";
 }
 function meshContacts(r) {
-  const rows = (r.contacts || []).map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
     ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
     "</span><div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
@@ -503,27 +627,28 @@ function meshContacts(r) {
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
-  return "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
+  return "<div class='pad row'>" + sortButton("mesh-contacts") + "</div><div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
 }
 function meshRepeaters(r) {
-  const reps = (r.contacts || []).filter((c) => c.type === 2 || c.type === 3);
+  const reps = timeSort((r.contacts || []).filter((c) => c.type === 2 || c.type === 3), (c) => c.last, "mesh-repeaters");
   if (!pickedRepeater && reps[0]) pickedRepeater = reps[0].key;
   const rep = reps.find((c) => c.key === pickedRepeater);
   const prefix = (pickedRepeater || "").slice(0, 12);
   const remote = (r.remote && r.remote[prefix]) || {};
   const opts = reps.map((c) => "<option value='" + esc(c.key) + "'" + (c.key === pickedRepeater ? " selected" : "") + ">" + esc(c.name) + "</option>").join("");
-  const neigh = (remote.neigh || []).map((n) => "<div class='feed-item'>" + esc(n.name || n.prefix) + " <span class='small'>" +
+  const neigh = timeSort(remote.neigh || [], (n) => -(Number(n.ago) || 0), "neighbours").map((n) => "<div class='feed-item'>" + esc(n.name || n.prefix) + " <span class='small'>" +
     Number(n.snr).toFixed(1) + " dB · " + n.ago + "s ago</span></div>").join("");
-  const cli = (remote.cli || []).map((l) => esc(l)).join("\n");
+  const cliLines = (remote.cli || []).map((l, i) => ({ l, i }));
+  const cli = timeSort(cliLines, (x) => x.i, "repeater-log").map((x) => esc(x.l)).join("\n");
   return "<div class='pad grid'><div class='row'><select id='rep'>" + opts + "</select>" +
-    "<button class='btn' id='trace'>Trace</button><button class='btn' id='path'>Find route</button><button class='btn' id='who'>Who can hear me?</button></div>" +
+    "<button class='btn' id='trace'>Trace</button><button class='btn' id='path'>Find route</button><button class='btn' id='who'>Who can hear me?</button>" + sortButton("mesh-repeaters") + "</div>" +
     "<div class='card'><div class='row'><input id='rpw' type='password' placeholder='Repeater password'><button class='btn' id='login'>Log in</button>" +
     "<button class='btn' id='rstat'>Status</button><button class='btn' id='rneigh'>Neighbours</button></div>" +
     "<p class='small'>" + (remote.loggedIn ? (remote.admin ? "Logged in as admin" : "Logged in as guest") : "Not logged in") +
     (remote.hasStats ? " · " + (remote.battMv / 1000).toFixed(2) + " V · up " + Math.round((remote.uptime || 0) / 3600) + " h · noise " + remote.noise + " dBm" : "") + "</p>" +
     (remote.note ? "" : "") + "</div>" +
-    "<div class='card'><h2>Neighbours</h2>" + (neigh || "<div class='muted'>Ask for neighbours after a login.</div>") + "</div>" +
-    "<form class='card' id='cli'><div class='row'><input name='cmd' placeholder='ver, clock, …'><button>Send</button></div><pre class='mono'>" + cli + "</pre></form>" +
+    "<div class='card'><h2>Neighbours</h2><div class='row'>" + sortButton("neighbours") + "</div>" + (neigh || "<div class='muted'>Ask for neighbours after a login.</div>") + "</div>" +
+    "<form class='card' id='cli'><div class='row'><input name='cmd' placeholder='ver, clock, …'><button>Send</button>" + sortButton("repeater-log") + "</div><pre class='mono'>" + cli + "</pre></form>" +
     "<div class='card'><h2>Trace</h2><p>" + esc((r.trace && r.trace.note) || (r.trace && r.trace.waiting ? "Tracing…" : "No trace yet.")) + "</p>" +
     "<p class='small'>" + esc(((r.trace && r.trace.route) || []).join(" → ")) + "</p>" +
     "<p class='small'>Path discovery: " + esc((r.path && r.path.note) || "") + " " + esc(((r.path && r.path.out) || []).join(" ")) + "</p></div></div>";
@@ -546,14 +671,17 @@ function radioDesk(r) {
   const cur = presetIndex(r);
   const presets = RADIO_PRESETS.map((p, i) => "<button type='button' class='btn" + (i === cur ? " primary" : "") + "' data-preset='" + i + "'>" +
     esc(p[0]) + (i === cur ? " · current" : "") + "</button>").join("");
-  const chans = (r.channels || []).map((c) => "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " +
+  const chans = timeSort(r.channels || [], (c) => {
+    const cv = (r.convs || []).find((x) => x.id === "c:" + c.idx);
+    return cv ? cv.last : 0;
+  }, "radio-channels").map((c) => "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " +
     esc(kinds[c.kind] || "channel") + "</span>" +
     (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
     "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
     "<input name='secret' placeholder='new secret hex, optional'><button>Save</button></form>" +
     "<button class='btn' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
     "<div class='muted'>No channels on the radio yet.</div>";
-  const people = (r.contacts || []).map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+  const people = timeSort(r.contacts || [], (c) => c.last, "radio-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
     ["", "companion", "repeater", "room", "sensor"][c.type] + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") + "</span>" +
     "<div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
@@ -593,16 +721,19 @@ function radioDesk(r) {
     "<p class='small'>Transmit power is " + (r.txPower || 0) + " dBm (max " + (r.maxTx || 22) + "). Higher reaches further and uses more battery.</p>" +
     "<div class='row'><button class='btn' data-dbm='10'>Low 10 dBm</button><button class='btn' data-dbm='17'>Normal 17 dBm</button>" +
     "<button class='btn' data-dbm='" + (r.maxTx || 22) + "'>Max " + (r.maxTx || 22) + " dBm</button></div></div>" +
-    "<div class='card'><h2>Channels</h2><p class='small'>Public, a #hashtag, or a private channel with a secret. A meshcore:// link from someone else pastes in here.</p>" +
+    "<div class='card'><h2>Channels</h2><div class='row'>" + sortButton("radio-channels") + "</div><p class='small'>Public, a #hashtag, or a private channel with a secret. A meshcore:// link from someone else pastes in here.</p>" +
     "<form id='rdjoin' class='row'><input name='link' placeholder='#hashtag or meshcore://channel/add?…'><button>Add</button></form>" +
     "<div class='row'><form id='rdpriv' class='row'><input name='name' placeholder='New private channel'><button>Create</button></form>" +
     "<button class='btn' id='rdpub'>Add Public</button></div>" + chans + "</div>" +
-    "<div class='card'><h2>Contacts on the radio</h2><div class='list' id='rdcontacts'>" + people + "</div></div>" +
+    "<div class='card'><h2>Contacts on the radio</h2><div class='row'>" + sortButton("radio-contacts") + "</div><div class='list' id='rdcontacts'>" + people + "</div></div>" +
     "<div class='card'><h2>Bluetooth PIN on the radio</h2><p class='small'>This changes the PIN stored on the Heltec. The next Bluetooth connection has to use it. USB does not use this PIN. Also put the new PIN in Settings so the Pi can answer it.</p>" +
     "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='6 digits'><button>Change radio PIN</button></form></div>" +
     "</div>";
 }
 function wireRadioDesk() {
+  const again = () => { if (screen === "settings") renderSettings(); else renderMesh(); };
+  wireSort("radio-channels", again);
+  wireSort("radio-contacts", again);
   const root = document.getElementById("radiodesk");
   if (!root) return;
   const click = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
@@ -732,8 +863,6 @@ function wireMesh(r) {
     if (text && openConv) send({ op: "send", conv: openConv, text });
     say.reset();
   };
-  const msgs = $("#msgs");
-  if (msgs) msgs.scrollTop = msgs.scrollHeight;
   document.querySelectorAll("#meshcontacts button").forEach((b) => b.onclick = () => {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
@@ -995,5 +1124,5 @@ $("#loginForm").onsubmit = async (ev) => {
   $("#loginErr").textContent = "";
   boot();
 };
-if (["map", "feed", "chatter", "nodes", "mesh", "status", "settings"].includes(screen)) show(screen);
+if (["map", "feed", "packets", "chatter", "nodes", "mesh", "status", "settings"].includes(screen)) show(screen);
 boot();

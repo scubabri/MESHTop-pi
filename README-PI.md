@@ -175,6 +175,10 @@ meshtop-pi --demo --data /tmp/meshtop-demo
 
 Fake packets are drawn around the saved area (Chicago until you change it) and a fake companion answers the real frame format, so Map, Feed, Chatter, My Nodes, and Mesh all have something to show. Settings can turn demo mode on and off too. While it is on, CoreScope is not contacted.
 
+## Map lines and raw packets
+
+A path is drawn when at least two positions can be placed: the sender, any hop whose 1–3 byte key prefix matches a located node (CoreScope directory or a radio contact; the nearest match wins), and the station that heard it (a CoreScope observer, or your radio). Hops that don't match are skipped instead of dropping the packet. Your radio's receive log is included while CoreScope is also on, so a packet you heard becomes a line ending at your radio. The map corner counts packets seen, lines drawn, and packets with no position. **Packets** in the sidebar is the raw stream from both sources (type, who, path prefixes and names, SNR/RSSI, hex payload), with pause, clear, and filters. It keeps the latest 500. Feed, Chatter, Packets, My Nodes, and the Mesh lists each have a **Newest first / Oldest first** toggle. The choice is remembered in the browser, and live rows stay in that order. The view follows the newest end until you scroll away.
+
 ## Map traces
 
 Packet paths are drawn on the map from the live feed. **Clear traces** hides the lines already on the map and remembers that moment on the Pi, using the Pi's clock. Lines from packets that arrive afterward still draw, and a reload does not put the cleared lines back. Other browsers on the same Pi follow the same cutoff. **Map traces fade after** in Settings drops older lines the same way (0 keeps them). The Feed list is unchanged; only the path lines are affected.
