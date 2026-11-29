@@ -1086,26 +1086,44 @@ function pushPulse(ll, color, ts, small, now) {
 }
 function startRouteAnim(r, key) {
   if (!traceVisible(r) || !pathAllowed(r)) return;
-  const now = performance.now();
-  const color = routeColor(r);
   const segs = pathSegments(r);
   if (!segs.length) return;
+  const geom = geomKeyFromSegs(segs);
+  if (!geom || settledGeoms.has(geom)) return;
+  if (streakAnims.some((a) => a.geom === geom && !a.revealed)) return;
+  const nowMs = (S && S.now) ? Number(S.now) : Date.now();
+  if (!r.ts || nowMs - Number(r.ts) > 8000) {
+    settledGeoms.add(geom);
+    return;
+  }
+  const now = performance.now();
+  const color = routeColor(r);
   const animPts = [];
   segs.forEach((s) => { animPts.push([s.a.lat, s.a.lon], [s.b.lat, s.b.lon]); });
   streakAnims.push({
-    pts: animPts, legs: r.legs, segs, color, t0: now, dur: Math.min(4200, 650 + segs.length * 520),
+    pts: animPts, legs: r.legs, segs, runs: segmentRuns(segs), geom, color, t0: now, dur: animDuration(segs),
     mine: !!r.mine, pulsed: false, key, ts: r.ts, src: r.src || ""
   });
   if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
   pushPulse([segs[0].a.lat, segs[0].a.lon], color, r.ts, true, now);
   kickFx();
 }
+function settleVisible(slice) {
+  for (const r of slice) {
+    if (!traceVisible(r) || !pathAllowed(r)) continue;
+    seenTraces.add(traceKey(r));
+    const g = geomKeyFromSegs(pathSegments(r));
+    if (g) settledGeoms.add(g);
+  }
+}
 function noteTraces() {
   const slice = ((S && S.feed) || []).slice(0, 160);
-  if (!tracePrimed) {
+  const token = traceFilterToken();
+  if (!tracePrimed || token !== traceFilterSig) {
     const visible = slice.filter((r) => traceVisible(r) && pathAllowed(r));
-    if (!visible.length) return; // the feed hasn't arrived; don't replay it when it does
-    for (const r of visible) seenTraces.add(traceKey(r));
+    if (!tracePrimed && !visible.length) return; // the feed hasn't arrived; don't replay it when it does
+    traceFilterSig = token;
+    settleVisible(slice);
     tracePrimed = true;
     return;
   }
@@ -1142,6 +1160,7 @@ function stepAnims(now) {
     }
     if (prog >= 1 && !a.revealed) {
       a.revealed = true;
+      if (a.geom) settledGeoms.add(a.geom);
       ended = true;
     }
     if (prog >= 1 && !a.pulsed) {
@@ -1159,15 +1178,65 @@ function stepAnims(now) {
 }
 function animProgress(n, prog) {
   const travel = Math.min(1, Math.max(0, prog)) * n;
-  const whole = Math.min(n, Math.floor(travel + 1e-6));
-  const frac = travel - Math.floor(travel);
+  const base = Math.floor(travel + 1e-6);
+  const whole = Math.min(n, base);
+  const frac = travel - base;
   return { whole, frac, partial: prog < 1 && whole < n };
 }
+function hopKm(seg) {
+  return miles([Number(seg.a.lat), Number(seg.a.lon)], [Number(seg.b.lat), Number(seg.b.lon)]) * 1.609344;
+}
+const TRACE_MIN_MS = 900;
+const TRACE_MAX_MS = 20000;
+const TRACE_MS_PER_KM = 45;
+function animDuration(segs) {
+  let km = 0;
+  for (const s of segs || []) km += hopKm(s);
+  return Math.max(TRACE_MIN_MS, Math.min(TRACE_MAX_MS, 700 + km * TRACE_MS_PER_KM));
+}
+function sameLL(p, q) {
+  return !!p && !!q && Math.abs(Number(p.lat) - Number(q.lat)) < 1e-4 && Math.abs(Number(p.lon) - Number(q.lon)) < 1e-4;
+}
+function segmentRuns(segs) {
+  const runs = [];
+  let cur = [];
+  for (const s of segs || []) {
+    if (cur.length && !sameLL(cur[cur.length - 1].b, s.a)) {
+      runs.push(cur);
+      cur = [];
+    }
+    cur.push(s);
+  }
+  if (cur.length) runs.push(cur);
+  return runs;
+}
+function geomKeyFromSegs(segs) {
+  if (!segs || !segs.length) return "";
+  return segs.map((s) => [s.a.lat, s.a.lon, s.b.lat, s.b.lon].map((n) => Number(n).toFixed(3)).join(",")).join(">");
+}
+const settledGeoms = new Set();
+let traceFilterSig = "";
+function traceFilterToken() {
+  return JSON.stringify({
+    source: mapF.source, heard: mapF.heard, paths: mapF.paths, radioPaths: mapF.radioPaths,
+    radius: mapF.radius, q: mapF.q || "", types: mapF.types
+  });
+}
 function paintSegs(a, prog, fade, dark) {
-  const segs = a.segs;
-  const n = segs.length;
-  const step = animProgress(n, prog);
+  const runs = a.runs && a.runs.length ? a.runs : segmentRuns(a.segs);
+  const pieces = [];
+  let total = 0;
+  for (const run of runs) {
+    for (const seg of run) {
+      const km = Math.max(0.05, hopKm(seg));
+      pieces.push({ seg, km, run });
+      total += km;
+    }
+  }
+  if (!pieces.length || total <= 0) return;
+  let budget = Math.min(1, Math.max(0, prog)) * total;
   let head = null;
+  let prevRun = null;
   const draw = (seg, t) => {
     const A = map.latLngToContainerPoint([seg.a.lat, seg.a.lon]);
     const B = map.latLngToContainerPoint([seg.b.lat, seg.b.lon]);
@@ -1186,9 +1255,14 @@ function paintSegs(a, prog, fade, dark) {
     fxCtx.globalAlpha = 1;
     head = { x, y };
   };
-  const full = prog >= 1 ? n : step.whole;
-  for (let i = 0; i < full; i++) draw(segs[i], 1);
-  if (step.partial) draw(segs[step.whole], Math.max(step.frac, 0.02));
+  for (const piece of pieces) {
+    if (budget <= 0) break;
+    if (prevRun && prevRun !== piece.run) head = null;
+    prevRun = piece.run;
+    const t = Math.min(1, budget / piece.km);
+    draw(piece.seg, prog >= 1 ? 1 : Math.max(t, piece.km <= budget ? 1 : 0.02));
+    budget -= piece.km;
+  }
   if (head && prog <= 1.15) {
     fxCtx.beginPath();
     fxCtx.arc(head.x, head.y, 4, 0, Math.PI * 2);
@@ -1203,7 +1277,7 @@ function paintSegs(a, prog, fade, dark) {
 }
 function paintLegs(a, prog, fade, dark) {
   if (a.segs && a.segs.length) {
-    paintSegs(a, fade, dark);
+    paintSegs(a, prog, fade, dark);
     return;
   }
   const legs = a.legs;
@@ -1330,13 +1404,15 @@ function drawStreaks() {
     layerStreaks = L.layerGroup().addTo(map);
     for (const line of streakLines.values()) line.addTo(layerStreaks);
   }
-  const moving = new Set(streakAnims.filter((a) => !a.revealed).map((a) => a.key));
+  const moving = new Set(streakAnims.filter((a) => !a.revealed && a.geom).map((a) => a.geom));
   const want = new Map();
   (S.feed || []).slice(0, 160).forEach((r, i) => {
     if (!traceVisible(r) || !pathAllowed(r)) return;
-    const k = traceKey(r);
-    if (moving.has(k)) return;
-    want.set(k, { r, i });
+    const segs = pathSegments(r);
+    const g = geomKeyFromSegs(segs);
+    if (!g || moving.has(g)) return;
+    const prev = want.get(g);
+    if (!prev || (Number(r.ts) || 0) >= (Number(prev.r.ts) || 0)) want.set(g, { r, i, segs });
   });
   for (const [k, line] of streakLines) {
     if (want.has(k)) continue;

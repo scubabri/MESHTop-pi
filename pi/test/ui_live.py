@@ -245,6 +245,39 @@ def main():
         })()""")
         check(dot and dot["fz"] > dot["pz"] and dot["whole"] == 0 and dot["partial"] is True and dot["frac"] > 0.4 and dot["frac"] < 0.6,
               f"the moving dot traces a path instead of drawing it all at once ({dot})")
+        travel = cdp.ev("""(() => {
+          var localSeg = [{a:{lat:40.60,lon:-112.46}, b:{lat:40.70,lon:-112.40}}];
+          var g = geomKeyFromSegs(localSeg);
+          var same = geomKeyFromSegs([{a:{lat:40.60,lon:-112.46}, b:{lat:40.70,lon:-112.40}}]);
+          var had = settledGeoms.has(g);
+          settledGeoms.add(g);
+          var blocked = settledGeoms.has(same);
+          if (!had) settledGeoms.delete(g);
+          var runs = segmentRuns([
+            {a:{lat:40,lon:-112}, b:{lat:40.1,lon:-112}},
+            {a:{lat:47,lon:-122}, b:{lat:47.1,lon:-122}}
+          ]);
+          var joined = segmentRuns([
+            {a:{lat:40,lon:-112}, b:{lat:40.1,lon:-112}},
+            {a:{lat:40.1,lon:-112}, b:{lat:40.2,lon:-112}}
+          ]);
+          var local = animDuration(localSeg);
+          var wasatch = animDuration([{a:{lat:40.60,lon:-112.46}, b:{lat:42.90,lon:-112.46}}]);
+          var cross = animDuration([{a:{lat:40.60,lon:-112.46}, b:{lat:47.60,lon:-122.33}}]);
+          var legsOk = paintLegs.toString().indexOf("paintSegs(a, prog") >= 0;
+          var saved = mapF.radius;
+          var tok = traceFilterToken();
+          mapF.radius = saved === "all" ? "area" : "all";
+          var tok2 = traceFilterToken();
+          mapF.radius = saved;
+          return {blocked: blocked, runs: runs.length, joined: joined.length, local: local, wasatch: wasatch, cross: cross, legsOk: legsOk, filter: tok !== tok2};
+        })()""")
+        check(travel and travel["blocked"] is True and travel["runs"] == 2 and travel["joined"] == 1,
+              f"one settled geometry, and a gap is not one continuous hop ({travel})")
+        check(travel and travel["local"] < travel["wasatch"] and travel["wasatch"] > 4200 and travel["cross"] > travel["wasatch"] and travel["cross"] <= 20000,
+              f"trace time follows hop length ({travel})")
+        check(travel and travel["legsOk"] is True and travel["filter"] is True,
+              f"paintLegs passes progress, and a filter change is a new trace generation ({travel})")
         inv = cdp.ev("(() => { var nodes = Number(document.querySelector('#map').dataset.nodes)||0; var paths = Number(document.querySelector('#map').dataset.traces)||0; return {nodes: nodes, paths: paths}; })()")
         check(inv and (inv["paths"] == 0 or inv["nodes"] > 0), f"paths are not drawn with zero markers ({inv})")
         leaked = cdp.ev("""(() => {
