@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=9#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=12#map"
 
 
 def find_cdp():
@@ -199,6 +199,12 @@ def main():
         check(cdp.ev("!!document.querySelector('canvas.map-fx')") is True, "streak animation layer")
         primed = cdp.ev("(() => { var a = Number(document.querySelector('#map').dataset.anims)||0; var t = Number(document.querySelector('#map').dataset.traces)||0; return {a: a, t: t}; })()")
         check(primed and primed["t"] > primed["a"], f"lines already on the map do not replay ({primed})")
+        opened = cdp.ev("(() => { var m = null; nodeMarkers.forEach(function (mk) { if (!m) m = mk; }); if (!m) return false; m.openPopup(); return !!document.querySelector('.leaflet-popup-content'); })()")
+        check(opened is True, "node popup opens")
+        time.sleep(1.2)
+        check(cdp.ev("!!document.querySelector('.leaflet-popup-content')") is True, "node popup stays open across updates")
+        cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
+        check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
         after = cdp.ev("(() => { const before = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; document.querySelector('#clearTraces').click(); const now = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; return {before, now}; })()")
         before, after = after["before"], after["now"]
         check(after["t"] == 0 and after["n"] == before["n"] and after["n"] > 0,

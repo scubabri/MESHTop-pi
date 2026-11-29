@@ -308,6 +308,16 @@ function ensureMap() {
   map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
   map.getContainer().dataset.mapAlive = "1";
   mapReady = true;
+  document.addEventListener("keydown", (ev) => {
+    const k = ev.key || ev.code || "";
+    if ((k !== "Escape" && k !== "Esc") || !map) return;
+    const open = [];
+    map.eachLayer((layer) => { if (layer instanceof L.Popup) open.push(layer); });
+    for (const m of nodeMarkers.values()) if (m.isPopupOpen && m.isPopupOpen()) open.push(m.getPopup());
+    for (const m of obsMarkers.values()) if (m.isPopupOpen && m.isPopupOpen()) open.push(m.getPopup());
+    open.forEach((p) => p && p.close && p.close());
+    map.closePopup();
+  });
   const ClearCtl = L.Control.extend({
     onAdd: function () {
       const b = L.DomUtil.create("button", "clear-traces");
@@ -378,28 +388,66 @@ function setTiles() {
     maxZoom: 19
   }).addTo(map);
 }
-function drawNodes() {
-  if (!layerNodes) return;
-  layerNodes.clearLayers();
-  layerObs.clearLayers();
-  const center = S.center || [0, 0];
-  for (const n of nodes) {
-    const role = n[2];
-    const color = role === "repeater" ? "#e6b15a" : role === "room" ? "#b78cff" : role === "sensor" ? "#3ecf8e" : role === "observer" ? "#8ea0b5" : "#39d0ff";
-    const m = L.circleMarker([n[3], n[4]], { radius: role === "repeater" ? 7 : 5, color, weight: 2, fillOpacity: 0.85 });
-    const dist = miles(center, [n[3], n[4]]).toFixed(1);
-    const key = n[0], name = n[1] || key.slice(0, 8);
-    m.bindPopup("<b>" + esc(name) + "</b><br>" + esc(role) + " · " + dist + " mi" +
-      "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
-      "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>");
-    m.addTo(layerNodes);
+const nodeMarkers = new Map();
+const obsMarkers = new Map();
+const streakLines = new Map();
+const popupOpts = { autoClose: true, closeOnClick: true, autoPan: false };
+function nodeColor(role) {
+  return role === "repeater" ? "#e6b15a" : role === "room" ? "#b78cff" : role === "sensor" ? "#3ecf8e" : role === "observer" ? "#8ea0b5" : "#39d0ff";
+}
+function keepMarker(markers, layer, key, ll, style, html) {
+  let m = markers.get(key);
+  if (!m) {
+    m = L.circleMarker(ll, style).bindPopup(html, popupOpts);
+    m._meshHtml = html;
+    m.addTo(layer);
+    markers.set(key, m);
+    return;
   }
+  const at = m.getLatLng();
+  if (!at || Math.abs(at.lat - ll[0]) > 1e-7 || Math.abs(at.lng - ll[1]) > 1e-7) m.setLatLng(ll);
+  m.setStyle(style);
+  if (m._meshHtml !== html) {
+    m._meshHtml = html;
+    m.setPopupContent(html);
+  }
+}
+function dropMissing(markers, layer, seen) {
+  for (const [key, m] of markers) {
+    if (seen.has(key)) continue;
+    layer.removeLayer(m);
+    markers.delete(key);
+  }
+}
+function drawNodes() {
+  if (!layerNodes || !layerObs) return;
+  const center = S.center || [0, 0];
+  const seen = new Set();
+  for (const n of nodes) {
+    const key = n[0];
+    if (!key) continue;
+    seen.add(key);
+    const role = n[2];
+    const color = nodeColor(role);
+    const name = n[1] || key.slice(0, 8);
+    const dist = miles(center, [n[3], n[4]]).toFixed(1);
+    const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + dist + " mi" +
+      "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
+      "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
+    keepMarker(nodeMarkers, layerNodes, key, [n[3], n[4]],
+      { radius: role === "repeater" ? 7 : 5, color, fillColor: color, weight: 2, fillOpacity: 0.85 }, html);
+  }
+  dropMissing(nodeMarkers, layerNodes, seen);
+  const seenObs = new Set();
   for (const o of S.observers || []) {
     if (!o.hasLoc) continue;
-    L.circleMarker([o.lat, o.lon], { radius: 6, color: "#8ea0b5", fillColor: "#0c1218", weight: 2 })
-      .bindPopup("<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h")
-      .addTo(layerObs);
+    const key = o.id || o.name || (o.lat + "," + o.lon);
+    seenObs.add(key);
+    const html = "<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h";
+    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon],
+      { radius: 6, color: "#8ea0b5", fillColor: "#0c1218", weight: 2, fillOpacity: 0.9 }, html);
   }
+  dropMissing(obsMarkers, layerObs, seenObs);
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
 }
 window.watchNode = (key, name, mine) => {
@@ -654,15 +702,42 @@ function drawStreaks() {
   ensureFx();
   pruneAnims();
   noteTraces();
-  if (!layerStreaks || !map.hasLayer(layerStreaks)) layerStreaks = L.layerGroup().addTo(map);
-  layerStreaks.clearLayers();
+  if (!layerStreaks || !map.hasLayer(layerStreaks)) {
+    layerStreaks = L.layerGroup().addTo(map);
+    for (const line of streakLines.values()) line.addTo(layerStreaks);
+  }
   const moving = new Set(streakAnims.filter((a) => !a.revealed).map((a) => a.key));
+  const want = new Map();
   (S.feed || []).slice(0, 160).forEach((r, i) => {
-    if (!traceVisible(r) || moving.has(traceKey(r))) return;
-    L.polyline(r.pts, { color: r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - i / 40) })
-      .bindTooltip((r.who || r.label || "") + (r.txt ? ": " + r.txt : ""), { sticky: true })
-      .addTo(layerStreaks);
+    if (!traceVisible(r)) return;
+    const k = traceKey(r);
+    if (moving.has(k)) return;
+    want.set(k, { r, i });
   });
+  for (const [k, line] of streakLines) {
+    if (want.has(k)) continue;
+    layerStreaks.removeLayer(line);
+    streakLines.delete(k);
+  }
+  for (const [k, item] of want) {
+    const tip = (item.r.who || item.r.label || "") + (item.r.txt ? ": " + item.r.txt : "");
+    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - item.i / 40) };
+    let line = streakLines.get(k);
+    if (!line) {
+      line = L.polyline(item.r.pts, style).bindTooltip(tip, { sticky: true });
+      line._meshTip = tip;
+      line.addTo(layerStreaks);
+      streakLines.set(k, line);
+    } else {
+      line.setStyle(style);
+      line.setLatLngs(item.r.pts);
+      if (line._meshTip !== tip) {
+        line._meshTip = tip;
+        const tt = line.getTooltip();
+        if (tt) tt.setContent(tip);
+      }
+    }
+  }
   const box = map.getContainer();
   if (box) {
     box.dataset.traces = String(layerStreaks.getLayers().length + streakAnims.filter((a) => !a.revealed).length);
