@@ -655,6 +655,9 @@ static Json pktJson(const st::Model::PktLog &it) {
   e["detail"] = Json::str(it.detail);
   e["snr"] = it.hasSnr ? Json::num(it.snr) : Json::nul();
   e["rssi"] = it.hasRssi ? Json::integer(it.rssi) : Json::nul();
+  Json path = Json::arr();
+  for (auto &ll : it.path) path.push(latlon(ll.lat, ll.lon));
+  e["path"] = std::move(path);
   return e;
 }
 

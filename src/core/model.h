@@ -205,6 +205,7 @@ class Model {
     bool hasRssi = false;
     float snr = 0;
     int rssi = 0;
+    std::vector<LatLon> path;  // located hops, sender first. Used by the Packets In Radius filter.
   };
   bool pktLogOn = false;
   std::vector<PktLog> pktLog;

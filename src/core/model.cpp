@@ -721,6 +721,10 @@ void Model::handlePacket(const PacketIn &p) {
   if (pts.size() < 2 && legs.size() >= 2) {
     for (auto &lg : legs) pts.push_back({{lg.lat, lg.lon}, {}});
   }
+  if (pktLogOn && !pktLog.empty()) {
+    pktLog.back().path.clear();
+    for (auto &pt : pts) pktLog.back().path.push_back(pt.ll);
+  }
   if (pts.size() < 2) {
     linesUnresolved++;
     return;

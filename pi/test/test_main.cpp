@@ -568,6 +568,40 @@ static void testCoreScopePathNotRadio() {
   CHECK(sawSpike);
 }
 
+static void testPacketPathRecordsHops() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.pktLogOn = true;
+  m.center = {40.60, -112.46};
+  m.cfg.radiusMi = 60;
+  std::string me(64, 'c');
+  std::string near(64, '1');
+  std::string far(64, '2');
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, T - 1000, 1);
+  m.upsertNode(near, "Tooele", "repeater", true, 40.66, -112.42, T - 1000, 0);
+  m.upsertNode(far, "Seattle", "repeater", true, 47.60, -122.33, T - 1000, 0);
+  st::PacketIn p;
+  p.origin = "corescope";
+  p.typeName = "PATH";
+  p.hash = "enter";
+  p.pubKey = far;
+  p.hops = {near.substr(0, 4)};
+  p.resolved = {near};
+  p.observerId = "obs-far";
+  m.handlePacket(p);
+  CHECK(!m.pktLog.empty());
+  bool sawNear = false, sawFar = false;
+  for (auto &ll : m.pktLog.back().path) {
+    if (ll.lat > 40.5 && ll.lat < 41.0) sawNear = true;
+    if (ll.lat > 47.0) sawFar = true;
+  }
+  CHECK(sawNear);
+  CHECK(sawFar);
+  CHECK(!m.findKey(near)->heardRadio);
+  CHECK(!m.findKey(far)->heardRadio);
+}
+
 static void testCompanionRxListed() {
   st::Model m;
   int64_t T = 1700000000000LL;
@@ -1339,6 +1373,7 @@ int main() {
   testResolvedPathsDraw();
   testFarPrefixNotHeard();
   testCoreScopePathNotRadio();
+  testPacketPathRecordsHops();
   testCompanionRxListed();
   testRadioLogSurvivesFlood();
   testSnapshotQueueKeepsLatest();

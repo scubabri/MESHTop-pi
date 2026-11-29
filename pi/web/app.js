@@ -240,6 +240,20 @@ function trimRawLog() {
 function packetRows() {
   return rawPaused && rawFrozen ? rawFrozen : rawLog;
 }
+let rawInRadius = false;
+// Same center and radius the map uses for Inside radius. A packet stays when
+// any located hop is inside, including a path that started outside.
+function packetTouchesRadius(path, center, radiusMi) {
+  const c = center && center.length >= 2 ? center : [0, 0];
+  const rad = Number(radiusMi);
+  const limit = rad > 0 ? rad : 30;
+  if (!Array.isArray(path) || !path.length) return false;
+  return path.some((p) => Array.isArray(p) && p.length >= 2 && miles(c, [Number(p[0]), Number(p[1])]) <= limit);
+}
+function packetInRadius(r) {
+  if (!rawInRadius) return true;
+  return packetTouchesRadius(r && r.path, S && S.center, S && S.radiusMi);
+}
 function renderPackets() {
   const srcs = ["all", "radio", "corescope", "demo"];
   const types = ["all"];
@@ -248,9 +262,10 @@ function renderPackets() {
   for (const t of ["ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"]) if (types.indexOf(t) < 0) types.push(t);
   if (rawType !== "all" && types.indexOf(rawType) < 0) rawType = "all";
   const chips = srcs.map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
+    "<button data-radius='1' class='" + (rawInRadius ? "on" : "") + "'>In Radius</button>" +
     types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
   const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
-  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType));
+  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType) && packetInRadius(r));
   const seen = Number(S && S.linesSeen) || 0;
   const radioHeard = Number(S && S.pktFromRadio) || 0;
   const coreHeard = Number(S && S.pktFromCore) || 0;
@@ -266,8 +281,8 @@ function renderPackets() {
     ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
     : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
   const countLabel = rawPaused
-    ? (viewRows.length + " paused · " + rawLog.length + " buffered")
-    : (rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
+    ? (matched.length + " shown · " + viewRows.length + " paused · " + rawLog.length + " buffered")
+    : ((rawInRadius ? matched.length + " in radius · " : "") + rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
   $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
@@ -278,6 +293,7 @@ function renderPackets() {
   document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
     if (b.dataset.src) rawSrc = b.dataset.src;
     if (b.dataset.ty) rawType = b.dataset.ty;
+    if (b.dataset.radius) rawInRadius = !rawInRadius;
     renderPackets();
   });
   const pause = document.getElementById("rawpause");
@@ -296,7 +312,7 @@ function renderPackets() {
     renderPackets();
   };
   const reset = document.getElementById("rawreset");
-  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; renderPackets(); };
+  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; renderPackets(); };
   document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
     const seq = Number(row.dataset.seq);
     rawOpen = rawOpen === seq ? 0 : seq;

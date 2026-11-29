@@ -360,6 +360,23 @@ def main():
         cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
         wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
         check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")
+        check(cdp.ev("document.querySelector('#rawchips button[data-radius]').textContent") == "In Radius", "in radius filter is on the packets bar")
+        area = cdp.ev("""(() => {
+          var grantsville = [40.60, -112.46];
+          var seattle = [47.60, -122.33];
+          var entered = [[47.60, -122.33], [40.66, -112.42]];
+          var stayed = [[47.60, -122.33], [47.70, -122.20]];
+          return {
+            hopIn: packetTouchesRadius(entered, grantsville, 60),
+            originOnly: packetTouchesRadius(entered, grantsville, 60) && entered[0][0] > 47,
+            allOut: packetTouchesRadius(stayed, grantsville, 60),
+            followCenter: packetTouchesRadius(stayed, seattle, 40),
+            followRadius: packetTouchesRadius(entered, grantsville, 2),
+            moved: packetTouchesRadius(entered, [39.0, -104.9], 80)
+          };
+        })()""")
+        check(area and area["hopIn"] is True and area["allOut"] is False and area["followCenter"] is True and area["followRadius"] is False and area["moved"] is False,
+              f"in radius follows the current center and radius, and keeps a path that enters ({area})")
         n_pk = cdp.ev("document.querySelectorAll('.raw-row').length")
         time.sleep(1.2)
         n_pk2 = cdp.ev("document.querySelectorAll('.raw-row').length")
