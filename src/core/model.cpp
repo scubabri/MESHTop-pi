@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 
 namespace st {
 
@@ -241,9 +242,107 @@ struct Pt {
   std::string key;
 };
 
+static std::string clipText(const std::string &s, size_t n) {
+  std::string o;
+  o.reserve(std::min(s.size(), n));
+  for (size_t i = 0; i < s.size() && o.size() < n;) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c == 0x7f) {
+      o.push_back(' ');
+      i++;
+      continue;
+    }
+    size_t need = 1;
+    if (c >= 0x80) {
+      if ((c & 0xE0) == 0xC0) need = 2;
+      else if ((c & 0xF0) == 0xE0) need = 3;
+      else if ((c & 0xF8) == 0xF0) need = 4;
+      else {
+        o.push_back('?');
+        i++;
+        continue;
+      }
+      if (i + need > s.size() || o.size() + need > n) break;
+      bool ok = true;
+      for (size_t k = 1; k < need; k++)
+        if (((unsigned char)s[i + k] & 0xC0) != 0x80) ok = false;
+      if (!ok) {
+        o.push_back('?');
+        i++;
+        continue;
+      }
+    }
+    o.append(s, i, need);
+    i += need;
+  }
+  return o;
+}
+
+static std::string normType(const std::string &t) {
+  std::string u;
+  u.reserve(t.size());
+  for (unsigned char c : t) {
+    if (c == ' ' || c == '-') continue;
+    if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+    u.push_back((char)c);
+  }
+  if (u == "ADVERT" || u == "ADVERTISEMENT") return "ADVERT";
+  if (u == "GRP_TXT" || u == "GRPTXT" || u == "GROUPTEXT" || u == "GROUP_TEXT" || u == "CHANNELTEXT") return "GRP_TXT";
+  if (u == "TXT_MSG" || u == "TXTMSG" || u == "TEXTMESSAGE" || u == "TEXT_MESSAGE") return "TXT_MSG";
+  if (u == "TRACE") return "TRACE";
+  if (u == "PATH") return "PATH";
+  if (u == "ACK") return "ACK";
+  if (u == "RESPONSE" || u == "RESP") return "RESPONSE";
+  if (u == "REQ" || u == "ANON_REQ" || u == "ANONREQ") return "REQ";
+  if (u == "GRP_DATA" || u == "GRPDATA") return "GRP_DATA";
+  return t.empty() ? "UNKNOWN" : t;
+}
+
+void Model::rememberPacket(const PacketIn &p, int64_t now) {
+  PktLog it;
+  it.seq = (int64_t)pktLog.size() + 1;
+  if (!pktLog.empty() && pktLog.back().seq >= it.seq) it.seq = pktLog.back().seq + 1;
+  it.ts = now;
+  if (!p.origin.empty()) it.src = p.origin;
+  else it.src = cfg.demo ? "demo" : "corescope";
+  if (it.src == "radio") pktFromRadio++;
+  else if (it.src == "corescope") pktFromCore++;
+  else pktFromOther++;
+  it.type = normType(p.typeName);
+  if (!p.name.empty()) it.from = clipText(p.name, 64);
+  else if (!p.sender.empty()) it.from = clipText(p.sender, 64);
+  else if (p.pubKey.size() >= 8) it.from = p.pubKey.substr(0, 8);
+  it.to = clipText(!p.channel.empty() ? p.channel : p.observerName, 64);
+  LatLon here = center;
+  for (size_t i = 0; i < p.hops.size() && it.hops.size() < 180; i++) {
+    if (i) it.hops += " > ";
+    it.hops += clipText(p.hops[i], 24);
+    std::string nm = nameForPrefix(p.hops[i], &here);
+    if (!nm.empty() && it.hops.size() < 180) {
+      it.hops += " ";
+      it.hops += clipText(nm, 40);
+    }
+  }
+  it.hex = clipText(p.rawHex, 240);
+  it.detail = clipText(p.text, 180);
+  if (p.hasLoc) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.5f, %.5f", p.lat, p.lon);
+    if (!it.detail.empty()) it.detail += " · ";
+    it.detail += b;
+  }
+  it.hasSnr = p.hasSnr;
+  it.snr = p.snr;
+  it.hasRssi = p.hasRssi;
+  it.rssi = p.rssi;
+  pktLog.push_back(std::move(it));
+  if (pktLog.size() > 500) pktLog.erase(pktLog.begin(), pktLog.begin() + (pktLog.size() - 500));
+}
+
 void Model::handlePacket(const PacketIn &p) {
   int64_t now = nowMs ? nowMs() : 0;
   linesSeen++;
+  if (pktLogOn) rememberPacket(p, now);
   if (onPacket) onPacket(p);
   pktTimes.push_back(now);
   if (pktTimes.size() > 4000) pktTimes.erase(pktTimes.begin(), pktTimes.begin() + 1000);

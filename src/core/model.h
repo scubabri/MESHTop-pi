@@ -183,6 +183,22 @@ class Model {
   uint32_t linesUnresolved = 0;   // not enough located hops to draw a line
   uint32_t linesOutside = 0;      // a line existed but nothing on it was inside the area
 
+  // Filled in handlePacket next to linesSeen, so the raw log cannot drift from the map counter.
+  // The panel leaves pktLogOn off and the vector stays empty.
+  struct PktLog {
+    int64_t seq = 0;
+    int64_t ts = 0;
+    std::string src, type, from, to, hops, detail, hex;
+    bool hasSnr = false;
+    bool hasRssi = false;
+    float snr = 0;
+    int rssi = 0;
+  };
+  bool pktLogOn = false;
+  std::vector<PktLog> pktLog;
+  uint32_t pktFromCore = 0, pktFromRadio = 0, pktFromOther = 0;
+  void clearPktLog() { pktLog.clear(); }
+
   // callbacks to the UI / platform
   std::function<void(const Route &)> onRoute;
   std::function<void(const PacketIn &)> onPacket;
@@ -220,6 +236,7 @@ class Model {
     silentAlerted_.clear();
     pktTimes.clear();
     linesSeen = linesDrawn = linesUnresolved = linesOutside = 0;
+    pktLog.clear();
   }
   std::string nameForPrefix(const std::string &prefix, const LatLon *near);
   int64_t lastHeardMine(const std::string &key) const {  // when one of My Nodes was last heard on any path (0 = not yet)
@@ -252,6 +269,7 @@ class Model {
   int64_t budgetAt_ = 0;
 
   Node *nodeByPrefix(const std::string &prefix, const LatLon *near);
+  void rememberPacket(const PacketIn &p, int64_t now);
   void noteHeard(const std::string &key);
   void checkKeywords(const PacketIn &p);
   void checkMentions(const PacketIn &p);

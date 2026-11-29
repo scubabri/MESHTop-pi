@@ -33,6 +33,7 @@ static int fails = 0;
 static void testPathLines() {
   st::Model m;
   m.nowMs = [] { return 1700000000000LL; };
+  m.pktLogOn = true;
   m.cfg.radiusMi = 60;
   m.center = {40.60, -112.46};
   std::string local(64, '0');
@@ -77,6 +78,10 @@ static void testPathLines() {
   m.handlePacket(ad);
   CHECK(m.feed[0].pts.size() >= 2);
   CHECK(m.linesDrawn >= 2);
+  CHECK(m.linesSeen == 3);
+  CHECK(m.pktLog.size() == 3);
+  CHECK(m.pktLog[0].type == "GRP_TXT");
+  CHECK(m.pktLog[2].type == "ADVERT");
 }
 
 static void testJson() {
@@ -508,6 +513,20 @@ static void testDemoHttp() {
     else std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   CHECK(drew);
+  {
+    std::string b = httpGet("127.0.0.1", port, "/api/state");
+    Json j;
+    CHECK(Json::parse(b, j));
+    const Json *pk = j.find("packets");
+    const Json *raw = j.find("raw");
+    CHECK(pk && pk->isArr() && !pk->a.empty());
+    CHECK(raw && raw->isArr() && raw->a.size() == pk->a.size());
+    CHECK(j.intv("pktLogged", 0) >= 1);
+    CHECK(j.intv("linesSeen", 0) >= 1);
+    CHECK(pk->a.back().strv("src") == "demo");
+    CHECK(!pk->a.back().strv("type").empty());
+    CHECK(pk->a.back().intv("seq", 0) >= 1);
+  }
   testRadioDesk(port);
   testLivePush(port);
   testClearTraces(port);

@@ -65,7 +65,10 @@ function apply(msg) {
       stopPoll();
     }
   }
-  if (msg.t === "raw") { takeRaw(msg.items || []); return; }
+  if (msg.t === "raw" || msg.t === "packets") {
+    takeServerPackets(msg.items || msg.packets || [], false);
+    return;
+  }
   if (msg.t === "nodes") {
     nodes = msg.nodes || [];
     if (mapReady) drawNodes();
@@ -75,7 +78,7 @@ function apply(msg) {
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
-  if (Array.isArray(S.raw)) takeRaw(S.raw);
+  if (Array.isArray(S.packets) || Array.isArray(S.raw)) takeServerPackets(Array.isArray(S.packets) ? S.packets : S.raw, true);
   paintChrome();
   showServerToasts();
   if (S.alerts && S.alerts[0]) {
@@ -168,33 +171,44 @@ function beep() {
   } catch (e) {}
 }
 
-function takeRaw(items) {
-  for (const it of items) {
-    if (!it || !(it.seq > rawSeq)) continue;
-    rawSeq = it.seq;
-    rawLog.push(it);
+function takeServerPackets(list, allowEmpty) {
+  if (!Array.isArray(list) || rawPaused) return;
+  if (!list.length && !allowEmpty) return;
+  rawLog = list.slice(-500);
+  rawSeq = 0;
+  for (const it of rawLog) {
+    const n = Number(it && it.seq);
+    if (n > rawSeq) rawSeq = n;
   }
-  if (rawLog.length > 500) rawLog.splice(0, rawLog.length - 500);
-  if (screen === "packets" && !rawPaused) renderPackets();
+  if (screen === "packets") renderPackets();
 }
 function renderPackets() {
-  const types = ["all", "ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"];
   const srcs = ["all", "radio", "corescope", "demo"];
+  const types = ["all"];
+  for (const r of rawLog) if (r && r.type && types.indexOf(r.type) < 0) types.push(r.type);
+  for (const t of ["ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"]) if (types.indexOf(t) < 0) types.push(t);
+  if (rawType !== "all" && types.indexOf(rawType) < 0) rawType = "all";
   const chips = srcs.map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
     types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
   const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
-  const rows = timeSort(rawLog.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType)), (r) => r.ts, "packets").map((r) => {
+  const matched = rawLog.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType));
+  const seen = Number(S && S.linesSeen) || 0;
+  const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
     const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
     const rssi = r.rssi == null ? "" : " · " + r.rssi + " dBm";
     return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
       "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
       "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
       "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
-  }).join("") || "<div class='pad muted'>No packets in this view yet.</div>";
-  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet from the radio's receive log and from CoreScope. Last 500.</p>" +
+  }).join("");
+  const empty = rows ? "" : (rawLog.length
+    ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
+    : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
+  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
-    sortButton("packets") + "<span class='small'>" + rawLog.length + " buffered</span></div></div><div class='list' id='rawlist'>" + rows + "</div>";
+    sortButton("packets") + "<span class='small'>" + rawLog.length + " in this log · " + seen + " seen by the map</span></div></div>" +
+    "<div class='list' id='rawlist'>" + (rows || empty) + "</div>";
   follow();
   wireSort("packets", renderPackets);
   document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
@@ -203,9 +217,15 @@ function renderPackets() {
     renderPackets();
   });
   const pause = document.getElementById("rawpause");
-  if (pause) pause.onclick = () => { rawPaused = !rawPaused; renderPackets(); };
+  if (pause) pause.onclick = () => {
+    rawPaused = !rawPaused;
+    if (!rawPaused && S) takeServerPackets(Array.isArray(S.packets) ? S.packets : (S.raw || []), true);
+    else renderPackets();
+  };
   const clear = document.getElementById("rawclear");
-  if (clear) clear.onclick = () => { rawLog = []; send({ op: "clearRaw" }); renderPackets(); };
+  if (clear) clear.onclick = () => { rawLog = []; rawPaused = false; send({ op: "clearRaw" }); renderPackets(); };
+  const reset = document.getElementById("rawreset");
+  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; renderPackets(); };
   document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
     const seq = Number(row.dataset.seq);
     rawOpen = rawOpen === seq ? 0 : seq;

@@ -48,6 +48,7 @@ nav {
   background: #101820;
   border-right: 1px solid var(--line);
   display: flex; flex-direction: column; padding: 10px 8px; gap: 4px;
+  overflow: auto;
 }
 nav button {
   text-align: left; background: transparent; border: 0; border-radius: 8px;

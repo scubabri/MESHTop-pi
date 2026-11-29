@@ -601,19 +601,9 @@ static Json radioJson() {
   return o;
 }
 
-struct RawItem {
-  int64_t seq = 0, ts = 0;
-  std::string src, type, from, to, hops, hex, detail;
-  bool hasSnr = false, hasRssi = false;
-  float snr = 0;
-  int rssi = 0;
-};
-static std::deque<RawItem> rawLog;
-static std::vector<RawItem> rawDelta;
-static int64_t rawSeq = 0;
 static std::string pubRaw = "{\"t\":\"raw\",\"items\":[]}";
 
-static Json rawJson(const RawItem &it) {
+static Json pktJson(const st::Model::PktLog &it) {
   Json e = Json::obj();
   e["seq"] = Json::integer(it.seq);
   e["ts"] = Json::integer(it.ts);
@@ -629,50 +619,17 @@ static Json rawJson(const RawItem &it) {
   return e;
 }
 
-static void notePacket(const st::PacketIn &p) {
-  RawItem it;
-  it.seq = ++rawSeq;
-  it.ts = wallMs();
-  if (!p.origin.empty()) it.src = p.origin;
-  else it.src = model.cfg.demo ? "demo" : "corescope";
-  it.type = p.typeName.empty() ? "UNKNOWN" : p.typeName;
-  if (!p.name.empty()) it.from = p.name;
-  else if (!p.sender.empty()) it.from = p.sender;
-  else if (p.pubKey.size() >= 8) it.from = p.pubKey.substr(0, 8);
-  it.to = !p.channel.empty() ? p.channel : p.observerName;
-  st::LatLon here = model.center;
-  for (size_t i = 0; i < p.hops.size(); i++) {
-    if (i) it.hops += " > ";
-    it.hops += p.hops[i];
-    std::string nm = model.nameForPrefix(p.hops[i], &here);
-    if (!nm.empty()) {
-      it.hops += " ";
-      it.hops += nm;
-    }
-  }
-  it.hex = p.rawHex.size() > 480 ? p.rawHex.substr(0, 480) : p.rawHex;
-  it.detail = p.text.size() > 180 ? p.text.substr(0, 180) : p.text;
-  if (p.hasLoc) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.5f, %.5f", p.lat, p.lon);
-    if (!it.detail.empty()) it.detail += " · ";
-    it.detail += b;
-  }
-  it.hasSnr = p.hasSnr;
-  it.snr = p.snr;
-  it.hasRssi = p.hasRssi;
-  it.rssi = p.rssi;
-  rawLog.push_back(it);
-  rawDelta.push_back(it);
-  while (rawLog.size() > 500) rawLog.pop_front();
+static Json packetArray(size_t cap) {
+  Json arr = Json::arr();
+  size_t from = model.pktLog.size() > cap ? model.pktLog.size() - cap : 0;
+  for (size_t i = from; i < model.pktLog.size(); i++) arr.push(pktJson(model.pktLog[i]));
+  return arr;
 }
 
 static std::string rawSnapshot() {
   Json o = Json::obj();
   o["t"] = Json::str("raw");
-  Json arr = Json::arr();
-  for (auto &it : rawLog) arr.push(rawJson(it));
-  o["items"] = std::move(arr);
+  o["items"] = packetArray(500);
   return o.dump();
 }
 
@@ -889,10 +846,10 @@ static std::string buildState() {
   }
   o["toasts"] = std::move(ts);
   o["nodeRev"] = Json::integer((long long)nodeRev);
-  Json raw = Json::arr();
-  size_t rawFrom = rawLog.size() > 40 ? rawLog.size() - 40 : 0;
-  for (size_t i = rawFrom; i < rawLog.size(); i++) raw.push(rawJson(rawLog[i]));
-  o["raw"] = std::move(raw);
+  Json pk = packetArray(120);
+  o["packets"] = pk;
+  o["raw"] = std::move(pk);
+  o["pktLogged"] = Json::integer((long long)model.pktLog.size());
   return o.dump();
 }
 
@@ -922,6 +879,13 @@ static void publish(bool nodesToo) {
   std::string nd;
   if (nodesToo || publishedNodes != nodeRev) nd = buildNodes();
   std::string raw = rawSnapshot();
+  static uint32_t lastPacketLog = 0;
+  if (model.linesSeen < lastPacketLog) lastPacketLog = 0;
+  if (model.linesSeen > 0 && (lastPacketLog == 0 || model.linesSeen >= lastPacketLog + 25)) {
+    std::fprintf(stderr, "[packets] seen %u logged %zu corescope %u radio %u other %u\n", model.linesSeen,
+                 model.pktLog.size(), model.pktFromCore, model.pktFromRadio, model.pktFromOther);
+    lastPacketLog = model.linesSeen;
+  }
   {
     std::lock_guard<std::mutex> g(pubMu);
     pubState = st;
@@ -1211,8 +1175,7 @@ static void handleCmd(const Json &j) {
     return;
   }
   if (op == "clearRaw") {
-    rawLog.clear();
-    rawDelta.clear();
+    model.clearPktLog();
     return;
   }
   if (op == "reboot") {
@@ -1496,10 +1459,10 @@ int run(const Options &opt) {
   }
   model = st::Model();
   radio = st::Companion();
+  model.pktLogOn = true;
   model.nowMs = [] { return wallMs(); };
   model.onSaveLists = [] { saveAll(); };
   model.onAlert = [](const st::Alert &a) { toast(a.kind != st::A_SILENT, a.title); };
-  model.onPacket = [](const st::PacketIn &p) { notePacket(p); };
   radio.nowMs = [] { return wallMs(); };
   radio.clockValid = [] { return wallMs() > 1577836800000LL; };
   radio.randomBytes = [](uint8_t *p, size_t n) {
