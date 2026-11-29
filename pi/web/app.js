@@ -20,7 +20,9 @@ let connectTimer = null;
 let via = "ws";
 let traceClearAt = 0;
 let rawLog = [];
+let rawFrozen = null;
 let rawSeq = 0;
+let rawClearAt = 0;
 let rawPaused = false;
 let rawSrc = "all";
 let rawType = "all";
@@ -66,7 +68,7 @@ function apply(msg) {
     }
   }
   if (msg.t === "raw" || msg.t === "packets") {
-    takeServerPackets(msg.items || msg.packets || [], false);
+    mergePackets(msg.items || msg.packets || []);
     return;
   }
   if (msg.t === "nodes") {
@@ -78,7 +80,12 @@ function apply(msg) {
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
-  if (Array.isArray(S.packets) || Array.isArray(S.raw)) takeServerPackets(Array.isArray(S.packets) ? S.packets : S.raw, true);
+  if (Number(S.pktClearAt) > rawClearAt) {
+    rawClearAt = Number(S.pktClearAt);
+    rawLog = rawLog.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    if (rawFrozen) rawFrozen = rawFrozen.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+  }
+  if (Array.isArray(S.packets) || Array.isArray(S.raw)) mergePackets(Array.isArray(S.packets) ? S.packets : S.raw);
   paintChrome();
   showServerToasts();
   if (S.alerts && S.alerts[0]) {
@@ -171,27 +178,42 @@ function beep() {
   } catch (e) {}
 }
 
-function takeServerPackets(list, allowEmpty) {
-  if (!Array.isArray(list) || rawPaused) return;
-  if (!list.length && !allowEmpty) return;
-  rawLog = list.slice(-500);
-  rawSeq = 0;
-  for (const it of rawLog) {
-    const n = Number(it && it.seq);
-    if (n > rawSeq) rawSeq = n;
+function mergePackets(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const have = new Set();
+  for (const r of rawLog) if (r && r.seq) have.add(r.seq);
+  let added = false;
+  for (const it of list) {
+    if (!it) continue;
+    if (rawClearAt && it.ts && Number(it.ts) <= rawClearAt) continue;
+    const seq = Number(it.seq) || 0;
+    if (seq && have.has(seq)) continue;
+    if (seq) have.add(seq);
+    rawLog.push(it);
+    if (seq > rawSeq) rawSeq = seq;
+    added = true;
   }
+  if (rawLog.length > 500) {
+    rawLog.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+    rawLog.splice(0, rawLog.length - 500);
+  }
+  if (!added || rawPaused) return;
   if (screen === "packets") renderPackets();
+}
+function packetRows() {
+  return rawPaused && rawFrozen ? rawFrozen : rawLog;
 }
 function renderPackets() {
   const srcs = ["all", "radio", "corescope", "demo"];
   const types = ["all"];
-  for (const r of rawLog) if (r && r.type && types.indexOf(r.type) < 0) types.push(r.type);
+  const viewRows = packetRows();
+  for (const r of viewRows) if (r && r.type && types.indexOf(r.type) < 0) types.push(r.type);
   for (const t of ["ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"]) if (types.indexOf(t) < 0) types.push(t);
   if (rawType !== "all" && types.indexOf(rawType) < 0) rawType = "all";
   const chips = srcs.map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
     types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
   const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
-  const matched = rawLog.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType));
+  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType));
   const seen = Number(S && S.linesSeen) || 0;
   const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
     const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
@@ -201,13 +223,16 @@ function renderPackets() {
       "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
       "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
   }).join("");
-  const empty = rows ? "" : (rawLog.length
+  const empty = rows ? "" : (viewRows.length
     ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
     : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
-  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope.</p>" +
+  const countLabel = rawPaused
+    ? (viewRows.length + " paused · " + rawLog.length + " buffered")
+    : (rawLog.length + " in this log · " + seen + " seen by the map");
+  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
-    sortButton("packets") + "<span class='small'>" + rawLog.length + " in this log · " + seen + " seen by the map</span></div></div>" +
+    sortButton("packets") + "<span class='small'>" + countLabel + "</span></div></div>" +
     "<div class='list' id='rawlist'>" + (rows || empty) + "</div>";
   follow();
   wireSort("packets", renderPackets);
@@ -219,11 +244,18 @@ function renderPackets() {
   const pause = document.getElementById("rawpause");
   if (pause) pause.onclick = () => {
     rawPaused = !rawPaused;
-    if (!rawPaused && S) takeServerPackets(Array.isArray(S.packets) ? S.packets : (S.raw || []), true);
-    else renderPackets();
+    rawFrozen = rawPaused ? rawLog.slice() : null;
+    renderPackets();
   };
   const clear = document.getElementById("rawclear");
-  if (clear) clear.onclick = () => { rawLog = []; rawPaused = false; send({ op: "clearRaw" }); renderPackets(); };
+  if (clear) clear.onclick = () => {
+    rawClearAt = (S && S.now) ? Number(S.now) : Date.now();
+    if (S) S.pktClearAt = rawClearAt;
+    rawLog = rawLog.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    if (rawFrozen) rawFrozen = rawFrozen.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    send({ op: "clearRaw" });
+    renderPackets();
+  };
   const reset = document.getElementById("rawreset");
   if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; renderPackets(); };
   document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {

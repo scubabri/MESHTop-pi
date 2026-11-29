@@ -56,6 +56,7 @@ static int runningPort = 0;
 
 static std::mutex pubMu;
 static std::string pubState = "{\"t\":\"state\"}";
+static std::string pubLive = "{\"t\":\"state\"}";
 static std::string pubNodes = "{\"t\":\"nodes\",\"nodes\":[]}";
 static uint64_t nodeRev = 0, publishedNodes = 0;
 
@@ -601,7 +602,8 @@ static Json radioJson() {
   return o;
 }
 
-static std::string pubRaw = "{\"t\":\"raw\",\"items\":[]}";
+static std::string pubRaw = "{\"t\":\"raw\",\"full\":true,\"items\":[]}";
+static int64_t sentPktSeq = 0;
 
 static Json pktJson(const st::Model::PktLog &it) {
   Json e = Json::obj();
@@ -619,21 +621,45 @@ static Json pktJson(const st::Model::PktLog &it) {
   return e;
 }
 
+static bool pktKept(const st::Model::PktLog &it) {
+  return cfg.pktClearAt <= 0 || it.ts > cfg.pktClearAt;
+}
+
 static Json packetArray(size_t cap) {
   Json arr = Json::arr();
-  size_t from = model.pktLog.size() > cap ? model.pktLog.size() - cap : 0;
-  for (size_t i = from; i < model.pktLog.size(); i++) arr.push(pktJson(model.pktLog[i]));
+  size_t kept = 0;
+  for (auto &it : model.pktLog)
+    if (pktKept(it)) kept++;
+  size_t skip = kept > cap ? kept - cap : 0;
+  for (auto &it : model.pktLog) {
+    if (!pktKept(it)) continue;
+    if (skip) {
+      skip--;
+      continue;
+    }
+    arr.push(pktJson(it));
+  }
+  return arr;
+}
+
+static Json packetsSince(int64_t seq) {
+  Json arr = Json::arr();
+  for (auto &it : model.pktLog) {
+    if (it.seq <= seq || !pktKept(it)) continue;
+    arr.push(pktJson(it));
+  }
   return arr;
 }
 
 static std::string rawSnapshot() {
   Json o = Json::obj();
   o["t"] = Json::str("raw");
+  o["full"] = Json::boolean(true);
   o["items"] = packetArray(500);
   return o.dump();
 }
 
-static std::string buildState() {
+static Json buildState() {
   Json o = Json::obj();
   o["t"] = Json::str("state");
   o["v"] = Json::str("3.1.4-pi");
@@ -652,6 +678,8 @@ static std::string buildState() {
   o["radiusMi"] = Json::integer(model.cfg.radiusMi);
   o["settings"] = settingsJson();
   o["traceClearAt"] = Json::integer(cfg.traceClearAt);
+  o["pktClearAt"] = Json::integer(cfg.pktClearAt);
+  o["pktSeq"] = Json::integer(model.pktSeq);
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
@@ -846,11 +874,8 @@ static std::string buildState() {
   }
   o["toasts"] = std::move(ts);
   o["nodeRev"] = Json::integer((long long)nodeRev);
-  Json pk = packetArray(120);
-  o["packets"] = pk;
-  o["raw"] = std::move(pk);
   o["pktLogged"] = Json::integer((long long)model.pktLog.size());
-  return o.dump();
+  return o;
 }
 
 static std::string buildNodes() {
@@ -875,10 +900,26 @@ static std::string buildNodes() {
 }
 
 static void publish(bool nodesToo) {
-  std::string st = buildState();
+  Json state = buildState();
+  std::string live = state.dump();
+  state["packetsFull"] = Json::boolean(true);
+  Json all = packetArray(500);
+  state["packets"] = all;
+  state["raw"] = std::move(all);
+  std::string full = state.dump();
+  std::string raw = rawSnapshot();
   std::string nd;
   if (nodesToo || publishedNodes != nodeRev) nd = buildNodes();
-  std::string raw = rawSnapshot();
+  std::string delta;
+  Json newer = packetsSince(sentPktSeq);
+  if (!newer.a.empty()) {
+    sentPktSeq = model.pktSeq;
+    Json d = Json::obj();
+    d["t"] = Json::str("raw");
+    d["full"] = Json::boolean(false);
+    d["items"] = std::move(newer);
+    delta = d.dump();
+  }
   static uint32_t lastPacketLog = 0;
   if (model.linesSeen < lastPacketLog) lastPacketLog = 0;
   if (model.linesSeen > 0 && (lastPacketLog == 0 || model.linesSeen >= lastPacketLog + 25)) {
@@ -888,14 +929,16 @@ static void publish(bool nodesToo) {
   }
   {
     std::lock_guard<std::mutex> g(pubMu);
-    pubState = st;
-    pubRaw = raw;
+    pubState = full;
+    pubLive = live;
+    pubRaw = std::move(raw);
     if (!nd.empty()) {
       pubNodes = nd;
       publishedNodes = nodeRev;
     }
   }
-  server.broadcast(st);
+  server.broadcast(live);
+  if (!delta.empty()) server.broadcast(delta);
   if (!nd.empty()) server.broadcast(nd);
 }
 
@@ -1175,7 +1218,11 @@ static void handleCmd(const Json &j) {
     return;
   }
   if (op == "clearRaw") {
-    model.clearPktLog();
+    cfg.pktClearAt = wallMs();
+    model.pktLog.erase(std::remove_if(model.pktLog.begin(), model.pktLog.end(),
+                                      [](const st::Model::PktLog &it) { return it.ts <= cfg.pktClearAt; }),
+                       model.pktLog.end());
+    saveAll();
     return;
   }
   if (op == "reboot") {

@@ -196,6 +196,7 @@ class Model {
   };
   bool pktLogOn = false;
   std::vector<PktLog> pktLog;
+  int64_t pktSeq = 0;  // only increases; a clear or a reconnect does not start it over
   uint32_t pktFromCore = 0, pktFromRadio = 0, pktFromOther = 0;
   void clearPktLog() { pktLog.clear(); }
 
@@ -236,7 +237,8 @@ class Model {
     silentAlerted_.clear();
     pktTimes.clear();
     linesSeen = linesDrawn = linesUnresolved = linesOutside = 0;
-    pktLog.clear();
+    // The raw packet ring is the Packets tab. Switching source or the radio reconnecting
+    // must not throw those rows away; only the user's Clear does that.
   }
   std::string nameForPrefix(const std::string &prefix, const LatLon *near);
   int64_t lastHeardMine(const std::string &key) const {  // when one of My Nodes was last heard on any path (0 = not yet)

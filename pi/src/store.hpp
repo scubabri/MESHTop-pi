@@ -20,6 +20,7 @@ struct PiCfg {
   std::string chatterScope = "all";  // all | radio | area
   int traceMin = 10;                 // map path lines fade after this many minutes; 0 keeps them
   int64_t traceClearAt = 0;          // map lines at or before this Pi clock (ms) stay hidden
+  int64_t pktClearAt = 0;            // packet-log rows at or before this Pi clock stay hidden
   std::string serialDevice;      // empty: probe ACM devices
   std::string radioAddr;         // last BLE radio, AA:BB:CC:DD:EE:FF
   std::vector<std::pair<std::string, std::string>> myNodes, mentions;

@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=8#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=9#map"
 
 
 def find_cdp():
@@ -221,6 +221,17 @@ def main():
         cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
         wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
         check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")
+        n_pk = cdp.ev("document.querySelectorAll('.raw-row').length")
+        time.sleep(1.2)
+        n_pk2 = cdp.ev("document.querySelectorAll('.raw-row').length")
+        check(isinstance(n_pk, int) and isinstance(n_pk2, int) and n_pk > 0 and n_pk2 >= n_pk, f"packet list does not clear itself ({n_pk} -> {n_pk2})")
+        cdp.ev("document.querySelector('#rawpause').click()")
+        held = cdp.ev("document.querySelectorAll('.raw-row').length")
+        check(cdp.ev("document.querySelector('#rawpause').textContent") == "Resume", "pause freezes the packet list")
+        time.sleep(0.8)
+        held2 = cdp.ev("document.querySelectorAll('.raw-row').length")
+        check(held2 == held and held > 0, f"pause keeps the rows on screen ({held} -> {held2})")
+        cdp.ev("document.querySelector('#rawpause').click()")
         cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
         check(cdp.ev("document.querySelector('#feedlist .sort-toggle, .sort-toggle[data-sort=feed]').textContent") == "Newest first", "feed starts newest first")
         cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")

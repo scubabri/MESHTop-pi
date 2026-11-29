@@ -300,8 +300,7 @@ static std::string normType(const std::string &t) {
 
 void Model::rememberPacket(const PacketIn &p, int64_t now) {
   PktLog it;
-  it.seq = (int64_t)pktLog.size() + 1;
-  if (!pktLog.empty() && pktLog.back().seq >= it.seq) it.seq = pktLog.back().seq + 1;
+  it.seq = ++pktSeq;
   it.ts = now;
   if (!p.origin.empty()) it.src = p.origin;
   else it.src = cfg.demo ? "demo" : "corescope";

@@ -80,8 +80,13 @@ static void testPathLines() {
   CHECK(m.linesDrawn >= 2);
   CHECK(m.linesSeen == 3);
   CHECK(m.pktLog.size() == 3);
+  CHECK(m.pktSeq == 3);
   CHECK(m.pktLog[0].type == "GRP_TXT");
   CHECK(m.pktLog[2].type == "ADVERT");
+  m.resetLive();
+  CHECK(m.linesSeen == 0);
+  CHECK(m.pktLog.size() == 3);
+  CHECK(m.pktSeq == 3);
 }
 
 static void testJson() {
@@ -526,6 +531,59 @@ static void testDemoHttp() {
     CHECK(pk->a.back().strv("src") == "demo");
     CHECK(!pk->a.back().strv("type").empty());
     CHECK(pk->a.back().intv("seq", 0) >= 1);
+    CHECK(j.boolv("packetsFull", false));
+    long long firstSeq = pk->a.front().find("seq") ? pk->a.front().find("seq")->i : 0;
+    long long maxSeq = 0;
+    for (auto &e : pk->a)
+      if (e.find("seq") && e.find("seq")->i > maxSeq) maxSeq = e.find("seq")->i;
+    CHECK(firstSeq >= 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::string again = httpGet("127.0.0.1", port, "/api/state");
+    Json j2;
+    CHECK(Json::parse(again, j2));
+    const Json *pk2 = j2.find("packets");
+    CHECK(pk2 && pk2->isArr() && pk2->a.size() >= pk->a.size());
+    bool kept = false;
+    for (auto &e : pk2->a)
+      if (e.find("seq") && e.find("seq")->i == firstSeq) kept = true;
+    CHECK(kept);
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    CHECK(connect(fd, (sockaddr *)&addr, sizeof addr) == 0);
+    std::string cmd = "{\"op\":\"clearRaw\"}";
+    std::string req = "POST /api/cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-MESHtop: 1\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(cmd.size()) + "\r\n\r\n" + cmd;
+    send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+    char buf[512];
+    recv(fd, buf, sizeof buf, 0);
+    ::close(fd);
+    bool cleared = false;
+    long long cut = 0;
+    for (int i = 0; i < 20 && !cleared; i++) {
+      std::string b2 = httpGet("127.0.0.1", port, "/api/state");
+      Json c;
+      if (!Json::parse(b2, c)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      cut = c.find("pktClearAt") ? c.find("pktClearAt")->i : 0;
+      if (cut <= 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      cleared = true;
+      if (const Json *rows = c.find("packets"))
+        for (auto &e : rows->a) {
+          long long ts = e.find("ts") ? e.find("ts")->i : 0;
+          if (ts && ts <= cut) cleared = false;
+        }
+      if (!cleared) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    CHECK(cleared);
+    CHECK(cut > 0);
   }
   testRadioDesk(port);
   testLivePush(port);
