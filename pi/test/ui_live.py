@@ -222,6 +222,15 @@ def main():
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
         check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
         check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")
+        above = cdp.ev("""(() => {
+          var paths = map.getPane('paths');
+          var markers = map.getPane('markerPane');
+          if (!paths || !markers) return null;
+          var pz = Number(getComputedStyle(paths).zIndex);
+          var mz = Number(getComputedStyle(markers).zIndex);
+          return {pz: pz, mz: mz, pe: getComputedStyle(paths).pointerEvents};
+        })()""")
+        check(above and above["pz"] > above["mz"] and above["pe"] == "none", f"path lines sit above markers and stay click-through ({above})")
         inv = cdp.ev("(() => { var nodes = Number(document.querySelector('#map').dataset.nodes)||0; var paths = Number(document.querySelector('#map').dataset.traces)||0; return {nodes: nodes, paths: paths}; })()")
         check(inv and (inv["paths"] == 0 or inv["nodes"] > 0), f"paths are not drawn with zero markers ({inv})")
         leaked = cdp.ev("""(() => {

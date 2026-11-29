@@ -339,6 +339,8 @@ function render() {
 function ensureMap() {
   if (mapReady || !document.getElementById("map")) return;
   map = L.map("map", { zoomControl: true });
+  ensurePathsPane();
+  map.on("zoomend", applyPinSize);
   layerStreaks = L.layerGroup().addTo(map);
   layerNodes = L.layerGroup().addTo(map);
   layerObs = L.layerGroup().addTo(map);
@@ -465,6 +467,13 @@ const streakLines = new Map();
 const popupOpts = { autoClose: true, closeOnClick: true, autoPan: false };
 const NODE_DISC = "#667b89";
 const NODE_PX = 32;
+let pinPxNow = NODE_PX;
+function pinPxForZoom(z) {
+  if (z <= 5) return 14;
+  if (z <= 7) return 18;
+  if (z <= 9) return 24;
+  return NODE_PX;
+}
 function fnv1a(str) {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
@@ -513,13 +522,34 @@ function badge(kind, name, hit, scopeOnly) {
   return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + (hit ? " hit" : "") + (scopeOnly ? " scope-only" : "") + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
 }
 function markerIcon(html) {
+  const px = pinPxNow;
   return L.divIcon({
     className: "node-pin",
     html: html,
-    iconSize: [NODE_PX, NODE_PX],
-    iconAnchor: [NODE_PX / 2, NODE_PX / 2],
-    popupAnchor: [0, -NODE_PX / 2]
+    iconSize: [px, px],
+    iconAnchor: [px / 2, px / 2],
+    popupAnchor: [0, -px / 2]
   });
+}
+function applyPinSize() {
+  if (!map) return;
+  const px = pinPxForZoom(map.getZoom());
+  if (px === pinPxNow && map._pinReady) return;
+  pinPxNow = px;
+  map._pinReady = true;
+  const box = map.getContainer();
+  if (box) box.style.setProperty("--pin-font", Math.max(9, Math.round(px * 0.42)) + "px");
+  const redo = (m) => { if (m && m._meshIcon) m.setIcon(markerIcon(m._meshIcon)); };
+  nodeMarkers.forEach(redo);
+  obsMarkers.forEach(redo);
+}
+function ensurePathsPane() {
+  if (!map || map.getPane("paths")) return;
+  const pane = map.createPane("paths");
+  // Above the marker pane (600) so a hop line is not covered by the station disc.
+  // pointer-events stay off, so the disc underneath remains the click target.
+  pane.style.zIndex = "625";
+  pane.style.pointerEvents = "none";
 }
 function installLegend() {
   if (!map || map._meshLegend) return;
@@ -899,6 +929,7 @@ function drawNodes() {
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
   sweepOrphanPins();
   pokeMarkers();
+  applyPinSize();
   paintMapStat();
 }
 window.watchNode = (key, name, mine) => {
@@ -1264,6 +1295,7 @@ function kickFx() {
 }
 function drawStreaks() {
   if (!map || !S) return;
+  ensurePathsPane();
   ensureFx();
   pruneAnims();
   noteTraces();
@@ -1294,7 +1326,7 @@ function drawStreaks() {
     if (group && group._meshSig === sig) continue;
     if (group) layerStreaks.removeLayer(group);
     group = L.layerGroup();
-    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity };
+    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity, pane: "paths", interactive: false };
     for (const seg of segs) {
       const opt = Object.assign({}, style);
       if (seg.dash) opt.dashArray = "7 5";
