@@ -27,11 +27,13 @@ void Demo::seed(Model &m, int64_t now) {
   for (int i = 0; i < 12; i++)
     m.upsertNode(key("d0de", i), std::string(NAMES[i]) + "-RPT", "repeater", true, m.center.lat + r(spread * 0.8),
                  m.center.lon + r(spread * 0.8 * lonScale), now - (int64_t)(frand() * 3600000), 1);
-  for (int i = 0; i < 26; i++)
-    m.upsertNode(key("c0de", i), "Demo-" + std::to_string(i + 1), i % 9 == 4 ? "room" : "companion", true,
-                 m.center.lat + r(spread), m.center.lon + r(spread * lonScale), now - (int64_t)(frand() * 7200000), 2);
+  for (int i = 0; i < 26; i++) {
+    Node *n = m.upsertNode(key("c0de", i), "Demo-" + std::to_string(i + 1), i % 9 == 4 ? "room" : "companion", true,
+                           m.center.lat + r(spread), m.center.lon + r(spread * lonScale), now - (int64_t)(frand() * 7200000), 2);
+    if (n) n->scopeLast = n->last;
+  }
   std::string ok = key("0b5e", 0);
-  m.upsertNode(ok, "Observer", "observer", true, m.center.lat, m.center.lon, now, 2);
+  if (Node *n = m.upsertNode(ok, "Observer", "observer", true, m.center.lat, m.center.lon, now, 2)) n->scopeLast = n->last;
   Observer o;
   o.id = ok;
   o.name = "Demo Observer";

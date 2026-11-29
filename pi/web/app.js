@@ -507,10 +507,10 @@ function glyph(kind) {
   }
   return "<span class='node-q'>?</span>";
 }
-function badge(kind, name) {
+function badge(kind, name, hit, scopeOnly) {
   const bg = kind === "companion" ? nameColor(name || "Companion") : NODE_DISC;
   const inner = kind === "companion" ? esc(initials(name)) : glyph(kind);
-  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + (arguments[2] ? " hit" : "") + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
+  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + (hit ? " hit" : "") + (scopeOnly ? " scope-only" : "") + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
 }
 function markerIcon(html) {
   return L.divIcon({
@@ -637,7 +637,6 @@ function radioRoute(r) {
   if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
   return false;
 }
-const RADIO_HOP_MI = 50 / 1.609344;
 let shownKeys = new Set();
 let shownPts = [];
 function selfRadio() {
@@ -651,16 +650,37 @@ function isSelfKey(key) {
 function finiteLL(ll) {
   return Array.isArray(ll) && Number.isFinite(ll[0]) && Number.isFinite(ll[1]) && Math.abs(ll[0]) <= 90 && Math.abs(ll[1]) <= 180 && !(ll[0] === 0 && ll[1] === 0);
 }
+function radioVisible(n) {
+  const src = n[6] || "";
+  if (src !== "radio" && src !== "both") return false;
+  const last = Number(n[5]) || 0;
+  return nodeFresh(last) && heardOk(last);
+}
+function scopeVisible(n) {
+  const src = n[6] || "";
+  if (src !== "corescope" && src !== "both") return false;
+  const t = Number(n[7]) || 0;
+  // Directory presence is not activity. scopeLast is a CoreScope packet or advert.
+  if (!t) return false;
+  return nodeFresh(t) && heardOk(t);
+}
+function showMode(n) {
+  const src = mapF.source || "both";
+  const radio = radioVisible(n);
+  const scope = scopeVisible(n);
+  if (src === "radio") return radio ? "radio" : "";
+  if (src === "corescope") return scope ? "scope" : "";
+  if (radio) return "radio";
+  if (scope) return "scope";
+  return "";
+}
 function nodePasses(n) {
   if (!n || !n[0]) return false;
   const kind = stationKind(n[2]);
   const ll = [n[3], n[4]];
-  const last = Number(n[5]) || 0;
-  const src = n[6] || "";
-  if (!finiteLL(ll)) return false;
-  if (isSelfKey(n[0])) return mapF.types[kind] !== false;
-  if (!nodeFresh(last) || mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) return false;
-  return true;
+  if (!finiteLL(ll) || mapF.types[kind] === false || !inArea(ll)) return false;
+  if (isSelfKey(n[0])) return true;
+  return showMode(n) !== "";
 }
 function rememberShown(key, ll) {
   if (key) shownKeys.add(key);
@@ -701,7 +721,6 @@ function pathSegments(r) {
     const a = legs[i - 1], b = legs[i];
     if (!pointInside(a) || !pointInside(b)) continue;
     if (!pointShown(a) || !pointShown(b)) continue;
-    if (miles([Number(a.lat), Number(a.lon)], [Number(b.lat), Number(b.lon)]) > RADIO_HOP_MI) continue;
     out.push({ a, b, dash: !!b.dash });
   }
   return out;
@@ -830,15 +849,17 @@ function drawNodes() {
     const name = n[1] || key.slice(0, 8);
     const ll = [n[3], n[4]];
     if (!nodePasses(n)) continue;
+    const mode = isSelfKey(key) ? "radio" : showMode(n);
     seen.add(key);
     rememberShown(key, ll);
     const hit = queryHit(name, key);
     if (hit) hits.push(ll);
     const dist = miles(center, ll).toFixed(1);
-    const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + dist + " mi" +
+    const via = mode === "scope" ? "CoreScope" : "radio";
+    const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
       "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
-    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit), html);
+    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope"), html);
   }
   const self = selfRadio();
   let haveSelf = false;

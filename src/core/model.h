@@ -30,7 +30,8 @@ struct Node {
   Role role = ROLE_UNKNOWN;
   bool hasLoc = false;
   double lat = 0, lon = 0;
-  int64_t last = 0;  // epoch ms, 0 = unknown
+  int64_t last = 0;       // radio hear time, epoch ms. 0 = this radio has not heard it
+  int64_t scopeLast = 0;  // CoreScope packet or advert time on the Pi clock. Directory last_seen is not this
   bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
   bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
   bool fromScope = false;
@@ -232,6 +233,8 @@ class Model {
   // 0 means "no timestamp" (do not advance last). Unix seconds are scaled to milliseconds.
   int64_t heardStamp(const std::string &key, int64_t raw);
   void forgetHeardStamps();
+  // CoreScope packet or advert activity. Does not set last or heardRadio.
+  void noteScope(const std::string &key, int64_t now);
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);

@@ -956,7 +956,12 @@ static std::string buildNodes() {
     // websocket snapshot all omit markers heard at or before the cutoff.
     // The companion itself stays; it is the station, not a heard remote node.
     bool self = !radio.selfKey.empty() && node.key.str() == radio.selfKey;
-    if (!self && cfg.nodeClearAt > 0 && node.last <= cfg.nodeClearAt) continue;
+    // Directory rows with no packet or advert stay off the map. A CoreScope
+    // activity time is not a radio hear, and a radio hear time is not required
+    // for a CoreScope marker.
+    bool radioShow = node.heardRadio && (cfg.nodeClearAt <= 0 || node.last > cfg.nodeClearAt);
+    bool scopeShow = node.scopeLast > 0 && (cfg.nodeClearAt <= 0 || node.scopeLast > cfg.nodeClearAt);
+    if (!self && !radioShow && !scopeShow) continue;
     if (++n > 8000) break;
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
@@ -967,6 +972,7 @@ static std::string buildNodes() {
     e.push(Json::integer(node.last));
     const char *nsrc = node.heardRadio && node.fromScope ? "both" : node.heardRadio ? "radio" : node.fromScope ? "corescope" : "";
     e.push(Json::str(nsrc));
+    e.push(Json::integer(node.scopeLast));
     arr.push(std::move(e));
   }
   o["nodes"] = std::move(arr);
@@ -1402,8 +1408,10 @@ static void handleCmd(const Json &j) {
     model.nodeHideAt = cfg.nodeClearAt;
     // Anything dated after the clear is a clock we don't trust (or a hear in this
     // same instant). Pin it to the cutoff so the marker leaves and stays gone.
-    for (auto &n : model.nodes)
+    for (auto &n : model.nodes) {
       if (n.last > cfg.nodeClearAt) n.last = cfg.nodeClearAt;
+      if (n.scopeLast > cfg.nodeClearAt) n.scopeLast = cfg.nodeClearAt;
+    }
     for (auto &o : model.observers)
       if (o.last > cfg.nodeClearAt) o.last = cfg.nodeClearAt;
     nodeRev++;

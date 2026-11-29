@@ -304,16 +304,17 @@ static void testRadioHopRange() {
   q.observerId = me;
   q.observerName = "Your radio";
   m.handlePacket(q);
-  // Two nodes share the prefix inside RF range. The nearest is the hop on the
-  // path and is heard. The other one is not, and Ogden was already excluded.
-  CHECK(m.findKey(a)->heardRadio);
-  CHECK(m.findKey(a)->last == T);
+  // Two nodes share the prefix inside RF range. That is a dashed gap.
+  // Neither is marked heard.
+  CHECK(!m.findKey(a)->heardRadio);
+  CHECK(m.findKey(a)->last == T - 1000);
   CHECK(!m.findKey(b)->heardRadio);
+  CHECK(m.findKey(b)->last == T - 1000);
   CHECK(!m.feed.empty());
-  bool usedA = false;
-  for (auto &lg : m.feed[0].legs)
-    if (lg.name.find("West-A") != std::string::npos) usedA = true;
-  CHECK(usedA);
+  for (auto &lg : m.feed[0].legs) {
+    CHECK(lg.name.find("West-A") == std::string::npos);
+    CHECK(lg.name.find("West-B") == std::string::npos);
+  }
   st::Companion radio;
   st::RContact c;
   c.key = std::string(64, 'f');
@@ -512,9 +513,59 @@ static void testFarPrefixNotHeard() {
   scope.observerName = "Your radio";
   m.handlePacket(scope);
   CHECK(m.findKey(pnw)->last == pnwBefore);
+  CHECK(!m.findKey(pnw)->heardRadio);
+  CHECK(m.findKey(pnw)->scopeLast == T);
+  bool scopeFar = false, scopeNear = false;
   for (auto &r : m.feed)
     if (r.src == "corescope")
-      for (auto &pt : r.pts) CHECK(pt.lat < 45.0);
+      for (auto &pt : r.pts) {
+        if (pt.lat > 45.0) scopeFar = true;
+        if (pt.lat < 45.0) scopeNear = true;
+      }
+  CHECK(scopeFar);
+  CHECK(scopeNear);
+}
+
+static void testCoreScopePathNotRadio() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.center = {40.60, -112.46};
+  std::string me(64, 'c');
+  std::string sierra(64, '1');
+  std::string spike(64, '2');
+  std::string shelf(64, '3');
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, T - 5000, 1);
+  m.upsertNode(sierra, "High Sierra", "repeater", true, 38.90, -119.80, 0, 2);
+  m.upsertNode(spike, "Golden Spike", "repeater", true, 41.62, -112.55, 0, 2);
+  m.upsertNode(shelf, "Directory only", "repeater", true, 40.70, -112.40, 0, 2);
+  int64_t sierraLast = m.findKey(sierra)->last;
+  st::PacketIn p;
+  p.origin = "corescope";
+  p.typeName = "PATH";
+  p.hash = "long";
+  p.pubKey = sierra;
+  p.hops = {spike.substr(0, 2)};
+  p.resolved = {spike};
+  p.observerId = me;
+  p.observerName = "Logan";
+  m.handlePacket(p);
+  CHECK(!m.findKey(sierra)->heardRadio);
+  CHECK(!m.findKey(spike)->heardRadio);
+  CHECK(m.findKey(sierra)->last == sierraLast);
+  CHECK(m.findKey(sierra)->scopeLast == T);
+  CHECK(m.findKey(spike)->scopeLast == T);
+  CHECK(m.findKey(shelf)->scopeLast == 0);
+  CHECK(!m.findKey(shelf)->heardRadio);
+  bool sawSierra = false, sawSpike = false;
+  for (auto &r : m.feed)
+    if (r.src == "corescope")
+      for (auto &pt : r.pts) {
+        if (pt.lat < 39.5) sawSierra = true;
+        if (pt.lat > 41.2 && pt.lat < 42.0) sawSpike = true;
+      }
+  CHECK(sawSierra);
+  CHECK(sawSpike);
 }
 
 static void testCompanionRxListed() {
@@ -1287,6 +1338,7 @@ int main() {
   testCoreScopeOriginatorOnly();
   testResolvedPathsDraw();
   testFarPrefixNotHeard();
+  testCoreScopePathNotRadio();
   testCompanionRxListed();
   testRadioLogSurvivesFlood();
   testSnapshotQueueKeepsLatest();

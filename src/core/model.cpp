@@ -176,6 +176,19 @@ int64_t Model::heardStamp(const std::string &key0, int64_t raw) {
 
 void Model::forgetHeardStamps() { heardRaw_.clear(); }
 
+void Model::noteScope(const std::string &key0, int64_t now) {
+  if (now <= 0) return;
+  Node *n = findKey(lower(key0));
+  if (!n) return;
+  bool changed = !n->fromScope;
+  n->fromScope = true;
+  if (now > n->scopeLast) {
+    n->scopeLast = now;
+    changed = true;
+  }
+  if (changed && onNodes) onNodes();
+}
+
 void Model::setObservers(std::vector<Observer> obs) {
   observers = std::move(obs);
   for (auto &o : observers) {
@@ -440,7 +453,8 @@ void Model::handlePacket(const PacketIn &p) {
     int64_t heardAt = p.origin == "radio" ? now : 0;
     Node *n = upsertNode(p.pubKey, p.name, "", p.hasLoc, p.lat, p.lon, heardAt, heard);
     if (n && p.origin == "radio") n->radioAdvert = true;
-    if (n && p.origin == "corescope") n->fromScope = true;
+    // A CoreScope advert is activity for the CoreScope layer, not a radio hear.
+    if (n && p.origin == "corescope") noteScope(p.pubKey, now);
     if (isNew && n && cfg.alertNewNodes && n->hasLoc) {
       double d = milesBetween(center, {n->lat, n->lon});
       if (d <= cfg.radiusMi) {
@@ -494,9 +508,12 @@ void Model::handlePacket(const PacketIn &p) {
   };
   std::vector<Pt> pts;
   std::vector<Route::PathLeg> legs;
-  std::vector<std::string> heardNow;
+  std::vector<std::string> heardNow, scopeNow;
   auto noteHeardNow = [&](const std::string &key) {
     if (!key.empty()) heardNow.push_back(key);
+  };
+  auto noteScopeNow = [&](const std::string &key) {
+    if (!key.empty()) scopeNow.push_back(key);
   };
   auto push = [&](LatLon ll, const std::string &key, bool force) {
     if (!pts.empty()) {
@@ -505,6 +522,20 @@ void Model::handlePacket(const PacketIn &p) {
       if (!force && milesBetween(last.ll, ll) > MAX_HOP_MILES) return;
     }
     pts.push_back({ll, key});
+  };
+  // One located node inside a single RF hop. A second match, or only a node
+  // farther away, is not a hop. Used for radio hears and for an unresolved
+  // CoreScope prefix. A resolved CoreScope key is placed even when it is farther.
+  auto uniqueInRange = [&](const std::string &prefix, LatLon at) -> Node * {
+    Node *only = nullptr;
+    std::string pfx = lower(prefix);
+    for (auto &n : nodes) {
+      if (!n.hasLoc || !startsWith(n.key, pfx)) continue;
+      if (milesBetween(at, {n.lat, n.lon}) > RADIO_RF_MILES) continue;
+      if (only) return nullptr;
+      only = &n;
+    }
+    return only;
   };
   if (p.origin == "radio") {
     // Full path, in order: sender, every hop, then this radio. Unplaced hops stay as a dashed bridge.
@@ -545,26 +576,9 @@ void Model::handlePacket(const PacketIn &p) {
     // A 1-byte prefix matches many nodes; only a single node inside RF range counts.
     LatLon anchor = radioAt;
     bool anchorOk = haveRadio;
-    // Nodes outside RF range of the previous hop are never chosen, so a 1-byte
-    // hash cannot land on the far side of a mountain range. Among the nodes
-    // that are in range, the nearest is the hop that was on the air. Only that
-    // one is marked heard.
-    auto nearestInRange = [&](const std::string &prefix, LatLon at) -> Node * {
-      Node *best = nullptr;
-      double bestD = 1e18;
-      std::string pfx = lower(prefix);
-      for (auto &n : nodes) {
-        if (!n.hasLoc || !startsWith(n.key, pfx)) continue;
-        double d = milesBetween(at, {n.lat, n.lon});
-        if (d > RADIO_RF_MILES || d >= bestD) continue;
-        bestD = d;
-        best = &n;
-      }
-      return best;
-    };
     for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
       if (!anchorOk) continue;
-      Node *n = nearestInRange(p.hops[i], anchor);
+      Node *n = uniqueInRange(p.hops[i], anchor);
       if (!n) {
         anchorOk = false;
         continue;
@@ -629,78 +643,75 @@ void Model::handlePacket(const PacketIn &p) {
       lastLL = s.ll;
       push(s.ll, s.key, true);
     }
-  } else {
-    // Same distance rule as a radio path: a prefix must not jump to a node
-    // hundreds of miles away. A hop farther than one RF leg is left out, so the
-    // line cannot draw a solid span from Utah to the Pacific Northwest.
-    struct CS {
-      bool ok = false;
+  } else if (p.origin == "corescope" || p.origin.empty()) {
+    // Full path of this packet, in order: sender, resolved hops, observer.
+    // A short prefix is not a location. That hop is a dashed gap, not a guess
+    // at a distant node, and it is not a radio hear.
+    struct Stop {
+      bool known = false;
       LatLon ll{};
-      std::string key, name;
+      std::string name, key;
     };
-    std::vector<CS> hs(p.hops.size());
+    std::vector<Stop> stops;
     bool useResolved = p.resolved.size() == p.hops.size();
+    std::vector<Stop> hopStops(p.hops.size());
     LatLon anchor{};
     bool haveAnchor = placeOf(oid, anchor);
-    // A prefix is only trusted once we have a place to measure from. Without
-    // that, nodeByPrefix would pick the nearest same-prefix node within 800
-    // miles of the map center — Utah traffic then lands in the Pacific Northwest.
     for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
       Node *n = nullptr;
       if (useResolved && !p.resolved[i].empty()) {
         n = findKey(lower(p.resolved[i]));
         if (n && !n->hasLoc) n = nullptr;
       }
-      if (!n && haveAnchor) n = nodeByPrefix(p.hops[i], &anchor);
-      if (!n || !n->hasLoc) continue;
-      // The first resolved hop may start a chain when the observer has no fix.
-      // Every hop after that has to sit within one RF leg, so a lone distant
-      // node cannot draw a line back to Utah.
-      if (haveAnchor && milesBetween(anchor, {n->lat, n->lon}) > RADIO_RF_MILES) continue;
-      hs[i].ok = true;
-      hs[i].ll = {n->lat, n->lon};
-      hs[i].key = n->key.str();
-      hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
-      anchor = hs[i].ll;
+      if (!n && haveAnchor) n = uniqueInRange(p.hops[i], anchor);
+      if (!n) continue;
+      hopStops[i] = {true, {n->lat, n->lon}, n->name.empty() ? p.hops[i] : n->name.str(), n->key.str()};
+      anchor = {n->lat, n->lon};
       haveAnchor = true;
     }
-    auto addStop = [&](LatLon ll, const std::string &key, const std::string &name) {
-      if (!pts.empty() && milesBetween(pts.back().ll, ll) > RADIO_RF_MILES) return;
-      legs.push_back({ll.lat, ll.lon, false, name, key});
-      push(ll, key, true);
-    };
-    int firstHop = -1;
-    for (int i = 0; i < (int)hs.size(); i++)
-      if (hs[i].ok) { firstHop = i; break; }
-    LatLon senderAt{};
-    bool haveSender = false;
-    std::string senderName;
     if (!senderKey.empty()) {
-      if (p.hasLoc && validLL(p.lat, p.lon)) {
-        senderAt = {p.lat, p.lon};
-        haveSender = true;
-        senderName = senderKey.substr(0, 8);
-      } else if (Node *s = findKey(senderKey); s && s->hasLoc) {
-        senderAt = {s->lat, s->lon};
-        haveSender = true;
-        senderName = s->name.str();
-      }
+      if (p.hasLoc && validLL(p.lat, p.lon))
+        stops.push_back({true, {p.lat, p.lon}, senderKey.substr(0, 8), senderKey});
+      else if (Node *s = findKey(senderKey); s && s->hasLoc)
+        stops.push_back({true, {s->lat, s->lon}, s->name.empty() ? senderKey.substr(0, 8) : s->name.str(), senderKey});
     }
-    // A far sender must not be the first point: the local hops would then be
-    // rejected and the line would be a jump across the map.
-    if (haveSender && (firstHop < 0 || milesBetween(senderAt, hs[firstHop].ll) <= RADIO_RF_MILES))
-      addStop(senderAt, senderKey, senderName);
-    for (auto &h : hs)
-      if (h.ok) addStop(h.ll, h.key, h.name);
+    for (size_t i = 0; i < hopStops.size(); i++) {
+      if (hopStops[i].known) stops.push_back(hopStops[i]);
+      else stops.push_back({false, {}, i < p.hops.size() ? p.hops[i] : std::string(), {}});
+    }
     LatLon end;
-    if (placeOf(oid, end)) addStop(end, oid, p.observerName);
+    if (placeOf(oid, end)) {
+      std::string nm = p.observerName.empty() ? (oid.size() >= 8 ? oid.substr(0, 8) : oid) : p.observerName;
+      stops.push_back({true, end, nm, oid});
+    }
+    while (!stops.empty() && !stops.front().known) stops.erase(stops.begin());
+    std::string pending;
+    bool gap = false;
+    bool started = false;
+    for (auto &s : stops) {
+      if (!s.known) {
+        if (!pending.empty()) pending += " ";
+        pending += s.name;
+        gap = true;
+        continue;
+      }
+      if (!started) legs.push_back({s.ll.lat, s.ll.lon, false, s.name, s.key});
+      else legs.push_back({s.ll.lat, s.ll.lon, gap, gap ? pending + " → " + s.name : s.name, s.key});
+      pending.clear();
+      gap = false;
+      started = true;
+      push(s.ll, s.key, true);
+      if (!s.key.empty() && s.key != oid) noteScopeNow(s.key);
+    }
   }
 
-  // Heard time is only this radio: an advert, or the sender / hop that the
-  // 50 km walk actually placed. CoreScope directory rows and far prefix matches
-  // do not move last.
+  // Radio hear time is only an advert or a hop the 50 km walk placed.
+  // CoreScope activity is a separate clock and does not set heardRadio.
   if (now > 0 && p.origin == "radio") {
     for (auto &k : heardNow) upsertNode(k, "", "", false, 0, 0, now, 1);
+  }
+  if (now > 0 && (p.origin == "corescope" || p.origin.empty())) {
+    for (auto &k : scopeNow) noteScope(k, now);
   }
 
   if (!myKeys.empty()) {

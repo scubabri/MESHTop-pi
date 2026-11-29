@@ -239,6 +239,8 @@ def main():
           return {n: segs.length, outside: outside};
         })()""")
         check(leaked and leaked["n"] == 0 and leaked["outside"] is False, f"inside radius does not draw a line to Washington ({leaked})")
+        check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge.scope-only').length > 0") is True, "corescope markers are ringed")
+        check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge:not(.scope-only)').length > 0") is True, "radio markers stay solid")
         before_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
         cdp.ev("var p=document.querySelector('#mapradio'); if (p && !p.checked) p.click();")
         after_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
@@ -271,19 +273,19 @@ def main():
 
         before_nodes = cdp.ev("Number(document.querySelector('#map').dataset.nodes)")
         cdp.ev("document.querySelector('#clearNodes').click()")
-        cleared = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {now: Number(document.querySelector('#map').dataset.nodes), cut: cut, stale: stale}; })()")
+        cleared = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); var t = n ? Math.max(Number(n[5]) || 0, Number(n[7]) || 0) : 0; if (n && t <= cut) stale++; }); return {now: Number(document.querySelector('#map').dataset.nodes), cut: cut, stale: stale}; })()")
         check(isinstance(before_nodes, int) and before_nodes > 0 and cleared and cleared["cut"] > 0 and cleared["stale"] == 0 and cleared["now"] < before_nodes,
               f"clear nodes hides markers heard before the click ({before_nodes} -> {cleared})")
         time.sleep(1.3)
-        held_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale, shown: nodeMarkers.size}; })()")
+        held_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); var t = n ? Math.max(Number(n[5]) || 0, Number(n[7]) || 0) : 0; if (n && t <= cut) stale++; }); return {cut: cut, stale: stale, shown: nodeMarkers.size}; })()")
         check(held_nodes and held_nodes["cut"] > 0 and held_nodes["stale"] == 0, f"pushes do not restore cleared nodes ({held_nodes})")
         cdp.ev("var h=document.querySelector('#mapheard'); if (h) { h.value='1h'; h.dispatchEvent(new Event('change', {bubbles:true})); }")
-        widened = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); var stat = (document.querySelector('#mapstat') || {}).textContent || ''; var shown = Number(document.querySelector('#map').dataset.nodes) || 0; return {cut: cut, stale: stale, shown: shown, stat: stat}; })()")
+        widened = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); var t = n ? Math.max(Number(n[5]) || 0, Number(n[7]) || 0) : 0; if (n && t <= cut) stale++; }); var stat = (document.querySelector('#mapstat') || {}).textContent || ''; var shown = Number(document.querySelector('#map').dataset.nodes) || 0; return {cut: cut, stale: stale, shown: shown, stat: stat}; })()")
         check(widened and widened["cut"] > 0 and widened["stale"] == 0 and widened["stat"].startswith(str(widened["shown"]) + " nodes · "),
               f"heard window does not undo the clear ({widened})")
         cdp.call("Page.reload", ignoreCache=True)
         wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 12, "reload keeps the node clear")
-        reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
+        reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); var t = n ? Math.max(Number(n[5]) || 0, Number(n[7]) || 0) : 0; if (n && t <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
         check(reloaded_nodes and reloaded_nodes["cut"] > 0 and reloaded_nodes["stale"] == 0, f"reload does not restore cleared nodes ({reloaded_nodes})")
 
         check("path" in (cdp.ev("document.querySelector('#mapstat') && document.querySelector('#mapstat').textContent") or ""), "map shows the path counter")
