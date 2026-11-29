@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=4#map"
 
 
 def find_cdp():
@@ -198,8 +198,21 @@ def main():
         wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) > 0 && Number(document.querySelector('#map').dataset.nodes) > 0", 6, "map has traces and nodes")
         after = cdp.ev("(() => { const before = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; document.querySelector('#clearTraces').click(); const now = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; return {before, now}; })()")
         before, after = after["before"], after["now"]
-        check(after["t"] < before["t"] and after["n"] == before["n"] and after["n"] > 0,
+        check(after["t"] == 0 and after["n"] == before["n"] and after["n"] > 0,
               f"clear traces drops paths ({before['t']} -> {after['t']}) and keeps {after['n']} markers")
+        check(cdp.ev("document.querySelector('#map').classList.contains('leaflet-container') && document.querySelector('#map').dataset.mapAlive === '1'") is True,
+              "map layer stays mounted after clear")
+        wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) >= 1", 8, "a new trace draws after clear")
+        wait_until(cdp, "Number(S.traceClearAt) > 0", 4, "clear is saved on the Pi")
+        fresh = cdp.ev("(() => { var cut = Number(S.traceClearAt); var old = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts <= cut).length; var neu = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts > cut).length; return {cut: cut, old: old, neu: neu, drawn: Number(document.querySelector('#map').dataset.traces)}; })()")
+        check(fresh and fresh["old"] == 0 and fresh["neu"] >= 1 and fresh["drawn"] >= 1,
+              f"only lines newer than the clear are drawn ({fresh})")
+        cdp.call("Page.reload", ignoreCache=True)
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1' && S && Number(S.traceClearAt) > 0", 8, "map reloads with the saved clear")
+        navs = cdp.ev("performance.getEntriesByType('navigation').length")
+        back = cdp.ev("(() => { var cut = Number(S && S.traceClearAt); var old = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts <= cut).length; return {cut: cut, old: old, drawn: Number(document.querySelector('#map').dataset.traces || 0)}; })()")
+        check(back and back["cut"] > 0 and back["old"] == 0 and back["drawn"] >= 1,
+              f"reload does not restore lines from before the clear ({back})")
 
         # Feed filters are multi-select and the list itself moves.
         cdp.ev("document.querySelector('nav button[data-s=feed]').click()")

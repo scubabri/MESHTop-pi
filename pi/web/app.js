@@ -67,6 +67,7 @@ function apply(msg) {
   if (msg.t && msg.t !== "state") return;
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
+  if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
   paintChrome();
   showServerToasts();
   if (S.alerts && S.alerts[0]) {
@@ -210,8 +211,12 @@ function ensureMap() {
       L.DomEvent.disableClickPropagation(b);
       L.DomEvent.on(b, "click", (ev) => {
         L.DomEvent.stop(ev);
-        traceClearAt = Date.now();
+        // Cutoff is the Pi's clock, not the browser's. A Windows clock that runs ahead of the
+        // Pi would otherwise hide every later packet, because those timestamps never catch up.
+        traceClearAt = (S && S.now) ? Number(S.now) : Date.now();
+        if (S) S.traceClearAt = traceClearAt;
         drawStreaks();
+        send({ op: "clearTraces" });
       });
       return b;
     }
@@ -291,13 +296,16 @@ window.watchNode = (key, name, mine) => {
 };
 function traceVisible(r) {
   if (!r || !r.pts || r.pts.length < 2) return false;
-  if (traceClearAt && r.ts && r.ts <= traceClearAt) return false;
+  const cut = Math.max(traceClearAt || 0, S && Number(S.traceClearAt) || 0);
+  if (cut && r.ts && r.ts <= cut) return false;
   const mins = S && S.settings && S.settings.traceMin != null ? Number(S.settings.traceMin) : 10;
-  if (mins > 0 && r.ts && Date.now() - r.ts > mins * 60000) return false;
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  if (mins > 0 && r.ts && now - r.ts > mins * 60000) return false;
   return true;
 }
 function drawStreaks() {
-  if (!layerStreaks || !S) return;
+  if (!map || !S) return;
+  if (!layerStreaks || !map.hasLayer(layerStreaks)) layerStreaks = L.layerGroup().addTo(map);
   layerStreaks.clearLayers();
   (S.feed || []).slice(0, 40).forEach((r, i) => {
     if (!traceVisible(r)) return;

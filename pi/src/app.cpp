@@ -226,6 +226,7 @@ static Json settingsJson() {
   o["transport"] = Json::str(cfg.transport);
   o["chatterScope"] = Json::str(cfg.chatterScope);
   o["traceMin"] = Json::integer(cfg.traceMin);
+  o["traceClearAt"] = Json::integer(cfg.traceClearAt);
   o["serialDevice"] = Json::str(cfg.serialDevice);
   o["radioAddr"] = Json::str(cfg.radioAddr);
   o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
@@ -614,6 +615,7 @@ static std::string buildState() {
   o["area"] = Json::str(model.areaLabel.empty() ? model.cfg.area : model.areaLabel);
   o["radiusMi"] = Json::integer(model.cfg.radiusMi);
   o["settings"] = settingsJson();
+  o["traceClearAt"] = Json::integer(cfg.traceClearAt);
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
@@ -634,7 +636,12 @@ static std::string buildState() {
     e["mine"] = Json::boolean(r.mine);
     e["sender"] = Json::str(r.senderKey);
     Json pts = Json::arr();
-    for (auto &p : r.pts) pts.push(latlon(p.lat, p.lon));
+    // Feed rows stay. Path lines do not: a clear, or the fade timer, drops the geometry.
+    bool keepPts = true;
+    if (cfg.traceClearAt > 0 && r.ts <= cfg.traceClearAt) keepPts = false;
+    if (cfg.traceMin > 0 && wallMs() - r.ts > (int64_t)cfg.traceMin * 60000LL) keepPts = false;
+    if (keepPts)
+      for (auto &p : r.pts) pts.push(latlon(p.lat, p.lon));
     e["pts"] = std::move(pts);
     feed.push(std::move(e));
   }
@@ -1111,6 +1118,11 @@ static void handleCmd(const Json &j) {
   }
   if (op == "location") {
     radio.setLocation(j.boolv("share", true), j.numv("lat", 0), j.numv("lon", 0));
+    return;
+  }
+  if (op == "clearTraces") {
+    cfg.traceClearAt = wallMs();
+    saveAll();
     return;
   }
   if (op == "reboot") {

@@ -376,6 +376,50 @@ static void testRadioDesk(int port) {
   ::close(fd);
 }
 
+static void testClearTraces(int port) {
+  int fd = dialLocal(port);
+  CHECK(fd >= 0);
+  std::string acc, msg;
+  CHECK(wsHandshake(fd, port, acc));
+  bool hadPts = false;
+  auto warmup = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < warmup && !hadPts) {
+    if (!wsNextText(fd, acc, msg, 500)) continue;
+    Json j;
+    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
+    if (const Json *feed = j.find("feed"))
+      for (auto &r : feed->a)
+        if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) hadPts = true;
+  }
+  CHECK(hadPts);
+  wsSendText(fd, "{\"op\":\"clearTraces\"}");
+  long long cut = 0;
+  bool cleared = false;
+  CHECK(stateSoon(fd, acc, [&](const Json &j) {
+    cut = j.find("traceClearAt") ? j.find("traceClearAt")->i : 0;
+    if (cut <= 0) return false;
+    if (const Json *feed = j.find("feed"))
+      for (auto &r : feed->a) {
+        const Json *pts = r.find("pts");
+        if (r.find("ts") && r.find("ts")->i <= cut && pts && pts->a.size() >= 2) return false;
+      }
+    cleared = true;
+    return true;
+  }, 3000));
+  CHECK(cleared);
+  bool newer = false;
+  CHECK(stateSoon(fd, acc, [&](const Json &j) {
+    if (const Json *feed = j.find("feed"))
+      for (auto &r : feed->a) {
+        const Json *pts = r.find("pts");
+        if (r.find("ts") && r.find("ts")->i > cut && pts && pts->a.size() >= 2) newer = true;
+      }
+    return newer;
+  }, 5000));
+  CHECK(newer);
+  ::close(fd);
+}
+
 static void testDemoHttp() {
   app::Options opt;
   opt.dataDir = "/tmp/meshtop-pi-test-" + std::to_string(getpid());
@@ -408,6 +452,7 @@ static void testDemoHttp() {
   CHECK(body.find("\"traceMin\":10") != std::string::npos);
   testRadioDesk(port);
   testLivePush(port);
+  testClearTraces(port);
   // switch to radio only and confirm the published source
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};

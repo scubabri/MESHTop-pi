@@ -175,6 +175,10 @@ meshtop-pi --demo --data /tmp/meshtop-demo
 
 Fake packets are drawn around the saved area (Chicago until you change it) and a fake companion answers the real frame format, so Map, Feed, Chatter, My Nodes, and Mesh all have something to show. Settings can turn demo mode on and off too. While it is on, CoreScope is not contacted.
 
+## Map traces
+
+Packet paths are drawn on the map from the live feed. **Clear traces** hides the lines already on the map and remembers that moment on the Pi, using the Pi's clock. Lines from packets that arrive afterward still draw, and a reload does not put the cleared lines back. Other browsers on the same Pi follow the same cutoff. **Map traces fade after** in Settings drops older lines the same way (0 keeps them). The Feed list is unchanged; only the path lines are affected.
+
 ## Offline map packs
 
 Online tiles are OpenStreetMap, loaded by the browser. Dark mode inverts those tiles so the night map does not need a tile API key. To use a pack from [tools/mappack](tools/mappack/README.md), copy it to:
