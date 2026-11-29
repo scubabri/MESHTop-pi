@@ -212,6 +212,7 @@ class Model {
   // callbacks to the UI / platform
   std::function<void(const Route &)> onRoute;
   std::function<void(const PacketIn &)> onPacket;
+  std::function<void()> onNodes;  // a node's hear-time or identity changed
   std::function<void(const Alert &)> onAlert;
   std::function<void(const std::string &channel, const ChatMsg &)> onChatMsg;
   std::function<void()> onSaveLists;  // persist savedMyNodes / savedMentions

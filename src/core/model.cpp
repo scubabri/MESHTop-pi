@@ -129,6 +129,7 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
   std::string key = lower(key0);
   if (key.empty()) return nullptr;
   Node *n = findKey(key);
+  bool created = false;
   if (!n) {
     Node nn;
     nn.key = key;
@@ -136,17 +137,23 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
     nodes.push_back(nn);
     nodeIndex[keyId(key.data(), key.size())] = (int)nodes.size() - 1;
     n = &nodes.back();
+    created = true;
   }
   if (!name.empty()) n->name = name.substr(0, 32);
   if (!role.empty()) n->role = parseRole(role);
+  bool moved = false;
   if (hasLoc && validLL(lat, lon)) {
     n->hasLoc = true;
     n->lat = lat;
     n->lon = lon;
   }
-  if (last > n->last) n->last = last;
+  if (last > n->last) {
+    n->last = last;
+    moved = true;
+  }
   if (heard == 1) n->heardRadio = true;
   else if (heard == 2) n->fromScope = true;
+  if ((created || moved) && onNodes) onNodes();
   return n;
 }
 
@@ -158,8 +165,10 @@ int64_t Model::heardStamp(const std::string &key0, int64_t raw) {
   if (it != heardRaw_.end() && it->second.raw == raw) return it->second.used;
   int64_t now = nowMs ? nowMs() : 0;
   int64_t used = raw;
-  // A radio (or a repeater) whose clock is ahead of ours must not sit past Clear nodes.
-  if (now > 0 && used > now) used = nodeHideAt > 0 ? nodeHideAt : now;
+  // Directory and contact-list times are not a packet we just heard. A fast
+  // clock is clamped to now, and nothing from this path may land after Clear nodes.
+  if (now > 0 && used > now) used = now;
+  if (nodeHideAt > 0 && used > nodeHideAt) used = nodeHideAt;
   heardRaw_[key] = {raw, used};
   return used;
 }
@@ -455,6 +464,10 @@ void Model::handlePacket(const PacketIn &p) {
   };
   std::vector<Pt> pts;
   std::vector<Route::PathLeg> legs;
+  std::vector<std::string> heardNow;
+  auto noteHeardNow = [&](const std::string &key) {
+    if (!key.empty()) heardNow.push_back(key);
+  };
   auto push = [&](LatLon ll, const std::string &key, bool force) {
     if (!pts.empty()) {
       auto &last = pts.back();
@@ -475,6 +488,7 @@ void Model::handlePacket(const PacketIn &p) {
     bool haveSender = false;
     std::string senderName = !p.name.empty() ? p.name : p.sender;
     if (!senderKey.empty()) {
+      noteHeardNow(senderKey);
       if (p.hasLoc && validLL(p.lat, p.lon)) {
         senderAt = {p.lat, p.lon};
         haveSender = true;
@@ -486,6 +500,7 @@ void Model::handlePacket(const PacketIn &p) {
     } else if (Node *s = findByName(!p.sender.empty() ? p.sender : p.name); s && s->hasLoc) {
       senderAt = {s->lat, s->lon};
       haveSender = true;
+      noteHeardNow(s->key.str());
       if (senderName.empty()) senderName = s->name.str();
     }
     struct H {
@@ -510,6 +525,7 @@ void Model::handlePacket(const PacketIn &p) {
       hs[i].ll = {n->lat, n->lon};
       hs[i].key = n->key.str();
       hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
+      noteHeardNow(hs[i].key);
     }
     struct Stop {
       bool known;
@@ -523,8 +539,10 @@ void Model::handlePacket(const PacketIn &p) {
       if (hs[i].ok) stops.push_back({true, hs[i].ll, hs[i].name, hs[i].key});
       else stops.push_back({false, {}, p.hops[i], {}});
     }
-    if (haveRadio)
+    if (haveRadio) {
       stops.push_back({true, radioAt, p.observerName.empty() ? "Your radio" : p.observerName, oid});
+      noteHeardNow(oid);
+    }
     while (!stops.empty() && !stops.front().known) stops.erase(stops.begin());
     std::string pending;
     bool gap = false;
@@ -558,19 +576,32 @@ void Model::handlePacket(const PacketIn &p) {
       if (!n) n = nodeByPrefix(p.hops[i], &here);
       if (!n || !n->hasLoc) continue;
       hopPts[i] = {true, {n->lat, n->lon}, n->key};
+      noteHeardNow(n->key.str());
       here = hopPts[i].ll;
     }
     if (!senderKey.empty()) {
+      noteHeardNow(senderKey);
       if (p.hasLoc && validLL(p.lat, p.lon)) push({p.lat, p.lon}, senderKey, false);
       else if (Node *s = findKey(senderKey); s && s->hasLoc) push({s->lat, s->lon}, senderKey, false);
     } else {
       std::string who = !p.sender.empty() ? p.sender : p.name;
-      if (Node *s = findByName(who); s && s->hasLoc) push({s->lat, s->lon}, s->key, false);
+      if (Node *s = findByName(who); s && s->hasLoc) {
+        noteHeardNow(s->key.str());
+        push({s->lat, s->lon}, s->key, false);
+      }
     }
     for (auto &h : hopPts)
       if (h.ok) push(h.ll, h.key, false);
     LatLon end;
     if (placeOf(oid, end)) push(end, oid, false);
+    noteHeardNow(oid);
+  }
+
+  // The sender, each resolved hop, and this radio were heard at the Pi's clock
+  // just now. Contact-list timestamps must not do this; only a packet we received.
+  if (now > 0) {
+    int hf = p.origin == "radio" ? 1 : p.origin == "corescope" ? 2 : 0;
+    for (auto &k : heardNow) upsertNode(k, "", "", false, 0, 0, now, hf);
   }
 
   if (!myKeys.empty()) {

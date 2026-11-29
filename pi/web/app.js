@@ -78,6 +78,7 @@ function apply(msg) {
     return;
   }
   if (msg.t === "nodes") {
+    if (msg.nodeClearAt != null && nodeClearWant == null) nodeClearAt = Number(msg.nodeClearAt) || 0;
     nodes = msg.nodes || [];
     if (mapReady) drawNodes();
     return;
@@ -365,14 +366,16 @@ function ensureMap() {
           if (S) S.nodeClearAt = nodeClearAt;
           drawNodes();
           paintMapStat();
-          send({ op: "clearNodes" });
+          // Always POST. A live socket that isn't actually delivering would leave
+          // the cutoff only in this tab, and a refresh would draw every node again.
+          fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body: JSON.stringify({ op: "clearNodes" }) });
         } else if (id === "showNodes") {
           nodeClearWant = 0;
           nodeClearAt = 0;
           if (S) S.nodeClearAt = 0;
           drawNodes();
           paintMapStat();
-          send({ op: "showNodes" });
+          fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body: JSON.stringify({ op: "showNodes" }) });
         }
       });
       return box;
@@ -1835,7 +1838,8 @@ function startPoll() {
       const res = await fetch("/api/state", { cache: "no-store" });
       if (res.ok) {
         apply(await res.json());
-        if (link !== "live") link = "polling";
+        // A socket that just delivered a frame is live. Don't paint POLLING over it.
+        if (link !== "live" && !(lastPush && Date.now() - lastPush < 8000)) link = "polling";
       }
       const nr = await fetch("/api/nodes", { cache: "no-store" });
       if (nr.ok) apply(await nr.json());
@@ -1900,8 +1904,19 @@ setInterval(() => {
     if (ws) { try { ws.close(); } catch (e) {} }
     scheduleConnect();
   } else if (link !== "live") {
-    startPoll();
-    scheduleConnect();
+    // An open socket that never delivers a frame leaves the badge on POLLING.
+    // Close it so the next attempt can receive the snapshot.
+    if (ws && ws.readyState === 1 && lastPush && Date.now() - lastPush < 8000) {
+      link = "live";
+      stopPoll();
+      if (S) paintChrome();
+    } else {
+      if (ws && ws.readyState === 1 && Date.now() - wsStarted > 8000 && (!lastPush || Date.now() - lastPush > 8000)) {
+        try { ws.close(); } catch (e) {}
+      }
+      startPoll();
+      scheduleConnect();
+    }
   }
 }, 1000);
 async function boot() {

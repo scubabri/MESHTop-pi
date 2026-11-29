@@ -30,7 +30,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -61,8 +64,14 @@ static std::string pubLive = "{\"t\":\"state\"}";
 static std::string pubNodes = "{\"t\":\"nodes\",\"nodes\":[]}";
 static uint64_t nodeRev = 0, publishedNodes = 0;
 
+struct PendingCmd {
+  Json j;
+  std::shared_ptr<std::atomic<bool>> done;
+};
 static std::mutex cmdMu;
-static std::deque<Json> cmds;
+static std::mutex cmdWaitMu;
+static std::condition_variable cmdCv;
+static std::deque<PendingCmd> cmds;
 
 struct Toast {
   std::string text;
@@ -90,9 +99,14 @@ static void toast(bool ok, const std::string &t) {
   while (toasts.size() > 8) toasts.pop_front();
 }
 
-static void pushCmd(Json j) {
-  std::lock_guard<std::mutex> g(cmdMu);
-  if (cmds.size() < 200) cmds.push_back(std::move(j));
+static std::shared_ptr<std::atomic<bool>> pushCmd(Json j) {
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  {
+    std::lock_guard<std::mutex> g(cmdMu);
+    if (cmds.size() < 200) cmds.push_back({std::move(j), done});
+    else done->store(true);
+  }
+  return done;
 }
 
 static std::string randHex(size_t n) {
@@ -879,6 +893,7 @@ static Json buildState() {
   o["savedNodes"] = std::move(saved);
   Json obs = Json::arr();
   for (auto &ob : model.observers) {
+    if (cfg.nodeClearAt > 0 && ob.last <= cfg.nodeClearAt) continue;
     Json e = Json::obj();
     e["id"] = Json::str(ob.id);
     e["name"] = Json::str(ob.name);
@@ -920,10 +935,14 @@ static std::string buildNodes() {
   Json o = Json::obj();
   o["t"] = Json::str("nodes");
   o["rev"] = Json::integer((long long)nodeRev);
+  o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   Json arr = Json::arr();
   int n = 0;
   for (auto &node : model.nodes) {
     if (!node.hasLoc) continue;
+    // Clear nodes is applied here so the first page load, the poll, and the
+    // websocket snapshot all omit markers heard at or before the cutoff.
+    if (cfg.nodeClearAt > 0 && node.last <= cfg.nodeClearAt) continue;
     if (++n > 8000) break;
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
@@ -1337,6 +1356,7 @@ static void handleCmd(const Json &j) {
       if (o.last > cfg.nodeClearAt) o.last = cfg.nodeClearAt;
     nodeRev++;
     saveAll();
+    publish(true);
     return;
   }
   if (op == "showNodes") {
@@ -1344,6 +1364,7 @@ static void handleCmd(const Json &j) {
     model.nodeHideAt = 0;
     nodeRev++;
     saveAll();
+    publish(true);
     return;
   }
   if (op == "clearRaw") {
@@ -1570,7 +1591,11 @@ static bool handleHttp(const http::Request &req, http::Response &resp) {
       resp.body = "bad json";
       return true;
     }
-    pushCmd(std::move(j));
+    auto done = pushCmd(std::move(j));
+    {
+      std::unique_lock<std::mutex> g(cmdWaitMu);
+      cmdCv.wait_for(g, std::chrono::seconds(2), [&] { return done->load(); });
+    }
     resp.type = "application/json";
     resp.body = "{\"ok\":true}";
     return true;
@@ -1639,6 +1664,7 @@ int run(const Options &opt) {
   model.pktLogOn = true;
   model.nowMs = [] { return wallMs(); };
   model.nodeHideAt = cfg.nodeClearAt;
+  model.onNodes = [] { nodeRev++; };
   model.onSaveLists = [] { saveAll(); };
   model.onAlert = [](const st::Alert &a) { toast(a.kind != st::A_SILENT, a.title); };
   radio.nowMs = [] { return wallMs(); };
@@ -1715,7 +1741,7 @@ int run(const Options &opt) {
   while (!stopReq) {
     bool ranCmd = false;
     for (;;) {
-      Json cmd;
+      PendingCmd cmd;
       bool have = false;
       {
         std::lock_guard<std::mutex> g(cmdMu);
@@ -1726,7 +1752,9 @@ int run(const Options &opt) {
         }
       }
       if (!have) break;
-      handleCmd(cmd);
+      handleCmd(cmd.j);
+      if (cmd.done) cmd.done->store(true);
+      cmdCv.notify_all();
       ranCmd = true;
     }
     takeRadioEvents();

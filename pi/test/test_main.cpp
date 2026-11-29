@@ -29,6 +29,7 @@
 #include <functional>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <thread>
 
@@ -202,6 +203,46 @@ static void testClearNodesClock() {
   m.upsertNode(key, "Ridge", "repeater", true, 40.6, -112.46, T, 1);
   CHECK(m.findKey(key)->last == T);
   CHECK(m.findKey(key)->last > m.nodeHideAt);
+  // A contact-list time after the clear is not an advert we received.
+  std::string key3(64, 'c');
+  int64_t contact = T - 1000;
+  CHECK(contact > m.nodeHideAt);
+  CHECK(m.heardStamp(key3, contact) == m.nodeHideAt);
+}
+
+static void testPathEndpointsAfterClear() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 80;
+  m.center = {40.60, -112.46};
+  std::string sender(64, 'a');
+  std::string hop(64, 'b');
+  std::string me(64, 'c');
+  std::string bystander(64, 'e');
+  int64_t old = T - 3600000;
+  m.upsertNode(sender, "Sender", "companion", true, 40.61, -112.45, old, 1);
+  m.upsertNode(hop, "Hop", "repeater", true, 40.62, -112.44, old, 1);
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, old, 1);
+  m.upsertNode(bystander, "Other", "room", true, 40.63, -112.43, old, 1);
+  m.nodeHideAt = T;
+  for (auto *n : {m.findKey(sender), m.findKey(hop), m.findKey(me), m.findKey(bystander)}) n->last = T;
+  T += 4000;
+  st::PacketIn p;
+  p.origin = "radio";
+  p.typeName = "GRP_TXT";
+  p.hash = "after-clear";
+  p.pubKey = sender;
+  p.name = "Sender";
+  p.hops = {hop.substr(0, 2)};
+  p.observerId = me;
+  p.observerName = "Your radio";
+  m.handlePacket(p);
+  CHECK(m.findKey(sender)->last == T);
+  CHECK(m.findKey(hop)->last == T);
+  CHECK(m.findKey(me)->last == T);
+  CHECK(m.findKey(bystander)->last == m.nodeHideAt);
+  CHECK(!m.feed.empty());
 }
 
 static void testPortRank() {
@@ -699,6 +740,43 @@ static void testDemoHttp() {
   testRadioDesk(port);
   testLivePush(port);
   testClearTraces(port);
+  {
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in caddr{};
+    caddr.sin_family = AF_INET;
+    caddr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &caddr.sin_addr);
+    CHECK(connect(cfd, (sockaddr *)&caddr, sizeof caddr) == 0);
+    std::string cmd = "{\"op\":\"clearNodes\"}";
+    std::string req = "POST /api/cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-MESHtop: 1\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(cmd.size()) + "\r\n\r\n" + cmd;
+    send(cfd, req.data(), req.size(), MSG_NOSIGNAL);
+    std::string raw;
+    char buf[1024];
+    for (;;) {
+      ssize_t n = recv(cfd, buf, sizeof buf, 0);
+      if (n <= 0) break;
+      raw.append(buf, buf + n);
+    }
+    ::close(cfd);
+    CHECK(raw.find("\"ok\":true") != std::string::npos);
+    std::string stBody = httpGet("127.0.0.1", port, "/api/state");
+    std::string ndBody = httpGet("127.0.0.1", port, "/api/nodes");
+    Json stj, ndj;
+    CHECK(Json::parse(stBody, stj));
+    CHECK(Json::parse(ndBody, ndj));
+    long long cut = stj.find("nodeClearAt") ? stj.find("nodeClearAt")->i : 0;
+    CHECK(cut > 0);
+    CHECK(ndj.find("nodeClearAt") && ndj.find("nodeClearAt")->i == cut);
+    if (const Json *arr = ndj.find("nodes"))
+      for (auto &e : arr->a) {
+        long long last = e.isArr() && e.a.size() > 5 && e.a[5].isNum() ? (e.a[5].isInt ? e.a[5].i : (long long)e.a[5].n) : 0;
+        CHECK(last > cut);
+      }
+    std::ifstream saved(opt.dataDir + "/settings.json");
+    std::string file((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    CHECK(file.find("\"nodeClearAt\":" + std::to_string(cut)) != std::string::npos);
+  }
   // switch to radio only and confirm the published source
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};
@@ -746,6 +824,7 @@ int main() {
   testJson();
   testWeather();
   testClearNodesClock();
+  testPathEndpointsAfterClear();
   testPortRank();
   testFraming();
   testFakeRadio();
