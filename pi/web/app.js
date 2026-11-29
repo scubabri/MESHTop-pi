@@ -299,6 +299,7 @@ function ensureMap() {
   map.addControl(new ClearCtl({ position: "topright" }));
   setTiles();
   drawNodes();
+  ensureFx();
   drawStreaks();
   wakeMap();
 }
@@ -383,17 +384,259 @@ function traceVisible(r) {
   if (mins > 0 && r.ts && now - r.ts > mins * 60000) return false;
   return true;
 }
+// Streak motion from the panel: src/ui/ui_map.cpp mapRoute, fxDraw, fxTimer.
+// Duration is linear along screen pixels (no extra easing). Lines already in the feed
+// when the map first paints stay still. Clear traces and the fade timer drop in-flight ones.
+const FX_MAX_ANIMS = 36;
+const FX_MAX_PULSES = 40;
+const GROUP_DARK = { ADVERT: "#FFB547", CHANNEL: "#39D0FF", DM: "#5EEAD4", TRACE: "#B78CFF", PATH: "#3DDC97", CONTROL: "#8B98A8" };
+const GROUP_DAY = { ADVERT: "#D98A00", CHANNEL: "#0A8FD6", DM: "#0E9E8A", TRACE: "#7B4FE0", PATH: "#18A060", CONTROL: "#6B7785" };
+let fxCanvas = null;
+let fxCtx = null;
+let fxRAF = 0;
+let tracePrimed = false;
+const seenTraces = new Set();
+let streakAnims = [];
+let streakPulses = [];
+function mapDark() { return document.body.classList.contains("map-dark"); }
+function routeColor(r) {
+  const table = mapDark() ? GROUP_DARK : GROUP_DAY;
+  return table[r.group] || r.color || (mapDark() ? "#39D0FF" : "#0A8FD6");
+}
+function traceKey(r) {
+  const a = r.pts && r.pts[0] ? Number(r.pts[0][0]).toFixed(4) + "," + Number(r.pts[0][1]).toFixed(4) : "";
+  const b = r.pts && r.pts.length > 1 ? Number(r.pts[r.pts.length - 1][0]).toFixed(4) + "," + Number(r.pts[r.pts.length - 1][1]).toFixed(4) : "";
+  return [r.ts || 0, r.sender || "", r.who || "", r.label || "", r.hops || 0, a, b].join("|");
+}
+function ensureFx() {
+  if (!map || fxCanvas) return;
+  if (!map.getPane("fx")) {
+    map.createPane("fx");
+    const pane = map.getPane("fx");
+    pane.style.zIndex = "640";
+    pane.style.pointerEvents = "none";
+  }
+  fxCanvas = document.createElement("canvas");
+  fxCanvas.className = "map-fx";
+  fxCanvas.style.position = "absolute";
+  fxCanvas.style.left = "0";
+  fxCanvas.style.top = "0";
+  fxCanvas.style.pointerEvents = "none";
+  map.getPane("fx").appendChild(fxCanvas);
+  const redraw = () => {
+    if (!streakAnims.length && !streakPulses.length) return;
+    layoutFx();
+    paintFx();
+  };
+  map.on("move zoom resize", redraw);
+}
+function layoutFx() {
+  if (!fxCanvas || !map) return false;
+  const size = map.getSize();
+  if (!size || size.x < 2 || size.y < 2) return false;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(size.x * dpr);
+  const h = Math.round(size.y * dpr);
+  if (fxCanvas.width !== w || fxCanvas.height !== h) {
+    fxCanvas.width = w;
+    fxCanvas.height = h;
+    fxCanvas.style.width = size.x + "px";
+    fxCanvas.style.height = size.y + "px";
+  }
+  L.DomUtil.setPosition(fxCanvas, map.containerPointToLayerPoint([0, 0]));
+  fxCtx = fxCanvas.getContext("2d");
+  fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return true;
+}
+function projectPts(latlngs) {
+  const p = latlngs.map((ll) => {
+    const c = map.latLngToContainerPoint(ll);
+    return { x: c.x, y: c.y };
+  });
+  const cum = [0];
+  for (let i = 1; i < p.length; i++) cum.push(cum[i - 1] + Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y));
+  return { p, cum, L: cum[cum.length - 1] || 0 };
+}
+function pointAt(p, cum, d) {
+  for (let i = 1; i < p.length; i++) {
+    if (cum[i] >= d) {
+      const seg = cum[i] - cum[i - 1];
+      const f = seg > 0 ? (d - cum[i - 1]) / seg : 0;
+      return { x: p[i - 1].x + (p[i].x - p[i - 1].x) * f, y: p[i - 1].y + (p[i].y - p[i - 1].y) * f };
+    }
+  }
+  return { x: p[p.length - 1].x, y: p[p.length - 1].y };
+}
+function strokeRange(a, b, proj, color, width, opa) {
+  if (b <= a || opa < 4 || !proj.p.length) return;
+  const prev = pointAt(proj.p, proj.cum, a);
+  fxCtx.beginPath();
+  fxCtx.moveTo(prev.x, prev.y);
+  let last = prev;
+  for (let i = 1; i < proj.p.length; i++) {
+    if (proj.cum[i] > a && proj.cum[i] < b) {
+      const q = proj.p[i];
+      if (Math.abs(q.x - last.x) < 1 && Math.abs(q.y - last.y) < 1) continue;
+      fxCtx.lineTo(q.x, q.y);
+      last = q;
+    }
+  }
+  const end = pointAt(proj.p, proj.cum, b);
+  if (Math.abs(end.x - last.x) >= 1 || Math.abs(end.y - last.y) >= 1) fxCtx.lineTo(end.x, end.y);
+  fxCtx.strokeStyle = color;
+  fxCtx.lineWidth = width;
+  fxCtx.lineCap = "round";
+  fxCtx.lineJoin = "round";
+  fxCtx.globalAlpha = opa / 255;
+  fxCtx.stroke();
+  fxCtx.globalAlpha = 1;
+}
+function pushPulse(ll, color, ts, small, now) {
+  streakPulses.push({ ll, color, t0: now, small, ts });
+  while (streakPulses.length > FX_MAX_PULSES) streakPulses.shift();
+}
+function startRouteAnim(r, key) {
+  if (!r.pts || !r.pts.length || !traceVisible(r)) return;
+  const now = performance.now();
+  const color = routeColor(r);
+  if (r.pts.length >= 2) {
+    const segs = r.pts.length - 1;
+    streakAnims.push({
+      pts: r.pts, color, t0: now, dur: Math.min(4200, 650 + segs * 520),
+      mine: !!r.mine, pulsed: false, key, ts: r.ts
+    });
+    if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
+  } else pushPulse(r.pts[0], color, r.ts, false, now);
+  pushPulse(r.pts[0], color, r.ts, true, now);
+  kickFx();
+}
+function noteTraces() {
+  const slice = ((S && S.feed) || []).slice(0, 160);
+  if (!tracePrimed) {
+    for (const r of slice) if (traceVisible(r)) seenTraces.add(traceKey(r));
+    tracePrimed = true;
+    return;
+  }
+  for (const r of slice) {
+    if (!traceVisible(r)) continue;
+    const k = traceKey(r);
+    if (seenTraces.has(k)) continue;
+    seenTraces.add(k);
+    startRouteAnim(r, k);
+  }
+  if (seenTraces.size > 800) {
+    const live = new Set();
+    for (const r of slice) if (traceVisible(r)) live.add(traceKey(r));
+    for (const k of seenTraces) {
+      if (seenTraces.size <= 500) break;
+      if (!live.has(k)) seenTraces.delete(k);
+    }
+  }
+}
+function pruneAnims() {
+  streakAnims = streakAnims.filter((a) => traceVisible({ ts: a.ts, pts: a.pts }));
+  streakPulses = streakPulses.filter((p) => traceVisible({ ts: p.ts, pts: [[0, 0], [1, 1]] }));
+}
+function stepAnims(now) {
+  let ended = false;
+  for (let i = 0; i < streakAnims.length;) {
+    const a = streakAnims[i];
+    const prog = (now - a.t0) / a.dur;
+    const fade = prog <= 1 ? 1 : 1 - (prog - 1) * a.dur / 1600;
+    if (fade <= 0) {
+      streakAnims.splice(i, 1);
+      ended = true;
+      continue;
+    }
+    if (prog >= 1 && !a.revealed) {
+      a.revealed = true;
+      ended = true;
+    }
+    if (prog >= 1 && !a.pulsed) {
+      a.pulsed = true;
+      if (streakPulses.length < FX_MAX_PULSES) pushPulse(a.pts[a.pts.length - 1], a.color, a.ts, false, now);
+    }
+    i++;
+  }
+  for (let i = 0; i < streakPulses.length;) {
+    const age = (now - streakPulses[i].t0) / (streakPulses[i].small ? 700 : 1100);
+    if (age >= 1) streakPulses.splice(i, 1);
+    else i++;
+  }
+  return ended;
+}
+function paintFx() {
+  if (!fxCtx || !map) return;
+  const size = map.getSize();
+  fxCtx.clearRect(0, 0, size.x, size.y);
+  const dark = mapDark();
+  const now = performance.now();
+  for (const a of streakAnims) {
+    if (!a.pts || a.pts.length < 2) continue;
+    const proj = projectPts(a.pts);
+    if (proj.L < 1) continue;
+    const prog = (now - a.t0) / a.dur;
+    const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+    if (fade <= 0) continue;
+    const head = Math.min(1, prog) * proj.L;
+    strokeRange(0, head, proj, a.color, a.mine ? 3 : 2, (dark ? 0.30 : 0.50) * fade * 255);
+    if (prog <= 1.15) {
+      const tail = Math.max(0, head - 70);
+      strokeRange(tail, head, proj, a.color, 9, dark ? 56 : 80);
+      strokeRange(tail, head, proj, a.color, 3, 255);
+      const h = pointAt(proj.p, proj.cum, head);
+      fxCtx.beginPath();
+      fxCtx.arc(h.x, h.y, 3, 0, Math.PI * 2);
+      fxCtx.fillStyle = dark ? "#ffffff" : "#10161D";
+      fxCtx.globalAlpha = 242 / 255;
+      fxCtx.fill();
+      fxCtx.globalAlpha = 1;
+    }
+  }
+  for (const pulse of streakPulses) {
+    const age = (now - pulse.t0) / (pulse.small ? 700 : 1100);
+    if (age < 0 || age >= 1) continue;
+    const pt = map.latLngToContainerPoint(pulse.ll);
+    fxCtx.beginPath();
+    fxCtx.arc(pt.x, pt.y, (pulse.small ? 4 : 5) + age * (pulse.small ? 10 : 20), 0, Math.PI * 2);
+    fxCtx.strokeStyle = pulse.color;
+    fxCtx.lineWidth = 2;
+    fxCtx.globalAlpha = (1 - age) * 0.9;
+    fxCtx.stroke();
+    fxCtx.globalAlpha = 1;
+  }
+}
+function fxFrame() {
+  fxRAF = 0;
+  const ended = stepAnims(performance.now());
+  if (map && layoutFx()) paintFx();
+  if (ended) drawStreaks();
+  if (!fxRAF && (streakAnims.length || streakPulses.length)) fxRAF = requestAnimationFrame(fxFrame);
+}
+function kickFx() {
+  if (fxRAF || (!streakAnims.length && !streakPulses.length)) return;
+  fxRAF = requestAnimationFrame(fxFrame);
+}
 function drawStreaks() {
   if (!map || !S) return;
+  ensureFx();
+  pruneAnims();
+  noteTraces();
   if (!layerStreaks || !map.hasLayer(layerStreaks)) layerStreaks = L.layerGroup().addTo(map);
   layerStreaks.clearLayers();
+  const moving = new Set(streakAnims.filter((a) => !a.revealed).map((a) => a.key));
   (S.feed || []).slice(0, 160).forEach((r, i) => {
-    if (!traceVisible(r)) return;
+    if (!traceVisible(r) || moving.has(traceKey(r))) return;
     L.polyline(r.pts, { color: r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - i / 40) })
       .bindTooltip((r.who || r.label || "") + (r.txt ? ": " + r.txt : ""), { sticky: true })
       .addTo(layerStreaks);
   });
-  if (map) map.getContainer().dataset.traces = String(layerStreaks.getLayers().length);
+  const box = map.getContainer();
+  if (box) {
+    box.dataset.traces = String(layerStreaks.getLayers().length + streakAnims.filter((a) => !a.revealed).length);
+    box.dataset.anims = String(streakAnims.length);
+  }
+  kickFx();
 }
 function dropStream() { if (ws) ws.close(); }
 setInterval(() => { if (mapReady) drawStreaks(); }, 2000);

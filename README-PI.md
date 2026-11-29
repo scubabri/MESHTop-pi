@@ -181,7 +181,7 @@ A path is drawn when at least two positions can be placed: the sender, any hop w
 
 ## Map traces
 
-Packet paths are drawn on the map from the live feed. **Clear traces** hides the lines already on the map and remembers that moment on the Pi, using the Pi's clock. Lines from packets that arrive afterward still draw, and a reload does not put the cleared lines back. Other browsers on the same Pi follow the same cutoff. **Map traces fade after** in Settings drops older lines the same way (0 keeps them). The Feed list is unchanged; only the path lines are affected.
+Packet paths are drawn on the map from the live feed. A path that arrives while the map is open draws the way the panel does: the stroke grows along the hops, a dot leads it with a short bright tail, and a ring pulses at the start and again at the end (`mapRoute` / `fxDraw` in `src/ui/ui_map.cpp`). Paths already on the map when the page opens stay still. **Clear traces** hides the lines already on the map, including one still in motion, and remembers that moment on the Pi, using the Pi's clock. Lines from packets that arrive afterward still draw, and a reload does not put the cleared lines back. Other browsers on the same Pi follow the same cutoff. **Map traces fade after** in Settings drops older lines the same way (0 keeps them). The Feed list is unchanged; only the path lines are affected.
 
 ## Offline map packs
 

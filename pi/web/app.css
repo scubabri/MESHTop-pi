@@ -96,6 +96,7 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
   max-height: 32vh; overflow: auto; z-index: 500; box-shadow: var(--shadow);
 }
 .leaflet-container { background: #0e1620; font: inherit; }
+.leaflet-fx-pane, canvas.map-fx { pointer-events: none; }
 /* CARTO's dark tiles want an API key. Dark mode is the OSM tiles, inverted, so the desk map stays key-free. */
 body.map-dark .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.92); }
 .split { display: grid; grid-template-columns: 280px 1fr; height: calc(100vh - 56px); }

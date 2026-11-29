@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=7#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=8#map"
 
 
 def find_cdp():
@@ -196,6 +196,9 @@ def main():
 
         # Map traces and markers, including the clear control.
         wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) > 0 && Number(document.querySelector('#map').dataset.nodes) > 0", 6, "map has traces and nodes")
+        check(cdp.ev("!!document.querySelector('canvas.map-fx')") is True, "streak animation layer")
+        primed = cdp.ev("(() => { var a = Number(document.querySelector('#map').dataset.anims)||0; var t = Number(document.querySelector('#map').dataset.traces)||0; return {a: a, t: t}; })()")
+        check(primed and primed["t"] > primed["a"], f"lines already on the map do not replay ({primed})")
         after = cdp.ev("(() => { const before = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; document.querySelector('#clearTraces').click(); const now = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; return {before, now}; })()")
         before, after = after["before"], after["now"]
         check(after["t"] == 0 and after["n"] == before["n"] and after["n"] > 0,
