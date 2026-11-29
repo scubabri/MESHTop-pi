@@ -229,6 +229,15 @@ static Json settingsJson() {
   o["traceMin"] = Json::integer(cfg.traceMin);
   o["traceClearAt"] = Json::integer(cfg.traceClearAt);
   o["serialDevice"] = Json::str(cfg.serialDevice);
+  Json ports = Json::arr();
+  for (auto &p : seriallink::listPorts()) ports.push(Json::str(p));
+  if (!cfg.serialDevice.empty()) {
+    bool listed = false;
+    for (auto &p : ports.a)
+      if (p.s == cfg.serialDevice) listed = true;
+    if (!listed) ports.push(Json::str(cfg.serialDevice));
+  }
+  o["serialPorts"] = std::move(ports);
   o["radioAddr"] = Json::str(cfg.radioAddr);
   o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
   return o;
@@ -354,7 +363,9 @@ static void applyRadioLink() {
   transportLabel = usingSerial ? "serial" : usingBle ? "ble" : "off";
   if (usingSerial) {
     blelink::configure(false, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
-    std::string dev = cfg.serialDevice.empty() ? "/dev/ttyACM0" : cfg.serialDevice;
+    auto found = seriallink::candidates(cfg.serialDevice);
+    std::string dev = !found.empty() ? found[0] : cfg.serialDevice;
+    if (dev.empty()) dev = "/dev/ttyACM0";
     cfg.serialDevice = dev;
     seriallink::configure(true, dev);
     radio.setState(st::R_CONNECTING, "Opening " + dev + "...");
@@ -679,6 +690,7 @@ static Json buildState() {
   o["settings"] = settingsJson();
   o["traceClearAt"] = Json::integer(cfg.traceClearAt);
   o["pktClearAt"] = Json::integer(cfg.pktClearAt);
+  o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   o["pktSeq"] = Json::integer(model.pktSeq);
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
@@ -1231,6 +1243,16 @@ static void handleCmd(const Json &j) {
   }
   if (op == "clearTraces") {
     cfg.traceClearAt = wallMs();
+    saveAll();
+    return;
+  }
+  if (op == "clearNodes") {
+    cfg.nodeClearAt = wallMs();
+    saveAll();
+    return;
+  }
+  if (op == "showNodes") {
+    cfg.nodeClearAt = 0;
     saveAll();
     return;
   }

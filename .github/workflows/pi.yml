@@ -20,3 +20,18 @@ jobs:
         run: make -C pi test
       - name: privacy check
         run: python3 tools/privacy_check.py
+
+  install-ubuntu:
+    name: ubuntu-24.04 install
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install script
+        run: sudo sh pi/install.sh
+      - name: service is up
+        run: |
+          id meshtop | grep -q dialout
+          test -x /usr/bin/meshtop-pi
+          test -f /etc/udev/rules.d/99-meshtop.rules
+          test -f /lib/systemd/system/meshtop-pi.service || test -f /usr/lib/systemd/system/meshtop-pi.service
+          systemctl is-active meshtop-pi

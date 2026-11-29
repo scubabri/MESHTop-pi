@@ -17,8 +17,13 @@ let link = "connecting";
 let lastPush = 0;
 let pollTimer = null;
 let connectTimer = null;
+let wsStarted = 0;
+let reconnectDelay = 1000;
 let via = "ws";
 let traceClearAt = 0;
+let nodeClearAt = 0;
+let feedOpen = false;
+try { feedOpen = localStorage.getItem("meshtop-feed-open") === "1"; } catch (e) {}
 let rawLog = [];
 let rawFrozen = null;
 let rawSeq = 0;
@@ -80,6 +85,10 @@ function apply(msg) {
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
+  if (S.nodeClearAt != null && Number(S.nodeClearAt) !== nodeClearAt) {
+    nodeClearAt = Number(S.nodeClearAt) || 0;
+    if (mapReady) drawNodes();
+  }
   if (Number(S.pktClearAt) > rawClearAt) {
     rawClearAt = Number(S.pktClearAt);
     rawLog = rawLog.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
@@ -320,26 +329,39 @@ function ensureMap() {
   });
   const ClearCtl = L.Control.extend({
     onAdd: function () {
-      const b = L.DomUtil.create("button", "clear-traces");
-      b.type = "button";
-      b.id = "clearTraces";
-      b.textContent = "Clear traces";
-      b.title = "Remove path lines. Node markers stay.";
-      L.DomEvent.disableClickPropagation(b);
-      L.DomEvent.on(b, "click", (ev) => {
+      const box = L.DomUtil.create("div", "map-clear");
+      box.innerHTML = "<button type='button' id='clearTraces' class='clear-traces' title='Hide path lines already on the map'>Clear traces</button>" +
+        "<button type='button' id='clearNodes' class='clear-traces' title='Hide nodes last heard before now. They come back when heard again.'>Clear nodes</button>" +
+        "<button type='button' id='showNodes' class='clear-traces' title='Show every node again'>Show all</button>";
+      L.DomEvent.disableClickPropagation(box);
+      L.DomEvent.on(box, "click", (ev) => {
+        const id = ev.target && ev.target.id;
+        if (!id) return;
         L.DomEvent.stop(ev);
-        // Cutoff is the Pi's clock, not the browser's. A Windows clock that runs ahead of the
-        // Pi would otherwise hide every later packet, because those timestamps never catch up.
-        traceClearAt = (S && S.now) ? Number(S.now) : Date.now();
-        if (S) S.traceClearAt = traceClearAt;
-        drawStreaks();
-        send({ op: "clearTraces" });
+        const now = (S && S.now) ? Number(S.now) : Date.now();
+        if (id === "clearTraces") {
+          traceClearAt = now;
+          if (S) S.traceClearAt = traceClearAt;
+          drawStreaks();
+          send({ op: "clearTraces" });
+        } else if (id === "clearNodes") {
+          nodeClearAt = now;
+          if (S) S.nodeClearAt = nodeClearAt;
+          drawNodes();
+          paintMapStat();
+          send({ op: "clearNodes" });
+        } else if (id === "showNodes") {
+          nodeClearAt = 0;
+          if (S) S.nodeClearAt = 0;
+          drawNodes();
+          paintMapStat();
+          send({ op: "showNodes" });
+        }
       });
-      return b;
+      return box;
     }
   });
   map.addControl(new ClearCtl({ position: "topright" }));
-  installLegend();
   installFilter();
   setTiles();
   drawNodes();
@@ -362,9 +384,19 @@ function refreshMapLive() {
   drawNodes();
   drawStreaks();
   const feed = document.getElementById("mapfeed");
-  if (!feed) return;
-  const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
-  feed.innerHTML = rows;
+  if (feed) {
+    const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
+    feed.classList.toggle("collapsed", !feedOpen);
+    const wrap = document.getElementById("mapwrap");
+    if (wrap) wrap.classList.toggle("feed-open", feedOpen);
+    feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'>" + (feedOpen ? "Live ▾" : "Live ▸") + "</button><div class='map-feed-body'>" + rows + "</div>";
+    const toggle = document.getElementById("feedtoggle");
+    if (toggle) toggle.onclick = () => {
+      feedOpen = !feedOpen;
+      try { localStorage.setItem("meshtop-feed-open", feedOpen ? "1" : "0"); } catch (e) {}
+      refreshMapLive();
+    };
+  }
   const stat = document.getElementById("mapstat");
   if (stat) {
     paintMapStat();
@@ -560,10 +592,23 @@ function queryHit(name, key) {
   const k = (key || "").toLowerCase();
   return n.indexOf(q) >= 0 || (k && k.indexOf(q) === 0);
 }
+function radioRoute(r) {
+  if (!r) return false;
+  if (r.src === "radio") return true;
+  if (/your radio/i.test(r.obs || "")) return true;
+  if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
+  return false;
+}
 function pathAllowed(r) {
   if (!mapF.paths) return false;
-  if (mapF.radioPaths && (!r || r.src !== "radio")) return false;
+  if ((mapF.radioPaths || mapF.source === "radio") && !radioRoute(r)) return false;
+  if (mapF.source === "corescope" && radioRoute(r)) return false;
   return true;
+}
+function nodeFresh(last) {
+  const cut = Math.max(nodeClearAt || 0, S && Number(S.nodeClearAt) || 0);
+  if (!cut) return true;
+  return Number(last) > cut;
 }
 function applyMapFilter() {
   saveMapFilter();
@@ -591,7 +636,7 @@ function paintFilter() {
   el.classList.toggle("open", !!mapF.open);
   el.innerHTML = "<button type='button' id='mapfilterbtn'>" + (mapF.open ? "Filter ▴" : "Filter ▾") + "</button>" +
     "<div class='body'>" +
-    "<div class='kinds'>" + types.map(([k, lab]) => "<button type='button' data-kind='" + k + "' class='" + (mapF.types[k] !== false ? "on" : "") + "'>" + lab + "</button>").join("") + "</div>" +
+    "<div class='map-legend kinds'>" + types.map(([k, lab]) => "<button type='button' data-kind='" + k + "' class='leg-row" + (mapF.types[k] !== false ? " on" : "") + "'>" + badge(k, k === "companion" ? "Ada" : "") + "<span>" + lab + "</span></button>").join("") + "</div>" +
     "<label>Source<select id='mapsrc'>" + ["both", "radio", "corescope"].map((s) => "<option value='" + s + "'" + (mapF.source === s ? " selected" : "") + ">" + (s === "both" ? "Radio + CoreScope" : s === "radio" ? "Radio-heard" : "CoreScope") + "</option>").join("") + "</select></label>" +
     "<label>Heard<select id='mapheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (mapF.heard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
     "<label class='chk'><input id='mappaths' type='checkbox'" + (mapF.paths ? " checked" : "") + "> Path lines</label>" +
@@ -602,7 +647,7 @@ function paintFilter() {
 }
 function installFilter() {
   if (!map || document.getElementById("mapfilter")) return;
-  const el = L.DomUtil.create("div", "map-filter", map.getContainer());
+  const el = L.DomUtil.create("div", "map-filter", document.getElementById("mapwrap") || map.getContainer());
   el.id = "mapfilter";
   L.DomEvent.disableClickPropagation(el);
   L.DomEvent.disableScrollPropagation(el);
@@ -658,7 +703,7 @@ function drawNodes() {
     const ll = [n[3], n[4]];
     const last = Number(n[5]) || 0;
     const src = n[6] || "";
-    if (mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) continue;
+    if (!nodeFresh(last) || mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) continue;
     seen.add(key);
     const hit = queryHit(name, key);
     if (hit) hits.push(ll);
@@ -672,7 +717,7 @@ function drawNodes() {
   const seenObs = new Set();
   for (const o of S.observers || []) {
     if (!o.hasLoc) continue;
-    if (mapF.types.observer === false || !sourceOk("corescope") || !heardOk(o.last) || !inArea([o.lat, o.lon])) continue;
+    if (!nodeFresh(o.last) || mapF.types.observer === false || !sourceOk("corescope") || !heardOk(o.last) || !inArea([o.lat, o.lon])) continue;
     const key = o.id || o.name || (o.lat + "," + o.lon);
     seenObs.add(key);
     const hit = queryHit(o.name, key);
@@ -703,7 +748,8 @@ function paintMapStat() {
   stat.textContent = nodesN + " nodes · " + linesN + " lines · " + seen + " pkts · " + miss + " no position";
 }
 function traceVisible(r) {
-  if (!r || !r.pts || r.pts.length < 2) return false;
+  const geom = r && ((r.legs && r.legs.length >= 2) || (r.pts && r.pts.length >= 2));
+  if (!geom) return false;
   const cut = Math.max(traceClearAt || 0, S && Number(S.traceClearAt) || 0);
   if (cut && r.ts && r.ts <= cut) return false;
   const mins = S && S.settings && S.settings.traceMin != null ? Number(S.settings.traceMin) : 10;
@@ -823,7 +869,7 @@ function pushPulse(ll, color, ts, small, now) {
   while (streakPulses.length > FX_MAX_PULSES) streakPulses.shift();
 }
 function startRouteAnim(r, key) {
-  if (!r.pts || !r.pts.length || !traceVisible(r) || !pathAllowed(r)) return;
+  if (!traceVisible(r) || !pathAllowed(r)) return;
   const now = performance.now();
   const color = routeColor(r);
   const legs = Array.isArray(r.legs) && r.legs.length >= 2 ? r.legs : null;
@@ -1618,7 +1664,10 @@ function renderSettings() {
     "<label>Radio link<select name='transport'>" +
     ["auto", "serial", "ble"].map((m) => "<option" + (s.transport === m ? " selected" : "") + ">" + m + "</option>").join("") +
     "</select></label>" +
-    field("serialDevice", "USB serial device", s.serialDevice) +
+    "<label>USB serial device<select name='serialDevice'><option value=''>Auto (USB by-id)</option>" +
+    (s.serialDevice && (s.serialPorts || []).indexOf(s.serialDevice) < 0 ? "<option selected>" + esc(s.serialDevice) + "</option>" : "") +
+    (s.serialPorts || []).map((p) => "<option" + (s.serialDevice === p ? " selected" : "") + ">" + esc(p) + "</option>").join("") +
+    "</select></label>" +
     field("radioName", "Bluetooth name contains", s.radioName) +
     field("radioPin", "Bluetooth PIN", s.radioPin, "number") +
     field("keywords", "Keyword alerts", s.keywords) +
@@ -1741,19 +1790,33 @@ function startPoll() {
   tick();
 }
 function connect() {
-  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  if (ws && ws.readyState === 1) return;
+  if (ws && ws.readyState === 0) {
+    if (Date.now() - wsStarted < 8000) return;
+    try { ws.close(); } catch (e) {}
+    ws = null;
+  }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   let sock;
   try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
   catch (e) { link = "reconnecting"; startPoll(); scheduleConnect(); return; }
   ws = sock;
+  wsStarted = Date.now();
   sock.onmessage = (ev) => {
     if (sock !== ws) return;
     via = "ws";
+    lastPush = Date.now();
+    reconnectDelay = 1000;
+    if (link !== "live") {
+      link = "live";
+      stopPoll();
+      paintChrome();
+    }
     try { apply(JSON.parse(ev.data)); } catch (e) {}
   };
   sock.onclose = () => {
     if (sock !== ws) return;
+    ws = null;
     if (link === "live" || link === "connecting") link = "reconnecting";
     if (S) paintChrome();
     startPoll();
@@ -1763,15 +1826,22 @@ function connect() {
 }
 function scheduleConnect() {
   if (connectTimer) return;
-  connectTimer = setTimeout(() => { connectTimer = null; connect(); }, 1500);
+  const wait = reconnectDelay;
+  reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.6));
+  connectTimer = setTimeout(() => { connectTimer = null; connect(); }, wait);
 }
 setInterval(() => {
-  if (link === "live" && lastPush && Date.now() - lastPush > 3000) {
+  const stale = lastPush && Date.now() - lastPush > 8000;
+  if (link === "live" && stale) {
     link = "reconnecting";
     if (S) paintChrome();
     startPoll();
-    if (ws && ws.readyState === 1) { try { ws.close(); } catch (e) {} }
-  } else if (link !== "live" && !pollTimer) startPoll();
+    if (ws) { try { ws.close(); } catch (e) {} }
+    scheduleConnect();
+  } else if (link !== "live") {
+    startPoll();
+    scheduleConnect();
+  }
 }, 1000);
 async function boot() {
   const res = await fetch("/api/state", { cache: "no-store" });

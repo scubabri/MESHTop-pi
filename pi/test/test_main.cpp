@@ -121,6 +121,16 @@ static void testJson() {
   CHECK(back.strv("b") == "x\n");
 }
 
+static void testPortRank() {
+  CHECK(seriallink::portRank("/dev/meshtop") < seriallink::portRank("/dev/serial/by-id/usb-Other_device"));
+  CHECK(seriallink::portRank("/dev/serial/by-id/usb-Silicon_Labs_CP2102_0001-if00-port0") <
+        seriallink::portRank("/dev/ttyACM0"));
+  CHECK(seriallink::portRank("/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0") <
+        seriallink::portRank("/dev/ttyUSB0"));
+  CHECK(seriallink::portRank("/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit-if00") <
+        seriallink::portRank("/dev/serial/by-id/usb-Other_device"));
+}
+
 static void testFraming() {
   std::vector<uint8_t> payload = {0x16, 0x03};
   auto frame = encodeHostFrame(payload.data(), payload.size());
@@ -651,6 +661,7 @@ static void testDemoHttp() {
 int main() {
   testPathLines();
   testJson();
+  testPortRank();
   testFraming();
   testFakeRadio();
   testPrivacyGate();

@@ -558,6 +558,9 @@ void Model::handlePacket(const PacketIn &p) {
     if (!senderKey.empty()) noteHeard(senderKey);
     for (auto &pt : pts) noteHeard(pt.key);
   }
+  if (pts.size() < 2 && legs.size() >= 2) {
+    for (auto &lg : legs) pts.push_back({{lg.lat, lg.lon}, {}});
+  }
   if (pts.size() < 2) {
     linesUnresolved++;
     return;

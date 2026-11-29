@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 User=meshtop
 Group=meshtop
-SupplementaryGroups=dialout bluetooth
+# dialout is enough to open USB serial. install.sh adds a bluetooth drop-in when that group exists.
+SupplementaryGroups=dialout
 ExecStart=/usr/bin/meshtop-pi --data /var/lib/meshtop
 Restart=on-failure
 RestartSec=3

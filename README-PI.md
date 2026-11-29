@@ -18,7 +18,7 @@ A companion talks to one host at a time. Disconnect the phone app before the Pi 
 
 Use [flasher.meshcore.io](https://flasher.meshcore.io) and pick your Heltec board.
 
-**Companion USB is the reliable link on a Pi**, including a Pi 5. The Pi 5's onboard Bluetooth has dropped a bonded Heltec with `le-connection-abort-by-local` (HCI 0x3e) after a successful pair. Flash **Companion Radio (USB)**, plug the radio into the Pi, and leave **Radio link** on auto. If a serial device is present, MESHtop switches the setting to serial and does not keep scanning for Bluetooth. The port is usually `/dev/ttyACM0` or a stable name under `/dev/serial/by-id/` (an Espressif USB JTAG device is normal).
+**Companion USB is the reliable link**, on a Pi and on a PC or VM. The Pi 5's onboard Bluetooth has dropped a bonded Heltec with `le-connection-abort-by-local` (HCI 0x3e) after a successful pair. Flash **Companion Radio (USB)**, plug the radio in, and leave **Radio link** on auto. If a serial device is present, MESHtop switches the setting to serial and does not keep scanning for Bluetooth. It prefers a stable name under `/dev/serial/by-id/` (CP210x, CH340, or Espressif USB-JTAG), then `/dev/meshtop` if the udev rule created it, and only then `/dev/ttyACM0` or `/dev/ttyUSB0`. Settings lists the by-id paths in a dropdown.
 
 - **USB:** flash **Companion Radio (USB)**. The Pi speaks the serial frame format (`<` length payload from the Pi, `>` length payload from the radio).
 - **Bluetooth:** flash **Companion Radio (BLE)** only if you want it. The PIN is the one on the radio's screen. It is often not `123456` (a Heltec in testing showed `370317`). Put that PIN in Settings before the first connection. The Pi is a BLE central on the Nordic UART service, the same way the phone app is, and the phone has to be disconnected first.
@@ -61,7 +61,7 @@ On the Pi, from a checkout of this repo:
 sudo sh pi/install.sh
 ```
 
-That installs compilers and libraries, builds `meshtop-pi`, copies it to `/usr/bin`, installs the web files and the systemd unit, creates a `meshtop` user in the `dialout` and `bluetooth` groups, and starts the service.
+That installs compilers and libraries, builds `meshtop-pi`, copies it to `/usr/bin`, installs the web files and the systemd unit, creates a `meshtop` user in the `dialout` group (and `bluetooth` when that group exists), installs an optional udev rule for `/dev/meshtop`, and starts the service. BlueZ is installed when the package is available. USB serial does not need it. The same script is what you run on Ubuntu 24.04.
 
 Open `http://<the-pi>:8787/` from a phone or laptop on the same network.
 
@@ -92,7 +92,74 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now meshtop-pi
 ```
 
-There is no `.deb` in this tree. `pi/install.sh` plus `pi/meshtop-pi.service` is the install path; the files it copies are what a package would ship (`/usr/bin/meshtop-pi`, `/usr/share/meshtop/web`, `/lib/systemd/system/meshtop-pi.service`).
+There is no `.deb` in this tree. `pi/install.sh` plus `pi/meshtop-pi.service` is the install path; the files it copies are what a package would ship (`/usr/bin/meshtop-pi`, `/usr/share/meshtop/web`, `/lib/systemd/system/meshtop-pi.service`, `/etc/udev/rules.d/99-meshtop.rules`).
+
+## Running on Proxmox (Ubuntu VM)
+
+A small Ubuntu 24.04 VM on Proxmox is enough. Give it **1–2 vCPU**, **1–2 GB RAM**, and **10 GB** of disk. The Heltec stays on Companion USB firmware. Proxmox hands that USB device to the VM. The guest then sees a normal serial port. Nothing in MESHtop is Pi-specific.
+
+### Pass the Heltec through
+
+Plug the radio into the Proxmox host. On the host:
+
+```sh
+lsusb
+```
+
+A Heltec V3 is usually Silicon Labs CP210x, **10c4:ea60**. Some boards are CH340, **1a86:7523**, or an Espressif USB-JTAG device, **303a:1001**. Note the `vendor:product` pair.
+
+In the Proxmox UI: the VM → **Hardware** → **Add** → **USB Device** → **Use USB Vendor/Device ID**, and pick that pair. Or from the host shell, with the VM stopped or with hotplug allowed:
+
+```sh
+qm set <vmid> --usb0 host=10c4:ea60
+```
+
+Use the id from `lsusb`, not necessarily `10c4:ea60`. Start the VM.
+
+### See it in the guest
+
+```sh
+lsusb
+ls -l /dev/serial/by-id
+```
+
+You want a symlink whose name mentions CP210x, CH340, or Espressif. That path stays the same across reboots. `/dev/ttyUSB0` and `/dev/ttyACM0` do not.
+
+### Install
+
+```sh
+sudo sh pi/install.sh
+```
+
+The `meshtop` user is added to `dialout`, so it can open the port. The installer also drops `99-meshtop.rules`, which adds `/dev/meshtop` for those three USB ids. Delete that file and run `sudo udevadm control --reload-rules` if you do not want the symlink. In the browser, **Settings → USB serial device** lists the by-id paths. **Auto (USB by-id)** is the right default.
+
+Open `http://<vm>:8787/`.
+
+### Move the Pi's data
+
+On the Pi, stop the service and copy the data directory:
+
+```sh
+sudo systemctl stop meshtop-pi
+sudo tar -C /var/lib -czf /tmp/meshtop-data.tgz meshtop
+```
+
+Copy `/tmp/meshtop-data.tgz` to the VM, then:
+
+```sh
+sudo systemctl stop meshtop-pi
+sudo tar -C /var/lib -xzf meshtop-data.tgz
+sudo chown -R meshtop:meshtop /var/lib/meshtop
+sudo systemctl start meshtop-pi
+```
+
+That brings `settings.json` (area, server, password, trace clear), `chats/`, and `maps/`. The Pi's `/dev/ttyACM0` value, if it was saved, will not match the VM. Set **USB serial device** back to **Auto (USB by-id)** after the move.
+
+### LXC instead of a VM
+
+An unprivileged LXC container can see the radio only if the host passes the device node in (`lxc.cgroup2.devices.allow`, a bind of `/dev/ttyUSB0` or the by-id path, and the same major:minor). Those nodes are recreated when the radio reenumerates, so the bind breaks. A VM with USB vendor/product passthrough keeps the device across replugs. Prefer the VM.
+
+## Listen address, port, password
 
 ## Listen address, port, password
 

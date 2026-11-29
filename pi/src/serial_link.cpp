@@ -9,8 +9,10 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -178,16 +180,31 @@ void configure(bool on, const std::string &dev) {
   }
 }
 
-std::vector<std::string> candidates(const std::string &preferred) {
-  std::vector<std::string> out;
-  auto add = [&](const std::string &p) {
-    if (p.empty()) return;
-    if (access(p.c_str(), R_OK | W_OK) != 0) return;
-    for (auto &e : out)
-      if (e == p) return;
-    out.push_back(p);
-  };
-  add(preferred);
+static std::string lowerCopy(std::string s) {
+  for (char &c : s)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return s;
+}
+
+int portRank(const std::string &path) {
+  std::string s = lowerCopy(path);
+  auto has = [&](const char *n) { return s.find(n) != std::string::npos; };
+  if (s == "/dev/meshtop") return 0;
+  bool byid = has("/dev/serial/by-id/");
+  // Heltec V3 is usually a CP210x (10c4:ea60). Some boards are CH340 (1a86:7523) or
+  // the ESP32-S3 USB-JTAG port (303a:1001), which shows up as Espressif in by-id.
+  bool chip = has("cp210") || has("silicon_labs") || has("silicon labs") || has("10c4") || has("ch340") ||
+              has("ch341") || has("qinheng") || has("1a86") || has("espressif") || has("303a") ||
+              has("usb_jtag") || has("jtag") || has("esp32") || has("heltec");
+  if (chip && byid) return 1;
+  if (byid) return 2;
+  if (chip) return 3;
+  if (has("ttyacm") || has("ttyusb")) return 4;
+  return 5;
+}
+
+static void scanPorts(const std::function<void(const std::string &)> &add) {
+  if (access("/dev/meshtop", F_OK) == 0) add("/dev/meshtop");
   DIR *d = opendir("/dev/serial/by-id");
   if (d) {
     while (auto *de = readdir(d)) {
@@ -197,8 +214,40 @@ std::vector<std::string> candidates(const std::string &preferred) {
     }
     closedir(d);
   }
-  for (int i = 0; i < 8; i++) add("/dev/ttyACM" + std::to_string(i));
-  for (int i = 0; i < 8; i++) add("/dev/ttyUSB" + std::to_string(i));
+  for (int i = 0; i < 8; i++) {
+    std::string acm = "/dev/ttyACM" + std::to_string(i);
+    std::string usb = "/dev/ttyUSB" + std::to_string(i);
+    if (access(acm.c_str(), F_OK) == 0) add(acm);
+    if (access(usb.c_str(), F_OK) == 0) add(usb);
+  }
+}
+
+static std::vector<std::string> sortedUnique(std::vector<std::string> raw) {
+  std::sort(raw.begin(), raw.end(), [](const std::string &a, const std::string &b) {
+    int ra = portRank(a), rb = portRank(b);
+    if (ra != rb) return ra < rb;
+    return a < b;
+  });
+  raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+  return raw;
+}
+
+std::vector<std::string> listPorts() {
+  std::vector<std::string> raw;
+  scanPorts([&](const std::string &p) { raw.push_back(p); });
+  return sortedUnique(std::move(raw));
+}
+
+std::vector<std::string> candidates(const std::string &preferred) {
+  std::vector<std::string> raw;
+  scanPorts([&](const std::string &p) {
+    if (access(p.c_str(), R_OK | W_OK) == 0) raw.push_back(p);
+  });
+  raw = sortedUnique(std::move(raw));
+  std::vector<std::string> out;
+  if (!preferred.empty() && access(preferred.c_str(), R_OK | W_OK) == 0) out.push_back(preferred);
+  for (auto &p : raw)
+    if (out.empty() || p != out[0]) out.push_back(p);
   return out;
 }
 

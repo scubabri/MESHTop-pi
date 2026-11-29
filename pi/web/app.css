@@ -40,6 +40,8 @@ header {
   border: 1px solid #2a3a4c; border-radius: 8px; cursor: pointer; font-size: 13px;
 }
 .clear-traces:hover { border-color: var(--amber); color: var(--amber); }
+.map-clear { display: flex; flex-direction: column; gap: 4px; }
+.map-clear .clear-traces { margin-top: 0; }
 .src { color: var(--muted); font-size: 13px; }
 .grow { flex: 1; }
 .stat, .clock { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
@@ -92,8 +94,13 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
   padding: 6px 10px; font-size: 12px; color: var(--muted); pointer-events: none;
 }
 .map-feed {
-  position: absolute; left: 12px; bottom: 12px; width: min(420px, calc(100% - 24px));
+  position: absolute; left: 12px; bottom: 8px; width: min(420px, calc(100% - 240px));
   max-height: 32vh; overflow: auto; z-index: 500; box-shadow: var(--shadow);
+}
+.map-feed.collapsed { width: auto; max-height: none; overflow: hidden; padding: 0; }
+.map-feed.collapsed .map-feed-body { display: none; }
+.feed-toggle {
+  background: transparent; border: 0; color: var(--text); padding: 6px 10px; text-align: left;
 }
 .leaflet-container { background: #0e1620; font: inherit; }
 .leaflet-fx-pane, canvas.map-fx { pointer-events: none; }
@@ -150,10 +157,13 @@ dd { margin: 0; }
 .node-badge .node-q { font-size: 16px; line-height: 1; }
 .node-badge.hit { box-shadow: 0 0 0 3px #e6b15a; }
 .map-filter {
-  position: absolute; z-index: 500; top: 88px; left: 10px; width: 196px;
+  position: absolute; z-index: 650; top: 78px; left: 10px; width: 210px;
+  max-height: calc(100% - 78px - 52px);
+  overflow: auto;
   background: #141c26ee; color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; box-shadow: var(--shadow); font-size: 12px;
 }
+#mapwrap.feed-open .map-filter { max-height: calc(100% - 78px - 34vh - 16px); }
 .map-filter .body { display: none; padding: 8px; }
 .map-filter.open .body { display: grid; gap: 6px; }
 #mapfilterbtn { width: 100%; background: transparent; border: 0; color: var(--text); text-align: left; padding: 6px 8px; }

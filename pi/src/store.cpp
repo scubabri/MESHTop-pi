@@ -68,6 +68,7 @@ bool save(const PiCfg &c) {
   putInt(o, "traceMin", c.traceMin);
   putInt(o, "traceClearAt", c.traceClearAt);
   putInt(o, "pktClearAt", c.pktClearAt);
+  putInt(o, "nodeClearAt", c.nodeClearAt);
   putStr(o, "serialDevice", c.serialDevice);
   putStr(o, "radioAddr", c.radioAddr);
   putInt(o, "groupMask", c.groupMask);
@@ -157,6 +158,7 @@ bool load(PiCfg &c) {
   if (j.find("traceMin")) c.traceMin = j.intv("traceMin", c.traceMin);
   if (const Json *cut = j.find("traceClearAt")) c.traceClearAt = cut->i;
   if (const Json *pc = j.find("pktClearAt")) c.pktClearAt = pc->i;
+  if (const Json *nc = j.find("nodeClearAt")) c.nodeClearAt = nc->i;
   if (j.find("serialDevice")) c.serialDevice = j.strv("serialDevice");
   if (j.find("radioAddr")) c.radioAddr = j.strv("radioAddr");
   if (j.find("groupMask")) c.groupMask = (uint8_t)j.intv("groupMask", c.groupMask);

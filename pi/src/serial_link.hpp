@@ -17,7 +17,11 @@ struct Event {
 void configure(bool on, const std::string &device);
 void write(const std::vector<uint8_t> &frame);
 bool poll(Event &e);
-// Devices that look like a USB companion: ttyACM plus /dev/serial/by-id.
+// Lower rank is a better default: /dev/meshtop, then a Heltec-like by-id path, then any by-id, then ttyACM/ttyUSB.
+int portRank(const std::string &path);
+// Openable ports, best first. `preferred` stays first when it can be opened.
 std::vector<std::string> candidates(const std::string &preferred);
+// by-id names, /dev/meshtop, and ttyACM/ttyUSB that exist, best first. Does not require write access.
+std::vector<std::string> listPorts();
 
 }  // namespace seriallink

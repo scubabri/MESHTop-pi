@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=14#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=16#map"
 
 
 def find_cdp():
