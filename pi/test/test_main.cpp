@@ -303,13 +303,16 @@ static void testRadioHopRange() {
   q.observerId = me;
   q.observerName = "Your radio";
   m.handlePacket(q);
-  CHECK(!m.findKey(a)->heardRadio);
+  // Two nodes share the prefix inside RF range. The nearest is the hop on the
+  // path and is heard. The other one is not, and Ogden was already excluded.
+  CHECK(m.findKey(a)->heardRadio);
+  CHECK(m.findKey(a)->last == T);
   CHECK(!m.findKey(b)->heardRadio);
-  bool dashed = false;
   CHECK(!m.feed.empty());
+  bool usedA = false;
   for (auto &lg : m.feed[0].legs)
-    if (lg.dash && lg.name.find("de") != std::string::npos) dashed = true;
-  CHECK(dashed);
+    if (lg.name.find("West-A") != std::string::npos) usedA = true;
+  CHECK(usedA);
   st::Companion radio;
   st::RContact c;
   c.key = std::string(64, 'f');
@@ -355,6 +358,67 @@ static void testCoreScopeOriginatorOnly() {
   CHECK(m.heardStamp(other, T + 1000) == m.nodeHideAt);
   m.upsertNode(other, "Far", "repeater", true, 41.22, -111.97, m.heardStamp(other, T + 1000), 2);
   CHECK(m.findKey(other)->last == m.nodeHideAt);
+}
+
+static void testResolvedPathsDraw() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 5;
+  m.center = {40.60, -112.46};
+  m.groupOn[st::G_CONTROL] = false;
+  std::string me(64, 'c');
+  std::string lastHop(64, '1');
+  std::string mid(64, '2');
+  std::string sender(64, '3');
+  std::string ogden(64, '9');
+  std::string bystander(64, '8');
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, T - 7200000, 1);
+  m.upsertNode(lastHop, "ERC-FMND-RPTR", "repeater", true, 40.64, -112.44, T - 7200000, 0);
+  m.upsertNode(mid, "TOOELE WEST HRPT", "repeater", true, 40.72, -112.50, T - 7200000, 0);
+  m.upsertNode(sender, "Barn-Base", "repeater", true, 40.80, -112.55, T - 7200000, 0);
+  m.upsertNode(ogden, "Ogden", "repeater", true, 41.22, -111.97, T - 7200000, 0);
+  m.upsertNode(bystander, "Not on path", "repeater", true, 40.63, -112.48, T - 7200000, 0);
+  m.nodeHideAt = T;
+  for (auto *n : {m.findKey(me), m.findKey(lastHop), m.findKey(mid), m.findKey(sender), m.findKey(ogden), m.findKey(bystander)})
+    n->last = T;
+  T += 5000;
+  st::PacketIn radio;
+  radio.origin = "radio";
+  radio.typeName = "REQ";
+  radio.hash = "radio-req";
+  radio.hops = {mid.substr(0, 4), lastHop.substr(0, 4)};
+  radio.observerId = me;
+  radio.observerName = "Your radio";
+  m.handlePacket(radio);
+  CHECK(!m.feed.empty());
+  CHECK(m.feed[0].src == "radio");
+  CHECK(m.feed[0].pts.size() >= 2);
+  CHECK(m.feed[0].legs.size() >= 2);
+  CHECK(m.findKey(lastHop)->heardRadio);
+  CHECK(m.findKey(lastHop)->last == T);
+  CHECK(m.findKey(mid)->heardRadio);
+  CHECK(m.findKey(mid)->last == T);
+  CHECK(m.findKey(lastHop)->last > m.nodeHideAt);
+  CHECK(!m.findKey(ogden)->heardRadio);
+  CHECK(m.findKey(bystander)->last == m.nodeHideAt);
+  st::PacketIn scope;
+  scope.origin = "corescope";
+  scope.typeName = "REQ";
+  scope.hash = "scope-req";
+  scope.pubKey = sender;
+  scope.name = "Uhuru_Observer";
+  scope.hops = {mid.substr(0, 4), lastHop.substr(0, 4)};
+  scope.resolved = {mid, lastHop};
+  scope.observerId = "scope-obs";
+  scope.observerName = "Logan West";
+  m.handlePacket(scope);
+  bool sawScope = false;
+  for (auto &r : m.feed)
+    if (r.src == "corescope" && r.pts.size() >= 2) sawScope = true;
+  CHECK(sawScope);
+  CHECK(!m.findKey(mid)->fromScope || m.findKey(sender)->last == T);
+  CHECK(m.findKey(sender)->last == T);
 }
 
 static void testPortRank() {
@@ -1005,6 +1069,7 @@ int main() {
   testPathEndpointsAfterClear();
   testRadioHopRange();
   testCoreScopeOriginatorOnly();
+  testResolvedPathsDraw();
   testPortRank();
   testFraming();
   testFakeRadio();

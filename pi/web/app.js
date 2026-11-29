@@ -625,8 +625,16 @@ function radioRoute(r) {
   if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
   return false;
 }
+function pathInArea(r) {
+  if (!mapF || mapF.radius !== "area") return true;
+  const c = (S && S.center) || [0, 0];
+  const rad = (S && S.radiusMi) || 30;
+  const pts = r.legs && r.legs.length ? r.legs.map((l) => [l.lat, l.lon]) : (r.pts || []);
+  return pts.some((p) => miles(c, p) <= rad);
+}
 function pathAllowed(r) {
   if (!mapF.paths) return false;
+  if (!pathInArea(r)) return false;
   if ((mapF.radioPaths || mapF.source === "radio") && !radioRoute(r)) return false;
   if (mapF.source === "corescope" && radioRoute(r)) return false;
   return true;

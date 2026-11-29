@@ -515,26 +515,30 @@ void Model::handlePacket(const PacketIn &p) {
     // A 1-byte prefix matches many nodes; only a single node inside RF range counts.
     LatLon anchor = radioAt;
     bool anchorOk = haveRadio;
-    auto within = [&](const std::string &prefix, LatLon at) {
-      std::vector<Node *> hit, direct;
+    // Nodes outside RF range of the previous hop are never chosen, so a 1-byte
+    // hash cannot land on the far side of a mountain range. Among the nodes
+    // that are in range, the nearest is the hop that was on the air. Only that
+    // one is marked heard.
+    auto nearestInRange = [&](const std::string &prefix, LatLon at) -> Node * {
+      Node *best = nullptr;
+      double bestD = 1e18;
       std::string pfx = lower(prefix);
       for (auto &n : nodes) {
         if (!n.hasLoc || !startsWith(n.key, pfx)) continue;
-        if (milesBetween(at, {n.lat, n.lon}) > RADIO_RF_MILES) continue;
-        hit.push_back(&n);
-        if (n.radioAdvert) direct.push_back(&n);
+        double d = milesBetween(at, {n.lat, n.lon});
+        if (d > RADIO_RF_MILES || d >= bestD) continue;
+        bestD = d;
+        best = &n;
       }
-      if (!direct.empty()) return direct;
-      return hit;
+      return best;
     };
     for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
       if (!anchorOk) continue;
-      auto hit = within(p.hops[i], anchor);
-      if (hit.size() != 1) {
+      Node *n = nearestInRange(p.hops[i], anchor);
+      if (!n) {
         anchorOk = false;
         continue;
       }
-      Node *n = hit[0];
       hs[i].ok = true;
       hs[i].ll = {n->lat, n->lon};
       hs[i].key = n->key.str();
@@ -626,9 +630,9 @@ void Model::handlePacket(const PacketIn &p) {
     linesUnresolved++;
     return;
   }
-  if (!groupOn[g]) return;
-
-  // Area / repeater filter
+  // Path lines are not the feed's group chips. A REQ the radio heard still has
+  // a route. The map decides inside-radius versus everywhere; dropping it here
+  // left the packet list full and the map at 0 paths.
   if (!repeaterKey.empty()) {
     bool through = false;
     for (auto &pt : pts)
@@ -636,15 +640,11 @@ void Model::handlePacket(const PacketIn &p) {
     for (auto &h : p.hops)
       if (h.size() >= 4 && startsWith(repeaterKey, lower(h))) through = true;
     if (!through) return;
-  } else {
-    bool in = false;
-    for (auto &pt : pts)
-      if (milesBetween(center, pt.ll) <= cfg.radiusMi) in = true;
-    if (!in) {
-      linesOutside++;
-      return;
-    }
   }
+  bool inArea = false;
+  for (auto &pt : pts)
+    if (milesBetween(center, pt.ll) <= cfg.radiusMi) inArea = true;
+  if (!inArea) linesOutside++;
 
   // The same transmission is heard by many observers: keep up to 6 distinct paths
   std::string pathKey = p.hash + "|";
