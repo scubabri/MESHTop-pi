@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=13#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=14#map"
 
 
 def find_cdp():
@@ -209,6 +209,13 @@ def main():
         check(cdp.ev("!!document.querySelector('.leaflet-popup-content')") is True, "node popup stays open across updates")
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
         check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
+        check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")
+        before_r = cdp.ev("document.querySelectorAll('.leaflet-marker-icon [data-kind=repeater]').length")
+        cdp.ev("document.querySelector('#mapfilterbtn').click()")
+        cdp.ev("document.querySelector('#mapfilter [data-kind=repeater]').click()")
+        after_r = cdp.ev("document.querySelectorAll('.leaflet-marker-icon [data-kind=repeater]').length")
+        check(isinstance(before_r, int) and before_r > 0 and after_r == 0, f"filter hides repeaters ({before_r} -> {after_r})")
+        cdp.ev("document.querySelector('#mapfilter [data-kind=repeater]').click()")
         after = cdp.ev("(() => { const before = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; document.querySelector('#clearTraces').click(); const now = {t: Number(document.querySelector('#map').dataset.traces), n: Number(document.querySelector('#map').dataset.nodes)}; return {before, now}; })()")
         before, after = after["before"], after["now"]
         check(after["t"] == 0 and after["n"] == before["n"] and after["n"] > 0,

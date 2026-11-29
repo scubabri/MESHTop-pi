@@ -83,10 +83,28 @@ static void testPathLines() {
   CHECK(m.pktSeq == 3);
   CHECK(m.pktLog[0].type == "GRP_TXT");
   CHECK(m.pktLog[2].type == "ADVERT");
+  st::PacketIn rad;
+  rad.origin = "radio";
+  rad.typeName = "GRP_TXT";
+  rad.hash = "rad1";
+  rad.pubKey = local;
+  rad.name = "Local-RPT";
+  rad.hops = {"ff", "ab"};
+  rad.observerId = me;
+  rad.observerName = "Your radio";
+  m.handlePacket(rad);
+  CHECK(!m.feed.empty());
+  CHECK(m.feed[0].src == "radio");
+  CHECK(m.feed[0].legs.size() >= 2);
+  bool dashed = false;
+  for (auto &lg : m.feed[0].legs)
+    if (lg.dash && lg.name.find("ff") != std::string::npos) dashed = true;
+  CHECK(dashed);
+  CHECK(std::fabs(m.feed[0].legs.back().lat - 40.60) < 0.05);
   m.resetLive();
   CHECK(m.linesSeen == 0);
-  CHECK(m.pktLog.size() == 3);
-  CHECK(m.pktSeq == 3);
+  CHECK(m.pktLog.size() == 4);
+  CHECK(m.pktSeq == 4);
 }
 
 static void testJson() {

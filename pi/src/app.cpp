@@ -699,6 +699,19 @@ static Json buildState() {
     e["snr"] = r.hasSnr ? Json::num(r.snr) : Json::nul();
     e["mine"] = Json::boolean(r.mine);
     e["sender"] = Json::str(r.senderKey);
+    e["src"] = Json::str(r.src);
+    if (!r.legs.empty()) {
+      Json legs = Json::arr();
+      for (auto &lg : r.legs) {
+        Json x = Json::obj();
+        x["lat"] = Json::num(lg.lat);
+        x["lon"] = Json::num(lg.lon);
+        x["dash"] = Json::boolean(lg.dash);
+        x["name"] = Json::str(lg.name);
+        legs.push(std::move(x));
+      }
+      e["legs"] = std::move(legs);
+    }
     Json pts = Json::arr();
     // Feed rows stay. Path lines do not: a clear, or the fade timer, drops the geometry.
     bool keepPts = true;
@@ -850,6 +863,7 @@ static Json buildState() {
     e["lat"] = Json::num(ob.lat);
     e["lon"] = Json::num(ob.lon);
     e["pkh"] = Json::integer(ob.pkh);
+    e["last"] = Json::integer(ob.last);
     obs.push(std::move(e));
   }
   o["observers"] = std::move(obs);
@@ -893,6 +907,9 @@ static std::string buildNodes() {
     e.push(Json::str(st::roleName(node.role)));
     e.push(Json::num(node.lat));
     e.push(Json::num(node.lon));
+    e.push(Json::integer(node.last));
+    const char *nsrc = node.heardRadio && node.fromScope ? "both" : node.heardRadio ? "radio" : node.fromScope ? "corescope" : "";
+    e.push(Json::str(nsrc));
     arr.push(std::move(e));
   }
   o["nodes"] = std::move(arr);
@@ -1314,7 +1331,7 @@ static void takeCoreEvents() {
     } else if (e.type == corescope::EV_NODES || e.type == corescope::EV_SEARCH) {
       if (!model.cfg.useCoreScope) continue;
       for (auto &node : e.nodes)
-        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, node.last);
+        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, node.last, 2);
       nodeRev++;
     } else if (e.type == corescope::EV_DIR_DONE) {
       if (model.cfg.useCoreScope) {

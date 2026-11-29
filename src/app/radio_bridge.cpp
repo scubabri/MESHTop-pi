@@ -26,13 +26,13 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
   contactsSig = sig;
   for (auto &c : r.contacts) {
     if (c.key.empty()) continue;
-    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, c.lastAdvert);
+    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, c.lastAdvert, 1);
   }
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in
     bool own = r.hasSelfLoc && !(r.selfLat == 0 && r.selfLon == 0);
     m.upsertNode(r.selfKey, r.selfName.empty() ? "Your radio" : r.selfName, "companion", true, own ? r.selfLat : m.center.lat,
-                 own ? r.selfLon : m.center.lon, 0);
+                 own ? r.selfLon : m.center.lon, 0, 1);
   }
   return true;
 }
@@ -88,7 +88,7 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
     }
   }
   m.handlePacket(p);
-  if (h.type == 4 && !h.key.empty() && h.role) m.upsertNode(h.key, "", roleFor(h.role), false, 0, 0, 0);
+  if (h.type == 4 && !h.key.empty() && h.role) m.upsertNode(h.key, "", roleFor(h.role), false, 0, 0, 0, 1);
 }
 
 void radioOnlyCards(Model &m) {

@@ -125,7 +125,7 @@ static bool validLL(double lat, double lon) {
 }
 
 Node *Model::upsertNode(const std::string &key0, const std::string &name, const std::string &role, bool hasLoc,
-                        double lat, double lon, int64_t last) {
+                        double lat, double lon, int64_t last, int heard) {
   std::string key = lower(key0);
   if (key.empty()) return nullptr;
   Node *n = findKey(key);
@@ -145,6 +145,8 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
     n->lon = lon;
   }
   if (last > n->last) n->last = last;
+  if (heard == 1) n->heardRadio = true;
+  else if (heard == 2) n->fromScope = true;
   return n;
 }
 
@@ -213,6 +215,36 @@ Node *Model::nodeByPrefix(const std::string &prefix0, const LatLon *near) {
   }
   if (!best) return nullptr;
   if (bestD > MAX_HOP_MILES) return nullptr;
+  return best;
+}
+
+Node *Model::nodeOnPath(const std::string &prefix0, const LatLon *prev, const LatLon *next) {
+  std::string p = lower(prefix0);
+  if (p.empty()) return nullptr;
+  Node *best = nullptr;
+  double bestScore = 1e18;
+  for (auto &n : nodes) {
+    if (!n.hasLoc || !startsWith(n.key, p)) continue;
+    LatLon ll{n.lat, n.lon};
+    double score;
+    if (prev && next) {
+      if (milesBetween(*prev, ll) > MAX_HOP_MILES && milesBetween(ll, *next) > MAX_HOP_MILES) continue;
+      score = milesBetween(*prev, ll) + milesBetween(ll, *next) - milesBetween(*prev, *next);
+    } else if (prev) {
+      score = milesBetween(*prev, ll);
+      if (score > MAX_HOP_MILES) continue;
+    } else if (next) {
+      score = milesBetween(ll, *next);
+      if (score > MAX_HOP_MILES) continue;
+    } else {
+      score = milesBetween(center, ll);
+      if (score > MAX_HOP_MILES) continue;
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      best = &n;
+    }
+  }
   return best;
 }
 
@@ -349,7 +381,8 @@ void Model::handlePacket(const PacketIn &p) {
   // Adverts teach us about nodes (and new ones can alert)
   if (p.typeName == "ADVERT" && !p.pubKey.empty()) {
     bool isNew = directoryReady && !findKey(lower(p.pubKey));
-    Node *n = upsertNode(p.pubKey, p.name, "", p.hasLoc, p.lat, p.lon, now);
+    int heard = p.origin == "radio" ? 1 : p.origin == "corescope" ? 2 : 0;
+    Node *n = upsertNode(p.pubKey, p.name, "", p.hasLoc, p.lat, p.lon, now, heard);
     if (isNew && n && cfg.alertNewNodes && n->hasLoc) {
       double d = milesBetween(center, {n->lat, n->lon});
       if (d <= cfg.radiusMi) {
@@ -401,40 +434,125 @@ void Model::handlePacket(const PacketIn &p) {
     LatLon ll{};
     std::string key;
   };
-  std::vector<HopPt> hopPts(p.hops.size());
-  bool useResolved = p.resolved.size() == p.hops.size();
-  for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
-    Node *n = nullptr;
-    if (useResolved && !p.resolved[i].empty()) {
-      n = findKey(lower(p.resolved[i]));
-      if (n && !n->hasLoc) n = nullptr;
-    }
-    if (!n) n = nodeByPrefix(p.hops[i], &here);
-    if (!n || !n->hasLoc) continue;
-    hopPts[i] = {true, {n->lat, n->lon}, n->key};
-    here = hopPts[i].ll;
-  }
-
   std::vector<Pt> pts;
-  auto push = [&](LatLon ll, const std::string &key) {
+  std::vector<Route::PathLeg> legs;
+  auto push = [&](LatLon ll, const std::string &key, bool force) {
     if (!pts.empty()) {
       auto &last = pts.back();
       if (last.key == key || (last.ll.lat == ll.lat && last.ll.lon == ll.lon)) return;
-      if (milesBetween(last.ll, ll) > MAX_HOP_MILES) return;
+      if (!force && milesBetween(last.ll, ll) > MAX_HOP_MILES) return;
     }
     pts.push_back({ll, key});
   };
-  if (!senderKey.empty()) {
-    if (p.hasLoc && validLL(p.lat, p.lon)) push({p.lat, p.lon}, senderKey);
-    else if (Node *s = findKey(senderKey); s && s->hasLoc) push({s->lat, s->lon}, senderKey);
+  if (p.origin == "radio") {
+    // Full path, in order: sender, every hop, then this radio. Unplaced hops stay as a dashed bridge.
+    LatLon radioAt = center;
+    bool haveRadio = placeOf(oid, radioAt);
+    if (!haveRadio) {
+      radioAt = center;
+      haveRadio = true;
+    }
+    LatLon senderAt{};
+    bool haveSender = false;
+    std::string senderName = !p.name.empty() ? p.name : p.sender;
+    if (!senderKey.empty()) {
+      if (p.hasLoc && validLL(p.lat, p.lon)) {
+        senderAt = {p.lat, p.lon};
+        haveSender = true;
+      } else if (Node *s = findKey(senderKey); s && s->hasLoc) {
+        senderAt = {s->lat, s->lon};
+        haveSender = true;
+        if (senderName.empty()) senderName = s->name.str();
+      }
+    } else if (Node *s = findByName(!p.sender.empty() ? p.sender : p.name); s && s->hasLoc) {
+      senderAt = {s->lat, s->lon};
+      haveSender = true;
+      if (senderName.empty()) senderName = s->name.str();
+    }
+    struct H {
+      bool ok = false;
+      LatLon ll{};
+      std::string key, name;
+    };
+    std::vector<H> hs(p.hops.size());
+    for (size_t i = 0; i < p.hops.size(); i++) {
+      const LatLon *prev = haveSender ? &senderAt : nullptr;
+      if (i) {
+        for (int j = (int)i - 1; j >= 0; --j)
+          if (hs[j].ok) {
+            prev = &hs[j].ll;
+            break;
+          }
+      }
+      const LatLon *next = haveRadio ? &radioAt : nullptr;
+      Node *n = nodeOnPath(p.hops[i], prev, next);
+      if (!n) continue;
+      hs[i].ok = true;
+      hs[i].ll = {n->lat, n->lon};
+      hs[i].key = n->key.str();
+      hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
+    }
+    struct Stop {
+      bool known;
+      LatLon ll;
+      std::string name, key;
+    };
+    std::vector<Stop> stops;
+    if (haveSender)
+      stops.push_back({true, senderAt, senderName.empty() ? senderKey.substr(0, 8) : senderName, senderKey});
+    for (size_t i = 0; i < hs.size(); i++) {
+      if (hs[i].ok) stops.push_back({true, hs[i].ll, hs[i].name, hs[i].key});
+      else stops.push_back({false, {}, p.hops[i], {}});
+    }
+    if (haveRadio)
+      stops.push_back({true, radioAt, p.observerName.empty() ? "Your radio" : p.observerName, oid});
+    while (!stops.empty() && !stops.front().known) stops.erase(stops.begin());
+    std::string pending;
+    bool gap = false;
+    bool started = false;
+    for (auto &s : stops) {
+      if (!s.known) {
+        if (!pending.empty()) pending += " ";
+        pending += s.name;
+        gap = true;
+        continue;
+      }
+      if (!started) {
+        legs.push_back({s.ll.lat, s.ll.lon, false, s.name});
+        started = true;
+      } else {
+        legs.push_back({s.ll.lat, s.ll.lon, gap, gap ? pending + " → " + s.name : s.name});
+      }
+      pending.clear();
+      gap = false;
+      push(s.ll, s.key, true);
+    }
   } else {
-    std::string who = !p.sender.empty() ? p.sender : p.name;
-    if (Node *s = findByName(who); s && s->hasLoc) push({s->lat, s->lon}, s->key);
+    std::vector<HopPt> hopPts(p.hops.size());
+    bool useResolved = p.resolved.size() == p.hops.size();
+    for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
+      Node *n = nullptr;
+      if (useResolved && !p.resolved[i].empty()) {
+        n = findKey(lower(p.resolved[i]));
+        if (n && !n->hasLoc) n = nullptr;
+      }
+      if (!n) n = nodeByPrefix(p.hops[i], &here);
+      if (!n || !n->hasLoc) continue;
+      hopPts[i] = {true, {n->lat, n->lon}, n->key};
+      here = hopPts[i].ll;
+    }
+    if (!senderKey.empty()) {
+      if (p.hasLoc && validLL(p.lat, p.lon)) push({p.lat, p.lon}, senderKey, false);
+      else if (Node *s = findKey(senderKey); s && s->hasLoc) push({s->lat, s->lon}, senderKey, false);
+    } else {
+      std::string who = !p.sender.empty() ? p.sender : p.name;
+      if (Node *s = findByName(who); s && s->hasLoc) push({s->lat, s->lon}, s->key, false);
+    }
+    for (auto &h : hopPts)
+      if (h.ok) push(h.ll, h.key, false);
+    LatLon end;
+    if (placeOf(oid, end)) push(end, oid, false);
   }
-  for (auto &h : hopPts)
-    if (h.ok) push(h.ll, h.key);
-  LatLon end;
-  if (placeOf(oid, end)) push(end, oid);
 
   if (!myKeys.empty()) {
     if (!senderKey.empty()) noteHeard(senderKey);
@@ -510,6 +628,8 @@ void Model::handlePacket(const PacketIn &p) {
     if (isMine(pt.key)) r.mine = true;
   r.feed = seen <= 1;
   r.ts = now;
+  r.src = !p.origin.empty() ? p.origin : (cfg.demo ? "demo" : "corescope");
+  r.legs = std::move(legs);
   if (r.feed) {
     linesDrawn++;
     feed.insert(feed.begin(), r);

@@ -31,6 +31,8 @@ struct Node {
   bool hasLoc = false;
   double lat = 0, lon = 0;
   int64_t last = 0;  // epoch ms, 0 = unknown
+  bool heardRadio = false;
+  bool fromScope = false;
 };
 
 struct Observer {
@@ -69,6 +71,13 @@ struct Route {
   bool mine = false;
   bool feed = true;  // first copy of this transmission (others only draw streaks)
   int64_t ts = 0;
+  std::string src;  // "radio", "corescope", "demo", or ""
+  struct PathLeg {
+    double lat = 0, lon = 0;
+    bool dash = false;  // the segment arriving here is an unplaced hop
+    std::string name;
+  };
+  std::vector<PathLeg> legs;
 };
 
 struct ChannelInfo {
@@ -211,7 +220,7 @@ class Model {
   // directory
   Node *findKey(const std::string &key);
   Node *upsertNode(const std::string &key, const std::string &name, const std::string &role, bool hasLoc, double lat,
-                   double lon, int64_t last);
+                   double lon, int64_t last, int heard = 0);  // heard: 1 radio, 2 CoreScope
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);
@@ -271,6 +280,7 @@ class Model {
   int64_t budgetAt_ = 0;
 
   Node *nodeByPrefix(const std::string &prefix, const LatLon *near);
+  Node *nodeOnPath(const std::string &prefix, const LatLon *prev, const LatLon *next);
   void rememberPacket(const PacketIn &p, int64_t now);
   void noteHeard(const std::string &key);
   void checkKeywords(const PacketIn &p);

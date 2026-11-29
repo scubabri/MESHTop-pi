@@ -340,6 +340,7 @@ function ensureMap() {
   });
   map.addControl(new ClearCtl({ position: "topright" }));
   installLegend();
+  installFilter();
   setTiles();
   drawNodes();
   ensureFx();
@@ -366,8 +367,7 @@ function refreshMapLive() {
   feed.innerHTML = rows;
   const stat = document.getElementById("mapstat");
   if (stat) {
-    const seen = S.linesSeen || 0, drawn = S.linesDrawn || 0, miss = S.linesUnresolved || 0, out = S.linesOutside || 0;
-    stat.textContent = drawn + " lines · " + seen + " pkts · " + miss + " no position" + (out ? " · " + out + " outside area" : "");
+    paintMapStat();
   }
 }
 function renderMap() {
@@ -440,7 +440,7 @@ function glyph(kind) {
 function badge(kind, name) {
   const bg = kind === "companion" ? nameColor(name || "Companion") : NODE_DISC;
   const inner = kind === "companion" ? esc(initials(name)) : glyph(kind);
-  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + "' style='background:" + bg + "'>" + inner + "</span>";
+  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + (arguments[2] ? " hit" : "") + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
 }
 function markerIcon(html) {
   return L.divIcon({
@@ -466,8 +466,16 @@ function installLegend() {
         ["unknown", "Unknown", ""]
       ];
       el.innerHTML = rows.map(([k, label, name]) =>
-        "<div class='leg-row'>" + badge(k, name) + "<span>" + label + "</span></div>").join("");
+        "<button type='button' class='leg-row" + (mapF.types[k] === false ? " off" : "") + "' data-kind='" + k + "'>" + badge(k, name) + "<span>" + label + "</span></button>").join("");
       L.DomEvent.disableClickPropagation(el);
+      L.DomEvent.on(el, "click", (ev) => {
+        const row = ev.target.closest && ev.target.closest("[data-kind]");
+        if (!row) return;
+        L.DomEvent.stop(ev);
+        mapF.types[row.dataset.kind] = mapF.types[row.dataset.kind] === false;
+        applyMapFilter();
+        paintFilter();
+      });
       return el;
     }
   });
@@ -495,6 +503,140 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     m.setPopupContent(html);
   }
 }
+const HEARD_MS = { "15m": 15 * 60000, "1h": 3600000, "6h": 6 * 3600000, "24h": 86400000, "7d": 7 * 86400000 };
+function defaultMapFilter() {
+  return {
+    open: false,
+    types: { companion: true, repeater: true, room: true, sensor: true, observer: true, unknown: true },
+    source: "both",
+    heard: "all",
+    paths: true,
+    radioPaths: false,
+    radius: "area",
+    q: ""
+  };
+}
+let mapF = defaultMapFilter();
+let zoomedFor = null;
+function loadMapFilter() {
+  const base = defaultMapFilter();
+  try {
+    const j = JSON.parse(localStorage.getItem("meshtop-map-filter") || "null");
+    if (!j) return base;
+    base.open = !!j.open;
+    base.source = j.source || "both";
+    base.heard = j.heard || "all";
+    base.paths = j.paths !== false;
+    base.radioPaths = !!j.radioPaths;
+    base.radius = j.radius === "all" ? "all" : "area";
+    base.q = typeof j.q === "string" ? j.q : "";
+    if (j.types) for (const k of Object.keys(base.types)) if (j.types[k] === false) base.types[k] = false;
+  } catch (e) {}
+  return base;
+}
+function saveMapFilter() {
+  try { localStorage.setItem("meshtop-map-filter", JSON.stringify(mapF)); } catch (e) {}
+}
+mapF = loadMapFilter();
+function sourceOk(src) {
+  if (!mapF.source || mapF.source === "both") return true;
+  return src === mapF.source || src === "both";
+}
+function heardOk(last) {
+  const win = HEARD_MS[mapF.heard] || 0;
+  if (!win) return true;
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  return !!last && now - Number(last) <= win;
+}
+function inArea(ll) {
+  if (mapF.radius !== "area") return true;
+  const c = (S && S.center) || [0, 0];
+  return miles(c, ll) <= ((S && S.radiusMi) || 30);
+}
+function queryHit(name, key) {
+  const q = (mapF.q || "").trim().toLowerCase();
+  if (!q) return false;
+  const n = (name || "").toLowerCase();
+  const k = (key || "").toLowerCase();
+  return n.indexOf(q) >= 0 || (k && k.indexOf(q) === 0);
+}
+function pathAllowed(r) {
+  if (!mapF.paths) return false;
+  if (mapF.radioPaths && (!r || r.src !== "radio")) return false;
+  return true;
+}
+function applyMapFilter() {
+  saveMapFilter();
+  syncFilterUi();
+  if (mapReady) {
+    drawNodes();
+    drawStreaks();
+    paintMapStat();
+  }
+}
+function syncFilterUi() {
+  const root = document.getElementById("mapfilter");
+  if (root) {
+    root.classList.toggle("open", !!mapF.open);
+    root.querySelectorAll("[data-kind]").forEach((b) => b.classList.toggle("on", mapF.types[b.dataset.kind] !== false));
+  }
+  const leg = document.querySelector(".map-legend");
+  if (leg) leg.querySelectorAll("[data-kind]").forEach((b) => b.classList.toggle("off", mapF.types[b.dataset.kind] === false));
+}
+function paintFilter() {
+  const el = document.getElementById("mapfilter");
+  if (!el) return;
+  const types = [["companion", "Companion"], ["repeater", "Repeater"], ["room", "Room"], ["sensor", "Sensor"], ["observer", "Observer"], ["unknown", "?"]];
+  const heard = [["all", "Any time"], ["15m", "15 min"], ["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"]];
+  el.classList.toggle("open", !!mapF.open);
+  el.innerHTML = "<button type='button' id='mapfilterbtn'>" + (mapF.open ? "Filter ▴" : "Filter ▾") + "</button>" +
+    "<div class='body'>" +
+    "<div class='kinds'>" + types.map(([k, lab]) => "<button type='button' data-kind='" + k + "' class='" + (mapF.types[k] !== false ? "on" : "") + "'>" + lab + "</button>").join("") + "</div>" +
+    "<label>Source<select id='mapsrc'>" + ["both", "radio", "corescope"].map((s) => "<option value='" + s + "'" + (mapF.source === s ? " selected" : "") + ">" + (s === "both" ? "Radio + CoreScope" : s === "radio" ? "Radio-heard" : "CoreScope") + "</option>").join("") + "</select></label>" +
+    "<label>Heard<select id='mapheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (mapF.heard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+    "<label class='chk'><input id='mappaths' type='checkbox'" + (mapF.paths ? " checked" : "") + "> Path lines</label>" +
+    "<label class='chk'><input id='mapradio' type='checkbox'" + (mapF.radioPaths ? " checked" : "") + "> Radio paths only</label>" +
+    "<label>Where<select id='mapradius'><option value='area'" + (mapF.radius !== "all" ? " selected" : "") + ">Inside radius</option><option value='all'" + (mapF.radius === "all" ? " selected" : "") + ">Everywhere</option></select></label>" +
+    "<input id='mapq' placeholder='Name or key prefix' value='" + esc(mapF.q || "") + "'>" +
+    "</div>";
+}
+function installFilter() {
+  if (!map || document.getElementById("mapfilter")) return;
+  const el = L.DomUtil.create("div", "map-filter", map.getContainer());
+  el.id = "mapfilter";
+  L.DomEvent.disableClickPropagation(el);
+  L.DomEvent.disableScrollPropagation(el);
+  paintFilter();
+  el.addEventListener("click", (ev) => {
+    if (ev.target.id === "mapfilterbtn") {
+      mapF.open = !mapF.open;
+      paintFilter();
+      saveMapFilter();
+      return;
+    }
+    const b = ev.target.closest && ev.target.closest("[data-kind]");
+    if (!b) return;
+    mapF.types[b.dataset.kind] = mapF.types[b.dataset.kind] === false;
+    applyMapFilter();
+    paintFilter();
+  });
+  el.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t.id === "mapsrc") mapF.source = t.value;
+    else if (t.id === "mapheard") mapF.heard = t.value;
+    else if (t.id === "mappaths") mapF.paths = t.checked;
+    else if (t.id === "mapradio") mapF.radioPaths = t.checked;
+    else if (t.id === "mapradius") mapF.radius = t.value;
+    else return;
+    applyMapFilter();
+  });
+  el.addEventListener("input", (ev) => {
+    if (ev.target.id !== "mapq") return;
+    mapF.q = ev.target.value;
+    saveMapFilter();
+    if (mapReady) { drawNodes(); paintMapStat(); }
+  });
+}
 function dropMissing(markers, layer, seen) {
   for (const [key, m] of markers) {
     if (seen.has(key)) continue;
@@ -506,29 +648,45 @@ function drawNodes() {
   if (!layerNodes || !layerObs) return;
   const center = S.center || [0, 0];
   const seen = new Set();
+  const hits = [];
   for (const n of nodes) {
     const key = n[0];
     if (!key) continue;
-    seen.add(key);
     const role = n[2];
     const kind = stationKind(role);
     const name = n[1] || key.slice(0, 8);
-    const dist = miles(center, [n[3], n[4]]).toFixed(1);
+    const ll = [n[3], n[4]];
+    const last = Number(n[5]) || 0;
+    const src = n[6] || "";
+    if (mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) continue;
+    seen.add(key);
+    const hit = queryHit(name, key);
+    if (hit) hits.push(ll);
+    const dist = miles(center, ll).toFixed(1);
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
       "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
-    keepMarker(nodeMarkers, layerNodes, key, [n[3], n[4]], badge(kind, name), html);
+    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit), html);
   }
   dropMissing(nodeMarkers, layerNodes, seen);
   const seenObs = new Set();
   for (const o of S.observers || []) {
     if (!o.hasLoc) continue;
+    if (mapF.types.observer === false || !sourceOk("corescope") || !heardOk(o.last) || !inArea([o.lat, o.lon])) continue;
     const key = o.id || o.name || (o.lat + "," + o.lon);
     seenObs.add(key);
+    const hit = queryHit(o.name, key);
+    if (hit) hits.push([o.lat, o.lon]);
     const html = "<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h";
-    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon], badge("observer", o.name), html);
+    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon], badge("observer", o.name, hit), html);
   }
   dropMissing(obsMarkers, layerObs, seenObs);
+  const q = (mapF.q || "").trim();
+  if (q !== zoomedFor) {
+    zoomedFor = q;
+    if (q && hits.length === 1) map.setView(hits[0], Math.max(map.getZoom(), 13), { animate: true });
+    else if (q && hits.length > 1) map.fitBounds(L.latLngBounds(hits), { padding: [48, 48], maxZoom: 12, animate: true });
+  }
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
 }
 window.watchNode = (key, name, mine) => {
@@ -536,6 +694,14 @@ window.watchNode = (key, name, mine) => {
   else send({ op: "mention", key, name, on: true });
   toast(mine ? "Saved to My Nodes" : "Watching " + name, name);
 };
+function paintMapStat() {
+  const stat = document.getElementById("mapstat");
+  if (!stat || !S) return;
+  const nodesN = nodeMarkers.size + obsMarkers.size;
+  const linesN = (layerStreaks ? layerStreaks.getLayers().length : 0) + streakAnims.filter((a) => !a.revealed).length;
+  const seen = S.linesSeen || 0, miss = S.linesUnresolved || 0;
+  stat.textContent = nodesN + " nodes · " + linesN + " lines · " + seen + " pkts · " + miss + " no position";
+}
 function traceVisible(r) {
   if (!r || !r.pts || r.pts.length < 2) return false;
   const cut = Math.max(traceClearAt || 0, S && Number(S.traceClearAt) || 0);
@@ -657,14 +823,16 @@ function pushPulse(ll, color, ts, small, now) {
   while (streakPulses.length > FX_MAX_PULSES) streakPulses.shift();
 }
 function startRouteAnim(r, key) {
-  if (!r.pts || !r.pts.length || !traceVisible(r)) return;
+  if (!r.pts || !r.pts.length || !traceVisible(r) || !pathAllowed(r)) return;
   const now = performance.now();
   const color = routeColor(r);
-  if (r.pts.length >= 2) {
-    const segs = r.pts.length - 1;
+  const legs = Array.isArray(r.legs) && r.legs.length >= 2 ? r.legs : null;
+  const animPts = legs ? legs.map((l) => [l.lat, l.lon]) : r.pts;
+  if (animPts.length >= 2) {
+    const segs = animPts.length - 1;
     streakAnims.push({
-      pts: r.pts, color, t0: now, dur: Math.min(4200, 650 + segs * 520),
-      mine: !!r.mine, pulsed: false, key, ts: r.ts
+      pts: animPts, legs, color, t0: now, dur: Math.min(4200, 650 + segs * 520),
+      mine: !!r.mine, pulsed: false, key, ts: r.ts, src: r.src || ""
     });
     if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
   } else pushPulse(r.pts[0], color, r.ts, false, now);
@@ -674,12 +842,12 @@ function startRouteAnim(r, key) {
 function noteTraces() {
   const slice = ((S && S.feed) || []).slice(0, 160);
   if (!tracePrimed) {
-    for (const r of slice) if (traceVisible(r)) seenTraces.add(traceKey(r));
+    for (const r of slice) if (traceVisible(r) && pathAllowed(r)) seenTraces.add(traceKey(r));
     tracePrimed = true;
     return;
   }
   for (const r of slice) {
-    if (!traceVisible(r)) continue;
+    if (!traceVisible(r) || !pathAllowed(r)) continue;
     const k = traceKey(r);
     if (seenTraces.has(k)) continue;
     seenTraces.add(k);
@@ -687,7 +855,7 @@ function noteTraces() {
   }
   if (seenTraces.size > 800) {
     const live = new Set();
-    for (const r of slice) if (traceVisible(r)) live.add(traceKey(r));
+    for (const r of slice) if (traceVisible(r) && pathAllowed(r)) live.add(traceKey(r));
     for (const k of seenTraces) {
       if (seenTraces.size <= 500) break;
       if (!live.has(k)) seenTraces.delete(k);
@@ -695,7 +863,7 @@ function noteTraces() {
   }
 }
 function pruneAnims() {
-  streakAnims = streakAnims.filter((a) => traceVisible({ ts: a.ts, pts: a.pts }));
+  streakAnims = streakAnims.filter((a) => traceVisible({ ts: a.ts, pts: a.pts }) && pathAllowed({ src: a.src, pts: a.pts, ts: a.ts }));
   streakPulses = streakPulses.filter((p) => traceVisible({ ts: p.ts, pts: [[0, 0], [1, 1]] }));
 }
 function stepAnims(now) {
@@ -726,6 +894,50 @@ function stepAnims(now) {
   }
   return ended;
 }
+function paintLegs(a, prog, fade, dark) {
+  const legs = a.legs;
+  const xy = legs.map((l) => map.latLngToContainerPoint([l.lat, l.lon]));
+  const n = legs.length - 1;
+  const travel = Math.min(1, Math.max(0, prog)) * n;
+  const whole = Math.min(n, Math.floor(travel + 1e-6));
+  const frac = travel - Math.floor(travel);
+  let head = null;
+  const seg = (i, t) => {
+    const A = xy[i], B = xy[i + 1];
+    const x = A.x + (B.x - A.x) * t, y = A.y + (B.y - A.y) * t;
+    fxCtx.beginPath();
+    fxCtx.moveTo(A.x, A.y);
+    fxCtx.lineTo(x, y);
+    fxCtx.setLineDash(legs[i + 1].dash ? [7, 5] : []);
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = a.mine ? 3 : 2;
+    fxCtx.lineCap = "round";
+    fxCtx.globalAlpha = (dark ? 0.55 : 0.72) * fade;
+    fxCtx.stroke();
+    fxCtx.setLineDash([]);
+    fxCtx.globalAlpha = 1;
+    head = { x, y };
+  };
+  const full = prog >= 1 ? n : whole;
+  for (let i = 0; i < full; i++) seg(i, 1);
+  if (prog < 1 && whole < n) seg(whole, Math.max(frac, 0.02));
+  if (head && prog <= 1.15) {
+    fxCtx.beginPath();
+    fxCtx.arc(head.x, head.y, 3, 0, Math.PI * 2);
+    fxCtx.fillStyle = dark ? "#ffffff" : "#10161D";
+    fxCtx.globalAlpha = (242 / 255) * Math.min(1, fade + 0.15);
+    fxCtx.fill();
+    fxCtx.globalAlpha = 1;
+  }
+}
+function pathTip(r) {
+  let t = (r.who || r.label || "") + (r.txt ? ": " + r.txt : "");
+  if (r.legs && r.legs.length) {
+    const bits = r.legs.map((l) => l.name).filter(Boolean);
+    if (bits.length) t += (t ? " — " : "") + bits.join(" → ");
+  }
+  return t;
+}
 function paintFx() {
   if (!fxCtx || !map) return;
   const size = map.getSize();
@@ -733,6 +945,13 @@ function paintFx() {
   const dark = mapDark();
   const now = performance.now();
   for (const a of streakAnims) {
+    if (a.legs && a.legs.length >= 2) {
+      const prog = (now - a.t0) / a.dur;
+      const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+      if (fade <= 0) continue;
+      paintLegs(a, prog, fade, dark);
+      continue;
+    }
     if (!a.pts || a.pts.length < 2) continue;
     const proj = projectPts(a.pts);
     if (proj.L < 1) continue;
@@ -790,7 +1009,7 @@ function drawStreaks() {
   const moving = new Set(streakAnims.filter((a) => !a.revealed).map((a) => a.key));
   const want = new Map();
   (S.feed || []).slice(0, 160).forEach((r, i) => {
-    if (!traceVisible(r)) return;
+    if (!traceVisible(r) || !pathAllowed(r)) return;
     const k = traceKey(r);
     if (moving.has(k)) return;
     want.set(k, { r, i });
@@ -801,23 +1020,27 @@ function drawStreaks() {
     streakLines.delete(k);
   }
   for (const [k, item] of want) {
-    const tip = (item.r.who || item.r.label || "") + (item.r.txt ? ": " + item.r.txt : "");
-    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity: Math.max(0.25, 1 - item.i / 40) };
-    let line = streakLines.get(k);
-    if (!line) {
-      line = L.polyline(item.r.pts, style).bindTooltip(tip, { sticky: true });
-      line._meshTip = tip;
-      line.addTo(layerStreaks);
-      streakLines.set(k, line);
-    } else {
-      line.setStyle(style);
-      line.setLatLngs(item.r.pts);
-      if (line._meshTip !== tip) {
-        line._meshTip = tip;
-        const tt = line.getTooltip();
-        if (tt) tt.setContent(tip);
+    const tip = pathTip(item.r);
+    const opacity = Math.max(0.25, 1 - item.i / 40);
+    const legs = Array.isArray(item.r.legs) && item.r.legs.length >= 2 ? item.r.legs : null;
+    const sig = (legs ? JSON.stringify(legs) : JSON.stringify(item.r.pts)) + "|" + (item.r.color || "") + "|" + opacity.toFixed(2);
+    let group = streakLines.get(k);
+    if (group && group._meshSig === sig) continue;
+    if (group) layerStreaks.removeLayer(group);
+    group = L.layerGroup();
+    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity };
+    if (legs) {
+      for (let i = 1; i < legs.length; i++) {
+        const opt = Object.assign({}, style);
+        if (legs[i].dash) opt.dashArray = "7 5";
+        L.polyline([[legs[i - 1].lat, legs[i - 1].lon], [legs[i].lat, legs[i].lon]], opt).bindTooltip(tip, { sticky: true }).addTo(group);
       }
+    } else if (item.r.pts && item.r.pts.length >= 2) {
+      L.polyline(item.r.pts, style).bindTooltip(tip, { sticky: true }).addTo(group);
     }
+    group._meshSig = sig;
+    group.addTo(layerStreaks);
+    streakLines.set(k, group);
   }
   const box = map.getContainer();
   if (box) {
