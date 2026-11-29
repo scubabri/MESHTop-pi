@@ -7,6 +7,7 @@
 #include "serial_link.hpp"
 #include "weather.hpp"
 
+#include "app/radio_bridge.h"
 #include "core/companion.h"
 #include "core/model.h"
 
@@ -245,6 +246,116 @@ static void testPathEndpointsAfterClear() {
   CHECK(!m.feed.empty());
 }
 
+static void testRadioHopRange() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 200;
+  m.center = {40.60, -112.46};
+  std::string me(64, 'c');
+  std::string near(64, '0');
+  near[0] = 'a';
+  near[1] = 'b';
+  near[2] = '1';
+  std::string far(64, '0');
+  far[0] = 'a';
+  far[1] = 'b';
+  far[2] = '9';
+  std::string a(64, '0');
+  a[0] = 'd';
+  a[1] = 'e';
+  a[2] = '1';
+  std::string b(64, '0');
+  b[0] = 'd';
+  b[1] = 'e';
+  b[2] = '2';
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, T - 1000, 1);
+  m.upsertNode(near, "Tooele", "repeater", true, 40.68, -112.42, T - 1000, 0);
+  m.upsertNode(far, "Ogden", "repeater", true, 41.22, -111.97, T - 1000, 0);
+  m.upsertNode(a, "West-A", "repeater", true, 40.65, -112.40, T - 1000, 0);
+  m.upsertNode(b, "West-B", "repeater", true, 40.66, -112.41, T - 1000, 0);
+  st::PacketIn p;
+  p.origin = "radio";
+  p.typeName = "GRP_TXT";
+  p.hash = "near";
+  p.hops = {"ab"};
+  p.observerId = me;
+  p.observerName = "Your radio";
+  m.handlePacket(p);
+  CHECK(m.findKey(near)->heardRadio);
+  CHECK(!m.findKey(far)->heardRadio);
+  CHECK(!m.feed.empty());
+  bool usedFar = false, usedNear = false;
+  for (auto &lg : m.feed[0].legs) {
+    if (lg.name.find("Ogden") != std::string::npos) usedFar = true;
+    if (lg.name.find("Tooele") != std::string::npos) usedNear = true;
+  }
+  CHECK(usedNear);
+  CHECK(!usedFar);
+  st::PacketIn q;
+  q.origin = "radio";
+  q.typeName = "GRP_TXT";
+  q.hash = "amb";
+  q.pubKey = near;
+  q.name = "Tooele";
+  q.hops = {"de"};
+  q.observerId = me;
+  q.observerName = "Your radio";
+  m.handlePacket(q);
+  CHECK(!m.findKey(a)->heardRadio);
+  CHECK(!m.findKey(b)->heardRadio);
+  bool dashed = false;
+  CHECK(!m.feed.empty());
+  for (auto &lg : m.feed[0].legs)
+    if (lg.dash && lg.name.find("de") != std::string::npos) dashed = true;
+  CHECK(dashed);
+  st::Companion radio;
+  st::RContact c;
+  c.key = std::string(64, 'f');
+  c.name = "From the contact list";
+  c.type = 2;
+  c.hasLoc = true;
+  c.lat = 41.22;
+  c.lon = -111.97;
+  c.lastAdvert = T;
+  radio.contacts.push_back(c);
+  st::bridgeContacts(m, radio, true);
+  CHECK(m.findKey(std::string(64, 'f')));
+  CHECK(!m.findKey(std::string(64, 'f'))->heardRadio);
+}
+
+static void testCoreScopeOriginatorOnly() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 80;
+  m.center = {40.60, -112.46};
+  std::string sender(64, 'a');
+  std::string hop(64, 'b');
+  std::string other(64, 'd');
+  m.upsertNode(sender, "Src", "companion", true, 40.61, -112.45, T - 60000, 2);
+  m.upsertNode(hop, "Hop", "repeater", true, 40.62, -112.44, T - 60000, 2);
+  m.upsertNode(other, "Far", "repeater", true, 41.22, -111.97, T - 60000, 2);
+  m.nodeHideAt = T;
+  m.findKey(sender)->last = T;
+  m.findKey(hop)->last = T;
+  m.findKey(other)->last = T;
+  T += 5000;
+  st::PacketIn p;
+  p.origin = "corescope";
+  p.typeName = "GRP_TXT";
+  p.hash = "cs1";
+  p.pubKey = sender;
+  p.hops = {hop.substr(0, 2)};
+  m.handlePacket(p);
+  CHECK(m.findKey(sender)->last == T);
+  CHECK(m.findKey(hop)->last == m.nodeHideAt);
+  CHECK(!m.findKey(hop)->heardRadio);
+  CHECK(m.heardStamp(other, T + 1000) == m.nodeHideAt);
+  m.upsertNode(other, "Far", "repeater", true, 41.22, -111.97, m.heardStamp(other, T + 1000), 2);
+  CHECK(m.findKey(other)->last == m.nodeHideAt);
+}
+
 static void testPortRank() {
   CHECK(seriallink::portRank("/dev/meshtop") < seriallink::portRank("/dev/serial/by-id/usb-Other_device"));
   CHECK(seriallink::portRank("/dev/serial/by-id/usb-Silicon_Labs_CP2102_0001-if00-port0") <
@@ -476,6 +587,11 @@ static void testLivePush(int port) {
   CHECK(live >= 0);
   std::string acc, msg;
   CHECK(wsHandshake(live, port, acc));
+  std::string dbg = httpGet("127.0.0.1", port, "/api/debug");
+  Json dj;
+  CHECK(Json::parse(dbg, dj));
+  CHECK(dj.intv("wsClients", 0) >= 1);
+  CHECK(dj.intv("wsConnects", 0) >= 1);
   long long first = 0, second = 0;
   bool traceMin = false, tracePts = false;
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
@@ -825,6 +941,8 @@ int main() {
   testWeather();
   testClearNodesClock();
   testPathEndpointsAfterClear();
+  testRadioHopRange();
+  testCoreScopeOriginatorOnly();
   testPortRank();
   testFraming();
   testFakeRadio();

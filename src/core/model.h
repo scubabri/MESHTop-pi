@@ -31,7 +31,8 @@ struct Node {
   bool hasLoc = false;
   double lat = 0, lon = 0;
   int64_t last = 0;  // epoch ms, 0 = unknown
-  bool heardRadio = false;
+  bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
+  bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
   bool fromScope = false;
 };
 

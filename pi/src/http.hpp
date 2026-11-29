@@ -1,5 +1,6 @@
 // Small HTTP + WebSocket server for the browser UI. LAN-facing; no TLS (use Tailscale or a password).
 #pragma once
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -34,6 +35,11 @@ class Server {
   void setHandler(Handler h) { handler_ = std::move(h); }
   void onWebsocket(std::function<void(WsSend)> open, std::function<void(const std::string &)> message);
   void broadcast(const std::string &text);
+  struct WsStats {
+    int clients = 0;
+    uint64_t connects = 0, disconnects = 0, droppedFrames = 0;
+  };
+  WsStats wsStats() const;
 
  private:
   int listen_ = -1;

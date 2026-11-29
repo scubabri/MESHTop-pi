@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -41,6 +42,7 @@ struct WsConn {
 // One stalled browser must not freeze the radio loop. Sends are non-blocking;
 // a client that stops reading is dropped once its queue passes this cap.
 static constexpr size_t kWsOutCap = 1536 * 1024;
+static std::atomic<uint64_t> gWsConnects{0}, gWsDisconnects{0}, gWsDropped{0};
 
 struct Server::Shared {
   std::mutex mu;
@@ -130,7 +132,10 @@ static bool sendWs(WsConn &c, uint8_t op, const uint8_t *d, size_t n) {
   std::lock_guard<std::mutex> g(c.mu);
   if (!c.open || c.fd < 0) return false;
   if (c.out.size() - c.outOff + fr.size() > kWsOutCap) {
-    dropWs(c);
+    // Dropping the socket here truncates the first frame. The browser then
+    // never fires onmessage and the badge stays on polling.
+    gWsDropped++;
+    std::fprintf(stderr, "[ws] skipped a %zu byte frame; send queue is full\n", n);
     return false;
   }
   c.out.append(fr);
@@ -265,6 +270,17 @@ void Server::onWebsocket(std::function<void(WsSend)> open, std::function<void(co
   wsMsg_ = std::move(message);
 }
 
+Server::WsStats Server::wsStats() const {
+  WsStats s;
+  s.connects = gWsConnects.load();
+  s.disconnects = gWsDisconnects.load();
+  s.droppedFrames = gWsDropped.load();
+  if (!shared_) return s;
+  std::lock_guard<std::mutex> g(shared_->mu);
+  s.clients = (int)shared_->clients.size();
+  return s;
+}
+
 void Server::broadcast(const std::string &text) {
   if (!shared_) return;
   std::vector<std::shared_ptr<WsConn>> copy;
@@ -374,6 +390,7 @@ void Server::client(int fd) {
     Response deny;
     bool ok = !handler_ || handler_(req, deny);
     if (handler_ && deny.status == 401) {
+      std::fprintf(stderr, "[ws] rejected host=%s origin=%s\n", req.hdr("host").c_str(), req.hdr("origin").c_str());
       sendResp(fd, deny);
       ::close(fd);
       return;
@@ -386,9 +403,12 @@ void Server::client(int fd) {
     }
     std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n\r\n";
     if (!writeAll(fd, resp)) {
+      std::fprintf(stderr, "[ws] handshake write failed host=%s\n", req.hdr("host").c_str());
       ::close(fd);
       return;
     }
+    gWsConnects++;
+    std::fprintf(stderr, "[ws] connect host=%s origin=%s\n", req.hdr("host").c_str(), req.hdr("origin").c_str());
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     auto conn = std::make_shared<WsConn>();
@@ -477,6 +497,8 @@ void Server::client(int fd) {
         nextPing = wallMs() + 10000;
       }
     }
+    std::fprintf(stderr, "[ws] disconnect\n");
+    gWsDisconnects++;
     {
       std::lock_guard<std::mutex> g(conn->mu);
       conn->open = false;

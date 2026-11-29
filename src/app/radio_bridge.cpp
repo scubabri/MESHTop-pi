@@ -33,7 +33,9 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
     int64_t heard = c.lastAdvert;
     if (!plausible(heard) && plausible(c.lastMod)) heard = c.lastMod;
     else if (heard <= 0) heard = c.lastMod;
-    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 1);
+    // The contact list is not an advert the radio just received. Name and position
+    // are useful for resolving a path; they do not make the node radio-heard.
+    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 0);
   }
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in

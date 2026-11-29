@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=18#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=19#map"
 
 
 def find_cdp():
@@ -247,7 +247,11 @@ def main():
         reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
         check(reloaded_nodes and reloaded_nodes["cut"] > 0 and reloaded_nodes["stale"] == 0, f"reload does not restore cleared nodes ({reloaded_nodes})")
 
-        check("lines" in (cdp.ev("document.querySelector('#mapstat') && document.querySelector('#mapstat').textContent") or ""), "map shows the line counter")
+        check("path" in (cdp.ev("document.querySelector('#mapstat') && document.querySelector('#mapstat').textContent") or ""), "map shows the path counter")
+        cdp.ev("var p=document.querySelector('#mappaths'); if (p && p.checked) p.click();")
+        wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) === 0 && streakAnims.length === 0", 4, "path lines off clears the map")
+        check(cdp.ev("Number(document.querySelector('#map').dataset.traces)") == 0, "path lines toggle hides every path")
+        cdp.ev("var p=document.querySelector('#mappaths'); if (p && !p.checked) p.click();")
         cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
         wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
         check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")

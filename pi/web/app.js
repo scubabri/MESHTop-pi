@@ -20,6 +20,7 @@ let connectTimer = null;
 let wsStarted = 0;
 let reconnectDelay = 1000;
 let via = "ws";
+let wsNote = "starting";
 let traceClearAt = 0;
 let nodeClearAt = 0;
 let nodeClearWant = null; // null: follow the server. A number: the clear we asked for, until the server agrees.
@@ -347,7 +348,7 @@ function ensureMap() {
     onAdd: function () {
       const box = L.DomUtil.create("div", "map-clear");
       box.innerHTML = "<button type='button' id='clearTraces' class='clear-traces' title='Hide path lines already on the map'>Clear traces</button>" +
-        "<button type='button' id='clearNodes' class='clear-traces' title='Hide nodes last heard before now. They come back when heard again.'>Clear nodes</button>" +
+        "<button type='button' id='clearNodes' class='clear-traces' title='Hide every node now. A node comes back only when that node itself is heard after this click.'>Clear nodes</button>" +
         "<button type='button' id='showNodes' class='clear-traces' title='Show every node again'>Show all</button>";
       L.DomEvent.disableClickPropagation(box);
       L.DomEvent.on(box, "click", (ev) => {
@@ -766,13 +767,31 @@ window.watchNode = (key, name, mine) => {
   else send({ op: "mention", key, name, on: true });
   toast(mine ? "Saved to My Nodes" : "Watching " + name, name);
 };
+function drawnPaths() {
+  let n = streakAnims.filter((a) => !a.revealed).length;
+  if (layerStreaks) {
+    layerStreaks.eachLayer((g) => {
+      let segs = 0;
+      if (g.eachLayer) g.eachLayer((l) => { if (l instanceof L.Polyline) segs++; });
+      n += segs;
+    });
+  }
+  return n;
+}
+function clearFx() {
+  if (!fxCanvas) return;
+  const ctx = fxCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+}
 function paintMapStat() {
   const stat = document.getElementById("mapstat");
   if (!stat || !S) return;
   const nodesN = nodeMarkers.size + obsMarkers.size;
-  const linesN = (layerStreaks ? layerStreaks.getLayers().length : 0) + streakAnims.filter((a) => !a.revealed).length;
+  const linesN = drawnPaths();
   const seen = S.linesSeen || 0, miss = S.linesUnresolved || 0;
-  stat.textContent = nodesN + " nodes · " + linesN + " lines · " + seen + " pkts · " + miss + " no position";
+  stat.textContent = nodesN + " nodes · " + linesN + (linesN === 1 ? " path · " : " paths · ") + seen + " pkts · " + miss + " no position";
 }
 function traceVisible(r) {
   const geom = r && ((r.legs && r.legs.length >= 2) || (r.pts && r.pts.length >= 2));
@@ -1064,6 +1083,11 @@ function paintFx() {
 function fxFrame() {
   fxRAF = 0;
   const ended = stepAnims(performance.now());
+  if (!streakAnims.length && !streakPulses.length) {
+    clearFx();
+    if (ended) drawStreaks();
+    return;
+  }
   if (map && layoutFx()) paintFx();
   if (ended) drawStreaks();
   if (!fxRAF && (streakAnims.length || streakPulses.length)) fxRAF = requestAnimationFrame(fxFrame);
@@ -1119,9 +1143,10 @@ function drawStreaks() {
   }
   const box = map.getContainer();
   if (box) {
-    box.dataset.traces = String(layerStreaks.getLayers().length + streakAnims.filter((a) => !a.revealed).length);
+    box.dataset.traces = String(drawnPaths());
     box.dataset.anims = String(streakAnims.length);
   }
+  if (!streakAnims.length && !streakPulses.length) clearFx();
   kickFx();
 }
 function dropStream() { if (ws) ws.close(); }
@@ -1665,7 +1690,8 @@ function renderStatus() {
     ["Battery", r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" : "—"],
     ["Listen", S.settings && S.settings.runningListen],
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
-    ["Version", S.v]
+    ["Version", S.v],
+    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")]
   ];
   const w = S.weather || {};
   const wxRows = w.ok ? [["Temperature", w.temp], ["Humidity", w.rh], ["Barometer", w.baro], ["Wind", w.wind], ["Rain today", w.rain], ["Beacon", w.line], ["Status", (w.stale ? "stale — " : "") + (w.status || "")]] :
@@ -1867,27 +1893,39 @@ function connect() {
   catch (e) { link = "reconnecting"; startPoll(); scheduleConnect(); return; }
   ws = sock;
   wsStarted = Date.now();
+  const page = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+  wsNote = "opening " + page;
+  sock.onopen = () => {
+    if (sock !== ws) return;
+    wsNote = "open " + page + ", waiting for a frame";
+    if (S) paintChrome();
+  };
   sock.onmessage = (ev) => {
     if (sock !== ws) return;
     via = "ws";
     lastPush = Date.now();
     reconnectDelay = 1000;
+    wsNote = "live " + page;
     if (link !== "live") {
       link = "live";
       stopPoll();
       paintChrome();
     }
-    try { apply(JSON.parse(ev.data)); } catch (e) {}
+    try { apply(JSON.parse(ev.data)); } catch (e) { wsNote = "live, bad frame"; }
   };
-  sock.onclose = () => {
+  sock.onclose = (ev) => {
     if (sock !== ws) return;
     ws = null;
+    wsNote = "closed " + (ev && ev.code != null ? ev.code : "") + (ev && ev.reason ? " " + ev.reason : "");
     if (link === "live" || link === "connecting") link = "reconnecting";
     if (S) paintChrome();
     startPoll();
     scheduleConnect();
   };
-  sock.onerror = () => { try { sock.close(); } catch (e) {} };
+  sock.onerror = () => {
+    wsNote = "error on " + page;
+    try { sock.close(); } catch (e) {}
+  };
 }
 function scheduleConnect() {
   if (connectTimer) return;
@@ -1912,6 +1950,7 @@ setInterval(() => {
       if (S) paintChrome();
     } else {
       if (ws && ws.readyState === 1 && Date.now() - wsStarted > 8000 && (!lastPush || Date.now() - lastPush > 8000)) {
+        wsNote = "no frame for 8s on " + (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
         try { ws.close(); } catch (e) {}
       }
       startPoll();

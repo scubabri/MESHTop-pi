@@ -699,6 +699,7 @@ static Json buildState() {
   Json o = Json::obj();
   o["t"] = Json::str("state");
   o["v"] = Json::str("3.1.4-pi");
+  o["wsClients"] = Json::integer(server.wsStats().clients);
   o["now"] = Json::integer(wallMs());
   o["conn"] = Json::str(connName());
   o["connMsg"] = Json::str(connMessage());
@@ -1566,6 +1567,14 @@ static bool handleHttp(const http::Request &req, http::Response &resp) {
       return true;
     }
   }
+  if (req.path == "/api/debug") {
+    auto s = server.wsStats();
+    resp.type = "application/json";
+    resp.body = "{\"wsClients\":" + std::to_string(s.clients) + ",\"wsConnects\":" + std::to_string(s.connects) +
+                ",\"wsDisconnects\":" + std::to_string(s.disconnects) + ",\"wsDroppedFrames\":" + std::to_string(s.droppedFrames) +
+                ",\"wsPath\":\"/ws\"}";
+    return true;
+  }
   if (req.path == "/api/state") {
     std::lock_guard<std::mutex> g(pubMu);
     resp.type = "application/json";
@@ -1707,15 +1716,17 @@ int run(const Options &opt) {
   server.setHandler(handleHttp);
   server.onWebsocket(
       [](http::WsSend send) {
-        std::string st, nd, raw;
+        // The live state is small. The full packet log can fill the send queue
+        // and used to close the socket before the browser saw a single frame.
+        std::string live, nd, raw;
         {
           std::lock_guard<std::mutex> g(pubMu);
-          st = pubState;
+          live = pubLive;
           nd = pubNodes;
           raw = pubRaw;
         }
-        send(st);
-        send(nd);
+        send(live);
+        if (!nd.empty()) send(nd);
         if (!raw.empty()) send(raw);
       },
       [](const std::string &msg) {

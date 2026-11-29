@@ -8,6 +8,7 @@
 namespace st {
 
 static const double MAX_HOP_MILES = 800;  // Idaho to the coast still draws; a wrong-continent match does not
+static const double RADIO_RF_MILES = 50.0 / 1.609344;  // ~50 km, one LoRa hop from the radio or the previous hop
 static const int MAX_ROUTES_PER_SEC = 40;
 
 Role parseRole(const std::string &r0) {
@@ -411,6 +412,7 @@ void Model::handlePacket(const PacketIn &p) {
     bool isNew = directoryReady && !findKey(lower(p.pubKey));
     int heard = p.origin == "radio" ? 1 : p.origin == "corescope" ? 2 : 0;
     Node *n = upsertNode(p.pubKey, p.name, "", p.hasLoc, p.lat, p.lon, now, heard);
+    if (n && p.origin == "radio") n->radioAdvert = true;
     if (isNew && n && cfg.alertNewNodes && n->hasLoc) {
       double d = milesBetween(center, {n->lat, n->lon});
       if (d <= cfg.radiusMi) {
@@ -488,6 +490,7 @@ void Model::handlePacket(const PacketIn &p) {
     bool haveSender = false;
     std::string senderName = !p.name.empty() ? p.name : p.sender;
     if (!senderKey.empty()) {
+      // Full public key from the packet, not a 1-byte path hash.
       noteHeardNow(senderKey);
       if (p.hasLoc && validLL(p.lat, p.lon)) {
         senderAt = {p.lat, p.lon};
@@ -500,7 +503,6 @@ void Model::handlePacket(const PacketIn &p) {
     } else if (Node *s = findByName(!p.sender.empty() ? p.sender : p.name); s && s->hasLoc) {
       senderAt = {s->lat, s->lon};
       haveSender = true;
-      noteHeardNow(s->key.str());
       if (senderName.empty()) senderName = s->name.str();
     }
     struct H {
@@ -509,23 +511,36 @@ void Model::handlePacket(const PacketIn &p) {
       std::string key, name;
     };
     std::vector<H> hs(p.hops.size());
-    for (size_t i = 0; i < p.hops.size(); i++) {
-      const LatLon *prev = haveSender ? &senderAt : nullptr;
-      if (i) {
-        for (int j = (int)i - 1; j >= 0; --j)
-          if (hs[j].ok) {
-            prev = &hs[j].ll;
-            break;
-          }
+    // The last hash was repeated to this radio. Walk outward from the radio.
+    // A 1-byte prefix matches many nodes; only a single node inside RF range counts.
+    LatLon anchor = radioAt;
+    bool anchorOk = haveRadio;
+    auto within = [&](const std::string &prefix, LatLon at) {
+      std::vector<Node *> hit, direct;
+      std::string pfx = lower(prefix);
+      for (auto &n : nodes) {
+        if (!n.hasLoc || !startsWith(n.key, pfx)) continue;
+        if (milesBetween(at, {n.lat, n.lon}) > RADIO_RF_MILES) continue;
+        hit.push_back(&n);
+        if (n.radioAdvert) direct.push_back(&n);
       }
-      const LatLon *next = haveRadio ? &radioAt : nullptr;
-      Node *n = nodeOnPath(p.hops[i], prev, next);
-      if (!n) continue;
+      if (!direct.empty()) return direct;
+      return hit;
+    };
+    for (int i = (int)p.hops.size() - 1; i >= 0; --i) {
+      if (!anchorOk) continue;
+      auto hit = within(p.hops[i], anchor);
+      if (hit.size() != 1) {
+        anchorOk = false;
+        continue;
+      }
+      Node *n = hit[0];
       hs[i].ok = true;
       hs[i].ll = {n->lat, n->lon};
       hs[i].key = n->key.str();
       hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
       noteHeardNow(hs[i].key);
+      anchor = hs[i].ll;
     }
     struct Stop {
       bool known;
@@ -576,32 +591,28 @@ void Model::handlePacket(const PacketIn &p) {
       if (!n) n = nodeByPrefix(p.hops[i], &here);
       if (!n || !n->hasLoc) continue;
       hopPts[i] = {true, {n->lat, n->lon}, n->key};
-      noteHeardNow(n->key.str());
       here = hopPts[i].ll;
     }
     if (!senderKey.empty()) {
-      noteHeardNow(senderKey);
       if (p.hasLoc && validLL(p.lat, p.lon)) push({p.lat, p.lon}, senderKey, false);
       else if (Node *s = findKey(senderKey); s && s->hasLoc) push({s->lat, s->lon}, senderKey, false);
     } else {
       std::string who = !p.sender.empty() ? p.sender : p.name;
-      if (Node *s = findByName(who); s && s->hasLoc) {
-        noteHeardNow(s->key.str());
-        push({s->lat, s->lon}, s->key, false);
-      }
+      if (Node *s = findByName(who); s && s->hasLoc) push({s->lat, s->lon}, s->key, false);
     }
     for (auto &h : hopPts)
       if (h.ok) push(h.ll, h.key, false);
     LatLon end;
     if (placeOf(oid, end)) push(end, oid, false);
-    noteHeardNow(oid);
   }
 
-  // The sender, each resolved hop, and this radio were heard at the Pi's clock
-  // just now. Contact-list timestamps must not do this; only a packet we received.
-  if (now > 0) {
-    int hf = p.origin == "radio" ? 1 : p.origin == "corescope" ? 2 : 0;
-    for (auto &k : heardNow) upsertNode(k, "", "", false, 0, 0, now, hf);
+  // A hop prefix is not the node that sent the packet. CoreScope directory times
+  // are handled separately and cannot pass Clear nodes. Only the originator, or
+  // a radio hop resolved to exactly one node in range, is heard at this clock.
+  if (now > 0 && p.origin == "radio") {
+    for (auto &k : heardNow) upsertNode(k, "", "", false, 0, 0, now, 1);
+  } else if (now > 0 && p.origin == "corescope" && !senderKey.empty()) {
+    upsertNode(senderKey, "", "", false, 0, 0, now, 2);
   }
 
   if (!myKeys.empty()) {
