@@ -26,6 +26,16 @@ struct PiCfg {
   std::string radioAddr;         // last BLE radio, AA:BB:CC:DD:EE:FF
   std::vector<std::pair<std::string, std::string>> myNodes, mentions;
   uint8_t groupMask = 0x1F;
+  bool wxOn = false;
+  std::string wxSource = "http";
+  std::string wxLocation;
+  std::string wxMqtt;
+  std::string wxDb;
+  std::string wxCall = "KA7KDX";
+  std::string wxTemplate = "{call} WX {temp} {rh} {baro} {wind} R{rain}";
+  std::string wxUnits = "us";
+  std::string wxChannel = "#weather";
+  int wxEvery = 15;
 };
 
 void setDir(const std::string &dir);

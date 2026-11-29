@@ -9,6 +9,7 @@
 #include "serial_link.hpp"
 #include "store.hpp"
 #include "util.hpp"
+#include "weather.hpp"
 
 #include "app/demo.h"
 #include "app/platform.h"
@@ -238,6 +239,16 @@ static Json settingsJson() {
     if (!listed) ports.push(Json::str(cfg.serialDevice));
   }
   o["serialPorts"] = std::move(ports);
+  o["wxOn"] = Json::boolean(cfg.wxOn);
+  o["wxSource"] = Json::str(cfg.wxSource);
+  o["wxLocation"] = Json::str(cfg.wxLocation);
+  o["wxMqtt"] = Json::str(cfg.wxMqtt);
+  o["wxDb"] = Json::str(cfg.wxDb);
+  o["wxCall"] = Json::str(cfg.wxCall);
+  o["wxTemplate"] = Json::str(cfg.wxTemplate);
+  o["wxUnits"] = Json::str(cfg.wxUnits);
+  o["wxChannel"] = Json::str(cfg.wxChannel);
+  o["wxEvery"] = Json::integer(cfg.wxEvery);
   o["radioAddr"] = Json::str(cfg.radioAddr);
   o["runningListen"] = Json::str(runningHost + ":" + std::to_string(runningPort));
   return o;
@@ -692,6 +703,7 @@ static Json buildState() {
   o["pktClearAt"] = Json::integer(cfg.pktClearAt);
   o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   o["pktSeq"] = Json::integer(model.pktSeq);
+  o["weather"] = weather::statusJson(wallMs());
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
@@ -1010,6 +1022,50 @@ static bool hexTo16(const std::string &hex, uint8_t out[16]) {
   return true;
 }
 
+static void pushWeatherCfg() {
+  weather::Cfg c;
+  c.on = cfg.wxOn;
+  c.source = cfg.wxSource;
+  c.location = cfg.wxLocation;
+  c.mqtt = cfg.wxMqtt;
+  c.db = cfg.wxDb;
+  c.callsign = cfg.wxCall;
+  c.templ = cfg.wxTemplate;
+  c.units = cfg.wxUnits == "metric" ? "metric" : "us";
+  c.channel = cfg.wxChannel;
+  c.everyMin = cfg.wxEvery < 5 ? 5 : cfg.wxEvery;
+  weather::setCfg(c);
+}
+
+static std::string wxChannelName(std::string name) {
+  for (char &ch : name)
+    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+  if (name.empty()) name = "#weather";
+  if (name[0] != '#') name = "#" + name;
+  return name;
+}
+
+static void wxPump(int64_t now) {
+  weather::tick(now);
+  std::string channel, line;
+  if (!weather::takeSend(now, channel, line)) return;
+  if (radio.state != st::R_READY && radio.state != st::R_SYNCING) {
+    weather::noteResult(false, "radio not connected");
+    return;
+  }
+  std::string want = wxChannelName(channel);
+  int idx = -1;
+  for (auto &ch : radio.channels)
+    if (wxChannelName(ch.name) == want) idx = ch.idx;
+  if (idx < 0) {
+    if (!radio.addHashtagChannel(want)) weather::noteResult(false, "couldn't join " + want);
+    else weather::noteResult(false, "joining " + want);
+    return;
+  }
+  if (!radio.sendText("c:" + std::to_string(idx), line)) weather::noteResult(false, "couldn't send the beacon");
+  else weather::noteResult(true, "sent");
+}
+
 static void handleCmd(const Json &j) {
   std::string op = j.strv("op");
   if (op == "source") {
@@ -1066,6 +1122,22 @@ static void handleCmd(const Json &j) {
       std::lock_guard<std::mutex> g(sessMu);
       sessions.clear();
     }
+    boolean("wxOn", cfg.wxOn);
+    str("wxSource", cfg.wxSource);
+    str("wxLocation", cfg.wxLocation);
+    str("wxMqtt", cfg.wxMqtt);
+    str("wxDb", cfg.wxDb);
+    str("wxCall", cfg.wxCall);
+    str("wxTemplate", cfg.wxTemplate);
+    str("wxUnits", cfg.wxUnits);
+    str("wxChannel", cfg.wxChannel);
+    if (p.find("wxEvery")) {
+      int every = p.intv("wxEvery", cfg.wxEvery);
+      cfg.wxEvery = every < 5 ? 5 : every;
+    }
+    if (cfg.wxSource != "file" && cfg.wxSource != "mqtt" && cfg.wxSource != "sqlite") cfg.wxSource = "http";
+    if (cfg.wxUnits != "metric") cfg.wxUnits = "us";
+    pushWeatherCfg();
     if (p.find("source")) {
       std::string mode = p.strv("source");
       cfg.s.useCoreScope = mode != "radio";
@@ -1121,6 +1193,14 @@ static void handleCmd(const Json &j) {
   }
   if (op == "testalert") {
     model.testAlert();
+    return;
+  }
+  if (op == "wxNow") {
+    pushWeatherCfg();
+    weather::requestSend();
+    weather::tick(wallMs());
+    wxPump(wallMs());
+    toast(true, "Weather beacon checked");
     return;
   }
   if (op == "pin") {
@@ -1248,11 +1328,21 @@ static void handleCmd(const Json &j) {
   }
   if (op == "clearNodes") {
     cfg.nodeClearAt = wallMs();
+    model.nodeHideAt = cfg.nodeClearAt;
+    // Anything dated after the clear is a clock we don't trust (or a hear in this
+    // same instant). Pin it to the cutoff so the marker leaves and stays gone.
+    for (auto &n : model.nodes)
+      if (n.last > cfg.nodeClearAt) n.last = cfg.nodeClearAt;
+    for (auto &o : model.observers)
+      if (o.last > cfg.nodeClearAt) o.last = cfg.nodeClearAt;
+    nodeRev++;
     saveAll();
     return;
   }
   if (op == "showNodes") {
     cfg.nodeClearAt = 0;
+    model.nodeHideAt = 0;
+    nodeRev++;
     saveAll();
     return;
   }
@@ -1353,7 +1443,8 @@ static void takeCoreEvents() {
     } else if (e.type == corescope::EV_NODES || e.type == corescope::EV_SEARCH) {
       if (!model.cfg.useCoreScope) continue;
       for (auto &node : e.nodes)
-        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, node.last, 2);
+        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon,
+                         model.heardStamp(node.key.str(), node.last), 2);
       nodeRev++;
     } else if (e.type == corescope::EV_DIR_DONE) {
       if (model.cfg.useCoreScope) {
@@ -1547,6 +1638,7 @@ int run(const Options &opt) {
   radio = st::Companion();
   model.pktLogOn = true;
   model.nowMs = [] { return wallMs(); };
+  model.nodeHideAt = cfg.nodeClearAt;
   model.onSaveLists = [] { saveAll(); };
   model.onAlert = [](const st::Alert &a) { toast(a.kind != st::A_SILENT, a.title); };
   radio.nowMs = [] { return wallMs(); };
@@ -1580,6 +1672,7 @@ int run(const Options &opt) {
     if (model.cfg.radioOn && !model.cfg.demo) st::bridgeHeard(model, radio, h);
   };
   applyAll(true);
+  pushWeatherCfg();
   loadPacks();
   if (model.cfg.demo) refreshCards();
   corescope::start();
@@ -1686,6 +1779,7 @@ int run(const Options &opt) {
       corescope::requestChannels();
       nextCh = now + 120000;
     }
+    wxPump(now);
     if (ranCmd || now >= nextPub) {
       publish(false);
       nextPub = wallMs() + 400;

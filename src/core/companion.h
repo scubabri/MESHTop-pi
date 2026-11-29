@@ -24,7 +24,8 @@ struct RContact {
   uint8_t type = 0;
   uint8_t flags = 0;  // bit0 favourite
   int pathLen = -1;   // -1 = no known route yet (messages flood)
-  int64_t lastAdvert = 0;
+  int64_t lastAdvert = 0;  // ms; 0 = the radio did not say
+  int64_t lastMod = 0;     // ms; contact-record time, used when last_advert is missing or absurd
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::vector<uint8_t, ExtAlloc<uint8_t>> raw;  // the contact frame as the radio sent it (needed to update flags)

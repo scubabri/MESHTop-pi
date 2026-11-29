@@ -22,6 +22,7 @@ let reconnectDelay = 1000;
 let via = "ws";
 let traceClearAt = 0;
 let nodeClearAt = 0;
+let nodeClearWant = null; // null: follow the server. A number: the clear we asked for, until the server agrees.
 let feedOpen = false;
 try { feedOpen = localStorage.getItem("meshtop-feed-open") === "1"; } catch (e) {}
 let rawLog = [];
@@ -85,9 +86,17 @@ function apply(msg) {
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
-  if (S.nodeClearAt != null && Number(S.nodeClearAt) !== nodeClearAt) {
-    nodeClearAt = Number(S.nodeClearAt) || 0;
-    if (mapReady) drawNodes();
+  if (S.nodeClearAt != null) {
+    const n = Number(S.nodeClearAt) || 0;
+    const prev = nodeClearAt;
+    if (nodeClearWant == null) nodeClearAt = n;
+    else if (nodeClearWant === 0) {
+      if (n === 0) { nodeClearAt = 0; nodeClearWant = null; }
+    } else if (n >= nodeClearWant) {
+      nodeClearAt = n;
+      nodeClearWant = null;
+    } else nodeClearAt = nodeClearWant; // snapshot from before the click
+    if (nodeClearAt !== prev && mapReady) drawNodes();
   }
   if (Number(S.pktClearAt) > rawClearAt) {
     rawClearAt = Number(S.pktClearAt);
@@ -135,6 +144,12 @@ function paintChrome() {
   $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
   const ppm = $("#ppm");
   ppm.textContent = (S.ppm || 0) + " pkt/min · " + (S.nodesKnown || 0) + " nodes";
+  const wx = document.getElementById("wx");
+  if (wx) {
+    const w = S.weather || {};
+    wx.textContent = w.ok ? (w.temp || "") + "  " + (w.rh || "") + "  " + (w.wind || "") : (w.on ? (w.status || "weather") : "");
+    wx.title = w.line || w.status || "";
+  }
   ppm.dataset.now = String(S.now || 0);
   noteClock(S.clock);
 }
@@ -345,12 +360,14 @@ function ensureMap() {
           drawStreaks();
           send({ op: "clearTraces" });
         } else if (id === "clearNodes") {
+          nodeClearWant = now;
           nodeClearAt = now;
           if (S) S.nodeClearAt = nodeClearAt;
           drawNodes();
           paintMapStat();
           send({ op: "clearNodes" });
         } else if (id === "showNodes") {
+          nodeClearWant = 0;
           nodeClearAt = 0;
           if (S) S.nodeClearAt = 0;
           drawNodes();
@@ -606,9 +623,16 @@ function pathAllowed(r) {
   return true;
 }
 function nodeFresh(last) {
-  const cut = Math.max(nodeClearAt || 0, S && Number(S.nodeClearAt) || 0);
+  let cut = nodeClearAt || 0;
+  if (nodeClearWant == null && S && S.nodeClearAt != null) cut = Math.max(cut, Number(S.nodeClearAt) || 0);
   if (!cut) return true;
-  return Number(last) > cut;
+  let t = Number(last) || 0;
+  if (t > 0 && t < 1e11) t *= 1000; // a device clock left in seconds
+  if (!t) return false;
+  const now = (S && Number(S.now)) || 0;
+  // More than half a minute ahead of the Pi is a radio clock, not a new advert.
+  if (now && t > now + 30000) return false;
+  return t > cut;
 }
 function applyMapFilter() {
   saveMapFilter();
@@ -888,7 +912,9 @@ function startRouteAnim(r, key) {
 function noteTraces() {
   const slice = ((S && S.feed) || []).slice(0, 160);
   if (!tracePrimed) {
-    for (const r of slice) if (traceVisible(r) && pathAllowed(r)) seenTraces.add(traceKey(r));
+    const visible = slice.filter((r) => traceVisible(r) && pathAllowed(r));
+    if (!visible.length) return; // the feed hasn't arrived; don't replay it when it does
+    for (const r of visible) seenTraces.add(traceKey(r));
     tracePrimed = true;
     return;
   }
@@ -1638,13 +1664,21 @@ function renderStatus() {
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
     ["Version", S.v]
   ];
+  const w = S.weather || {};
+  const wxRows = w.ok ? [["Temperature", w.temp], ["Humidity", w.rh], ["Barometer", w.baro], ["Wind", w.wind], ["Rain today", w.rain], ["Beacon", w.line], ["Status", (w.stale ? "stale — " : "") + (w.status || "")]] :
+    [["Status", w.status || "off"]];
   $("#view").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
     rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl></div>" +
+    "<h2>Weather</h2><div class='card'><dl>" +
+    wxRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
+    "</dl><p><button class='btn' id='wxnow2'>Send now</button></p></div>" +
     "<p><button class='btn' id='test'>Test alert</button></p></div>";
   $("#test").onclick = () => {
     send({ op: "testalert" });
     toast("Test alert", "If the stream is up, the server confirms it here too.");
   };
+  const wx2 = document.getElementById("wxnow2");
+  if (wx2) wx2.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
 }
 
 function field(name, label, value, type) {
@@ -1691,7 +1725,22 @@ function renderSettings() {
     "<label class='row'><input type='checkbox' name='showControl'" + (s.showControl ? " checked" : "") + "> Show control packets</label>" +
     field("quietMin", "Quiet after (minutes)", s.quietMin, "number") +
     field("silentHours", "Silent after (hours)", s.silentHours, "number") +
-    "<div class='row'><button type='submit'>Save</button><button type='button' id='forget' class='btn'>Forget Bluetooth radio</button></div>" +
+    "<h3>Weather beacon</h3>" +
+    "<label class='row'><input type='checkbox' name='wxOn'" + (s.wxOn ? " checked" : "") + "> Send a weather line on the radio</label>" +
+    "<label>Source<select name='wxSource'>" +
+    ["http", "file", "mqtt", "sqlite"].map((m) => "<option value='" + m + "'" + (s.wxSource === m ? " selected" : "") + ">" +
+      (m === "http" ? "weewx HTTP JSON" : m === "file" ? "JSON file" : m === "mqtt" ? "MQTT topic" : "weewx SQLite archive") + "</option>").join("") +
+    "</select></label>" +
+    field("wxLocation", "HTTP URL or JSON file", s.wxLocation) +
+    field("wxMqtt", "MQTT URL (mqtt://host:1883/topic)", s.wxMqtt) +
+    field("wxDb", "weewx archive.sdb", s.wxDb) +
+    field("wxCall", "Callsign", s.wxCall || "KA7KDX") +
+    field("wxTemplate", "Line template", s.wxTemplate || "{call} WX {temp} {rh} {baro} {wind} R{rain}") +
+    "<label>Units<select name='wxUnits'><option value='us'" + (s.wxUnits !== "metric" ? " selected" : "") + ">US (F, inHg, mph, in)</option><option value='metric'" +
+    (s.wxUnits === "metric" ? " selected" : "") + ">Metric (C, hPa, km/h, mm)</option></select></label>" +
+    field("wxChannel", "Channel", s.wxChannel || "#weather") +
+    field("wxEvery", "Every (minutes, min 5)", s.wxEvery || 15, "number") +
+    "<div class='row'><button type='submit'>Save</button><button type='button' id='forget' class='btn'>Forget Bluetooth radio</button><button type='button' id='wxnow' class='btn'>Send weather now</button></div>" +
     "<p class='small'>Nothing from your radio is sent to CoreScope. Radio only never contacts it. The page listens on your LAN" +
     (s.runningListen ? " (" + esc(s.runningListen) + ")" : "") + ". Set a password if other people share the network.</p></form>" +
     "<h2 style='margin-top:18px'>Radio</h2><p class='muted'>The companion on USB or Bluetooth. Same commands the MeshCore phone app sends. Nothing here is forwarded to CoreScope.</p>" +
@@ -1726,6 +1775,16 @@ function renderSettings() {
       alertMyNodes: bool("alertMyNodes"),
       alertNewNodes: bool("alertNewNodes"),
       showControl: bool("showControl"),
+      wxOn: bool("wxOn"),
+      wxSource: fd.get("wxSource"),
+      wxLocation: fd.get("wxLocation"),
+      wxMqtt: fd.get("wxMqtt"),
+      wxDb: fd.get("wxDb"),
+      wxCall: fd.get("wxCall"),
+      wxTemplate: fd.get("wxTemplate"),
+      wxUnits: fd.get("wxUnits"),
+      wxChannel: fd.get("wxChannel"),
+      wxEvery: Number(fd.get("wxEvery")),
       quietMin: Number(fd.get("quietMin")),
       silentHours: Number(fd.get("silentHours")),
       clearPassword: bool("clearPassword")
@@ -1739,6 +1798,8 @@ function renderSettings() {
     toast("Saving settings", "");
   };
   $("#forget").onclick = () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); };
+  const wxnow = document.getElementById("wxnow");
+  if (wxnow) wxnow.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
   wireRadioDesk();
 }
 

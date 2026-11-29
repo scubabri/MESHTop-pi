@@ -26,7 +26,14 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
   contactsSig = sig;
   for (auto &c : r.contacts) {
     if (c.key.empty()) continue;
-    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, c.lastAdvert, 1);
+    // last_advert / lastmod are the radio's clock (seconds since its RTC). That clock is
+    // often unset or running fast, which used to leave the node newer than Clear nodes.
+    int64_t now = m.nowMs ? m.nowMs() : 0;
+    auto plausible = [&](int64_t t) { return t > 0 && (now <= 0 || t <= now + 120000); };
+    int64_t heard = c.lastAdvert;
+    if (!plausible(heard) && plausible(c.lastMod)) heard = c.lastMod;
+    else if (heard <= 0) heard = c.lastMod;
+    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 1);
   }
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in
@@ -122,6 +129,7 @@ void clearForSourceSwitch(Model &m) {
   m.myCards.clear();
   m.directoryReady = false;
   m.resetLive();
+  m.forgetHeardStamps();
   contactsSig = 0;
 }
 

@@ -16,7 +16,7 @@ if ! command -v apt-get >/dev/null 2>&1; then
 fi
 
 apt-get update
-apt-get install -y g++ make pkg-config libssl-dev libdbus-1-dev zlib1g-dev ca-certificates
+apt-get install -y g++ make pkg-config libssl-dev libdbus-1-dev zlib1g-dev libsqlite3-dev ca-certificates
 # Bluetooth is optional. USB serial does not need BlueZ. A missing package must not abort the install.
 if ! apt-get install -y bluez; then
   echo "bluez was not installed. USB serial still works. Bluetooth pairing will not."

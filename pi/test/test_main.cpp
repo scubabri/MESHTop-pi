@@ -5,11 +5,16 @@
 #include "privacy_gate.hpp"
 #include "serial_framing.hpp"
 #include "serial_link.hpp"
+#include "weather.hpp"
 
 #include "core/companion.h"
 #include "core/model.h"
 
 #include <pty.h>
+
+#ifdef MESHTOP_HAVE_SQLITE
+#include <sqlite3.h>
+#endif
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -119,6 +124,84 @@ static void testJson() {
   Json back;
   CHECK(Json::parse(j.dump(), back));
   CHECK(back.strv("b") == "x\n");
+}
+
+static void testWeather() {
+  const char *js =
+      "{\"dateTime\":1700000000,\"usUnits\":1,\"outTemp\":42.2,\"outHumidity\":31,"
+      "\"barometer\":29.984,\"windDir\":270,\"windSpeed\":5.2,\"windGust\":9.4,\"dayRain\":0}";
+  CHECK(weather::parseObservation(js, 1700000000000LL));
+  weather::Cfg c;
+  c.on = true;
+  c.callsign = "KA7KDX";
+  c.units = "us";
+  c.templ = "{call} WX {temp} {rh} {baro} {wind} R{rain}";
+  weather::setCfg(c);
+  std::string line = weather::formatLine();
+  CHECK(line == "KA7KDX WX 42F 31% 29.98in W 5g9mph R0.00in");
+  CHECK(weather::observationFresh(1700000000000LL + 5 * 60 * 1000));
+  CHECK(!weather::observationFresh(1700000000000LL + 11 * 60 * 1000));
+  std::string ch, out;
+  CHECK(!weather::takeSend(1700000000000LL + 11 * 60 * 1000, ch, out));
+#ifdef MESHTOP_HAVE_SQLITE
+  const char *dbp = "/tmp/meshtop-wx-test.sdb";
+  std::remove(dbp);
+  sqlite3 *db = nullptr;
+  CHECK(sqlite3_open(dbp, &db) == SQLITE_OK);
+  const char *ddl =
+      "CREATE TABLE archive (dateTime INTEGER, usUnits INTEGER, outTemp REAL, outHumidity REAL, "
+      "barometer REAL, windDir REAL, windSpeed REAL, windGust REAL, rain REAL);"
+      "INSERT INTO archive VALUES (1700000000, 1, 42.2, 31, 29.984, 270, 5.2, 9.4, 0);";
+  char *sqlErr = nullptr;
+  CHECK(sqlite3_exec(db, ddl, nullptr, nullptr, &sqlErr) == SQLITE_OK);
+  if (sqlErr) sqlite3_free(sqlErr);
+  sqlite3_close(db);
+  weather::Cfg dbc;
+  dbc.on = true;
+  dbc.source = "sqlite";
+  dbc.db = dbp;
+  dbc.callsign = "KA7KDX";
+  dbc.units = "us";
+  dbc.templ = "{call} WX {temp} {rh} {baro} {wind} R{rain}";
+  weather::setCfg(dbc);
+  weather::tick(1700000000000LL + 5 * 60 * 1000);
+  CHECK(weather::formatLine() == "KA7KDX WX 42F 31% 29.98in W 5g9mph R0.00in");
+  std::remove(dbp);
+#endif
+}
+
+static void testClearNodesClock() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  std::string key(64, 'a');
+  int64_t future = T + 10 * 60 * 1000;  // radio clock 10 minutes fast
+  int64_t stamp = m.heardStamp(key, future);
+  CHECK(stamp == T);
+  CHECK(m.heardStamp(key, future) == stamp);
+  T += 60000;  // a later contact sync must not call the same advert "heard now"
+  CHECK(m.heardStamp(key, future) == stamp);
+  m.upsertNode(key, "Ridge", "repeater", true, 40.6, -112.46, stamp, 1);
+  CHECK(m.findKey(key) && m.findKey(key)->last == stamp);
+  m.nodeHideAt = T;
+  int64_t pinned = m.heardStamp(key, future + 60000);  // a newer advert, clock still fast
+  CHECK(pinned == m.nodeHideAt);
+  m.upsertNode(key, "Ridge", "repeater", true, 40.6, -112.46, pinned, 1);
+  CHECK(m.findKey(key)->last <= m.nodeHideAt);
+  // Unix seconds from a contact frame, and a missing timestamp.
+  std::string key2(64, 'b');
+  int64_t sec = m.heardStamp(key2, 1700000000LL);
+  CHECK(sec == 1700000000LL * 1000);
+  CHECK(m.heardStamp(key2, 0) == 0);
+  m.upsertNode(key2, "Mill", "room", true, 40.5, -112.4, sec, 1);
+  m.upsertNode(key2, "Mill", "room", true, 40.5, -112.4, 0, 1);  // no timestamp must not wipe a real one
+  CHECK(m.findKey(key2)->last == sec);
+  CHECK(sec < m.nodeHideAt);
+  // A real hear after the clear (server clock) brings the node back.
+  T += 5000;
+  m.upsertNode(key, "Ridge", "repeater", true, 40.6, -112.46, T, 1);
+  CHECK(m.findKey(key)->last == T);
+  CHECK(m.findKey(key)->last > m.nodeHideAt);
 }
 
 static void testPortRank() {
@@ -661,6 +744,8 @@ static void testDemoHttp() {
 int main() {
   testPathLines();
   testJson();
+  testWeather();
+  testClearNodesClock();
   testPortRank();
   testFraming();
   testFakeRadio();

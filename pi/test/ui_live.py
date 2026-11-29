@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8794
-URL = f"http://127.0.0.1:{PORT}/?ui=16#map"
+URL = f"http://127.0.0.1:{PORT}/?ui=17#map"
 
 
 def find_cdp():
@@ -233,6 +233,19 @@ def main():
         back = cdp.ev("(() => { var cut = Number(S && S.traceClearAt); var old = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts <= cut).length; return {cut: cut, old: old, drawn: Number(document.querySelector('#map').dataset.traces || 0)}; })()")
         check(back and back["cut"] > 0 and back["old"] == 0 and back["drawn"] >= 1,
               f"reload does not restore lines from before the clear ({back})")
+
+        before_nodes = cdp.ev("Number(document.querySelector('#map').dataset.nodes)")
+        cdp.ev("document.querySelector('#clearNodes').click()")
+        cleared = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {now: Number(document.querySelector('#map').dataset.nodes), cut: cut, stale: stale}; })()")
+        check(isinstance(before_nodes, int) and before_nodes > 0 and cleared and cleared["cut"] > 0 and cleared["stale"] == 0 and cleared["now"] < before_nodes,
+              f"clear nodes hides markers heard before the click ({before_nodes} -> {cleared})")
+        time.sleep(1.3)
+        held_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale, shown: nodeMarkers.size}; })()")
+        check(held_nodes and held_nodes["cut"] > 0 and held_nodes["stale"] == 0, f"pushes do not restore cleared nodes ({held_nodes})")
+        cdp.call("Page.reload", ignoreCache=True)
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && nodes.length > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 8, "reload keeps the node clear")
+        reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
+        check(reloaded_nodes and reloaded_nodes["cut"] > 0 and reloaded_nodes["stale"] == 0, f"reload does not restore cleared nodes ({reloaded_nodes})")
 
         check("lines" in (cdp.ev("document.querySelector('#mapstat') && document.querySelector('#mapstat').textContent") or ""), "map shows the line counter")
         cdp.ev("document.querySelector('nav button[data-s=packets]').click()")

@@ -45,6 +45,7 @@ header {
 .src { color: var(--muted); font-size: 13px; }
 .grow { flex: 1; }
 .stat, .clock { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
+#wx { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .clock { color: var(--text); font-family: "DejaVu Sans Mono", ui-monospace, monospace; }
 nav {
   background: #101820;

@@ -72,6 +72,16 @@ bool save(const PiCfg &c) {
   putStr(o, "serialDevice", c.serialDevice);
   putStr(o, "radioAddr", c.radioAddr);
   putInt(o, "groupMask", c.groupMask);
+  putBool(o, "wxOn", c.wxOn);
+  putStr(o, "wxSource", c.wxSource);
+  putStr(o, "wxLocation", c.wxLocation);
+  putStr(o, "wxMqtt", c.wxMqtt);
+  putStr(o, "wxDb", c.wxDb);
+  putStr(o, "wxCall", c.wxCall);
+  putStr(o, "wxTemplate", c.wxTemplate);
+  putStr(o, "wxUnits", c.wxUnits);
+  putStr(o, "wxChannel", c.wxChannel);
+  putInt(o, "wxEvery", c.wxEvery);
   Json nodes = Json::arr();
   for (auto &n : c.myNodes) {
     Json e = Json::obj();
@@ -162,6 +172,19 @@ bool load(PiCfg &c) {
   if (j.find("serialDevice")) c.serialDevice = j.strv("serialDevice");
   if (j.find("radioAddr")) c.radioAddr = j.strv("radioAddr");
   if (j.find("groupMask")) c.groupMask = (uint8_t)j.intv("groupMask", c.groupMask);
+  if (j.find("wxOn")) c.wxOn = j.boolv("wxOn", c.wxOn);
+  if (j.find("wxSource")) c.wxSource = j.strv("wxSource", c.wxSource);
+  if (j.find("wxLocation")) c.wxLocation = j.strv("wxLocation");
+  if (j.find("wxMqtt")) c.wxMqtt = j.strv("wxMqtt");
+  if (j.find("wxDb")) c.wxDb = j.strv("wxDb");
+  if (j.find("wxCall")) c.wxCall = j.strv("wxCall", c.wxCall);
+  if (j.find("wxTemplate")) c.wxTemplate = j.strv("wxTemplate", c.wxTemplate);
+  if (j.find("wxUnits")) c.wxUnits = j.strv("wxUnits", c.wxUnits);
+  if (j.find("wxChannel")) c.wxChannel = j.strv("wxChannel", c.wxChannel);
+  if (j.find("wxEvery")) {
+    int every = j.intv("wxEvery", c.wxEvery);
+    c.wxEvery = every < 5 ? 5 : every;
+  }
   c.myNodes.clear();
   c.mentions.clear();
   pairs(j, "myNodes", c.myNodes);

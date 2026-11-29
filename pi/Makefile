@@ -4,15 +4,20 @@ CXX ?= g++
 BUILD := build
 PKG_CFLAGS := $(shell pkg-config --cflags openssl dbus-1 2>/dev/null)
 PKG_LIBS := $(shell pkg-config --libs openssl dbus-1 2>/dev/null)
+SQL_CFLAGS := $(shell pkg-config --cflags sqlite3 2>/dev/null)
+SQL_LIBS := $(shell pkg-config --libs sqlite3 2>/dev/null)
 CXXFLAGS := -std=gnu++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-	-DMESHTOP_HAVE_DBUS=1 -I$(ROOT)/src -Isrc $(PKG_CFLAGS)
-LIBS := $(PKG_LIBS) -lz -lutil -pthread
+	-DMESHTOP_HAVE_DBUS=1 -I$(ROOT)/src -Isrc $(PKG_CFLAGS) $(SQL_CFLAGS)
+LIBS := $(PKG_LIBS) $(SQL_LIBS) -lz -lutil -pthread
+ifneq ($(SQL_LIBS),)
+CXXFLAGS += -DMESHTOP_HAVE_SQLITE=1
+endif
 LDFLAGS := -Wl,--no-as-needed
 
 CORE := $(ROOT)/src/core/model.cpp $(ROOT)/src/core/companion.cpp $(ROOT)/src/app/demo.cpp \
 	$(ROOT)/src/app/radio_bridge.cpp $(ROOT)/sim/extmem_host.cpp
 PI := src/json.cpp src/store.cpp src/fake_radio.cpp src/pmtiles.cpp src/corescope.cpp \
-	src/serial_link.cpp src/ble_link.cpp src/http.cpp src/app.cpp
+	src/serial_link.cpp src/ble_link.cpp src/http.cpp src/weather.cpp src/app.cpp
 
 .PHONY: all test clean install
 all: $(BUILD)/meshtop-pi

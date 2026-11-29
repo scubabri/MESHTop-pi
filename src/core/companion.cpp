@@ -975,6 +975,9 @@ void Companion::parseContact(const uint8_t *d, size_t n, RContact &c) {
   c.hasLoc = lat != 0 || lon != 0;
   c.lat = lat / 1e6;
   c.lon = lon / 1e6;
+  p += 8;
+  // Later firmware appends lastmod. Some radios leave last_advert at 0 and only fill this.
+  if ((size_t)(p - d) + 4 <= n) c.lastMod = (int64_t)u32(p) * 1000;
 }
 
 // ---------------------------------------------------------------- "heard by" and routes

@@ -216,11 +216,19 @@ class Model {
   std::function<void(const std::string &channel, const ChatMsg &)> onChatMsg;
   std::function<void()> onSaveLists;  // persist savedMyNodes / savedMentions
   std::function<int64_t()> nowMs;
+  // Pi "Clear nodes": hear-times at or before this stay hidden. 0 shows everything.
+  // A contact timestamp from a radio clock ahead of us is not a hear after this.
+  int64_t nodeHideAt = 0;
 
   // directory
   Node *findKey(const std::string &key);
   Node *upsertNode(const std::string &key, const std::string &name, const std::string &role, bool hasLoc, double lat,
                    double lon, int64_t last, int heard = 0);  // heard: 1 radio, 2 CoreScope
+  // Contact-list / directory time onto this machine's clock. The same raw value always
+  // returns the same stamp, so a fast radio clock cannot look newly heard on every sync.
+  // 0 means "no timestamp" (do not advance last). Unix seconds are scaled to milliseconds.
+  int64_t heardStamp(const std::string &key, int64_t raw);
+  void forgetHeardStamps();
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);
@@ -276,6 +284,11 @@ class Model {
   std::unordered_map<std::string, int64_t> alertCooldown_;
   std::unordered_map<std::string, int64_t> myLastHeard_;
   std::unordered_map<std::string, bool> silentAlerted_;
+  struct HeardMark {
+    int64_t raw = 0;
+    int64_t used = 0;
+  };
+  std::unordered_map<std::string, HeardMark> heardRaw_;
   int routeBudget_ = 12;
   int64_t budgetAt_ = 0;
 

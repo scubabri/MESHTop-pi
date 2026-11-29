@@ -159,7 +159,18 @@ That brings `settings.json` (area, server, password, trace clear), `chats/`, and
 
 An unprivileged LXC container can see the radio only if the host passes the device node in (`lxc.cgroup2.devices.allow`, a bind of `/dev/ttyUSB0` or the by-id path, and the same major:minor). Those nodes are recreated when the radio reenumerates, so the bind breaks. A VM with USB vendor/product passthrough keeps the device across replugs. Prefer the VM.
 
-## Listen address, port, password
+## Weather beacon
+
+If weewx is already archiving a WeatherFlow Tempest, MESHtop can read the latest observation and post a short line on the companion radio. Nothing from the weather station is sent to CoreScope. The radio code does not open the weather connection. Telemetry requests from other radios are not answered: this companion client has no telemetry-reply command, so the beacon is only the timer and **Send now**.
+
+In Settings → Weather beacon, pick one source:
+
+- **weewx HTTP JSON** — a loopdata or weewx-json URL, `http://` or `https://`. Flat fields (`outTemp`, `outHumidity`, `barometer`, `windDir`, `windSpeed`, `windGust`, `dayRain`) or an `observations` array.
+- **JSON file** — the same document written to disk.
+- **MQTT topic** — `mqtt://host:1883/wx/loop`, or `mqtt://user:pass@host:1883/topic`, as published by weewx-mqtt.
+- **weewx SQLite archive** — path to `archive.sdb`, opened read-only. The newest row is the observation. Rain today is the sum of `rain` since local midnight.
+
+The default line is `{call} WX {temp} {rh} {baro} {wind} R{rain}`, which comes out like `KA7KDX WX 42F 31% 29.98in W 5g9mph R0.00in` in US units. Tokens are `{call}` `{temp}` `{rh}` `{baro}` `{dir}` `{speed}` `{gust}` `{wind}` `{rain}`. Units are US (F, inHg, mph, inches) or metric (C, hPa, km/h, mm). The line goes to `#weather` every 15 minutes (minimum 5). The hashtag channel is created on the radio if a slot is free. Readings older than 10 minutes are not sent. The header and the Status page show the current values.
 
 ## Listen address, port, password
 

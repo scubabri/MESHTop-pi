@@ -150,9 +150,28 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
   return n;
 }
 
+int64_t Model::heardStamp(const std::string &key0, int64_t raw) {
+  std::string key = lower(key0);
+  if (raw >= 1000000000LL && raw < 100000000000LL) raw *= 1000;  // unix seconds
+  if (raw <= 0 || key.empty()) return 0;
+  auto it = heardRaw_.find(key);
+  if (it != heardRaw_.end() && it->second.raw == raw) return it->second.used;
+  int64_t now = nowMs ? nowMs() : 0;
+  int64_t used = raw;
+  // A radio (or a repeater) whose clock is ahead of ours must not sit past Clear nodes.
+  if (now > 0 && used > now) used = nodeHideAt > 0 ? nodeHideAt : now;
+  heardRaw_[key] = {raw, used};
+  return used;
+}
+
+void Model::forgetHeardStamps() { heardRaw_.clear(); }
+
 void Model::setObservers(std::vector<Observer> obs) {
   observers = std::move(obs);
-  for (auto &o : observers) o.id = lower(o.id);
+  for (auto &o : observers) {
+    o.id = lower(o.id);
+    if (o.last > 0) o.last = heardStamp(o.id.empty() ? o.name : o.id, o.last);
+  }
 }
 
 Observer *Model::findObserver(const std::string &id) {
