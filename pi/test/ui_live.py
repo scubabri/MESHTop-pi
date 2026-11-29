@@ -186,8 +186,20 @@ def main():
         cdp = CDP(page["webSocketDebuggerUrl"])
         cdp.call("Page.enable")
         cdp.call("Page.navigate", url=URL)
+        # A reused browser keeps the last Clear nodes cutoff and map filter.
+        # The demo server starts clean, so the page has to start clean too.
+        shell = time.time() + 8
+        while time.time() < shell:
+            try:
+                if cdp.ev("!!document.body"):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        cdp.ev("try { localStorage.removeItem('meshtop-map-filter'); } catch (e) {}")
+        cdp.call("Page.reload", ignoreCache=True)
         time.sleep(0.8)
-        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 8, "badge demo")
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 15, "badge demo")
         navs = cdp.ev("performance.getEntriesByType('navigation').length")
         n1 = cdp.ev("document.querySelector('#ppm').dataset.now")
         time.sleep(0.9)
@@ -210,6 +222,29 @@ def main():
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
         check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
         check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")
+        inv = cdp.ev("(() => { var nodes = Number(document.querySelector('#map').dataset.nodes)||0; var paths = Number(document.querySelector('#map').dataset.traces)||0; return {nodes: nodes, paths: paths}; })()")
+        check(inv and (inv["paths"] == 0 or inv["nodes"] > 0), f"paths are not drawn with zero markers ({inv})")
+        leaked = cdp.ev("""(() => {
+          var c = (S && S.center) || [0, 0];
+          shownPts.push({lat: c[0], lon: c[1]});
+          shownKeys.add('near');
+          var segs = pathSegments({src: 'demo', ts: Date.now(), legs: [
+            {lat: c[0], lon: c[1], key: 'near', name: 'here'},
+            {lat: 47.6, lon: -122.33, key: 'far', name: 'Seattle'}
+          ]});
+          var outside = segs.some(function (s) {
+            return Math.abs(s.a.lat - c[0]) > 2 || Math.abs(s.b.lat - c[0]) > 2;
+          });
+          if (typeof drawNodes === 'function') drawNodes();
+          return {n: segs.length, outside: outside};
+        })()""")
+        check(leaked and leaked["n"] == 0 and leaked["outside"] is False, f"inside radius does not draw a line to Washington ({leaked})")
+        before_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
+        cdp.ev("var p=document.querySelector('#mapradio'); if (p && !p.checked) p.click();")
+        after_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
+        check(isinstance(before_radio, int) and before_radio > 0 and after_radio == 0, f"radio paths only hides other routes ({before_radio} -> {after_radio})")
+        cdp.ev("var p=document.querySelector('#mapradio'); if (p && p.checked) p.click();")
+        wait_until(cdp, "document.querySelectorAll('.leaflet-marker-icon [data-kind=repeater]').length > 0", 8, "repeater markers")
         before_r = cdp.ev("document.querySelectorAll('.leaflet-marker-icon [data-kind=repeater]').length")
         cdp.ev("document.querySelector('#mapfilterbtn').click()")
         cdp.ev("document.querySelector('#mapfilter [data-kind=repeater]').click()")
@@ -247,7 +282,7 @@ def main():
         check(widened and widened["cut"] > 0 and widened["stale"] == 0 and widened["stat"].startswith(str(widened["shown"]) + " nodes · "),
               f"heard window does not undo the clear ({widened})")
         cdp.call("Page.reload", ignoreCache=True)
-        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && nodes.length > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 8, "reload keeps the node clear")
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 12, "reload keeps the node clear")
         reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
         check(reloaded_nodes and reloaded_nodes["cut"] > 0 and reloaded_nodes["stale"] == 0, f"reload does not restore cleared nodes ({reloaded_nodes})")
 
@@ -256,12 +291,14 @@ def main():
         wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) === 0 && streakAnims.length === 0", 4, "path lines off clears the map")
         check(cdp.ev("Number(document.querySelector('#map').dataset.traces)") == 0, "path lines toggle hides every path")
         cdp.ev("var p=document.querySelector('#mappaths'); if (p && !p.checked) p.click();")
-        wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) > 0", 6, "path lines on draws routes")
-        before_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
-        cdp.ev("var p=document.querySelector('#mapradio'); if (p && !p.checked) p.click();")
-        after_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
-        check(isinstance(before_radio, int) and before_radio > 0 and after_radio == 0, f"radio paths only hides other routes ({before_radio} -> {after_radio})")
-        cdp.ev("var p=document.querySelector('#mapradio'); if (p && p.checked) p.click();")
+        # Clear nodes hid the hops, so a line must not come back until two markers are visible.
+        markers_now = cdp.ev("Number(document.querySelector('#map').dataset.nodes)")
+        if isinstance(markers_now, int) and markers_now >= 2:
+            wait_until(cdp, "Number(document.querySelector('#map').dataset.traces) > 0", 6, "path lines on draws routes")
+        else:
+            time.sleep(0.5)
+            check(cdp.ev("Number(document.querySelector('#map').dataset.traces)") == 0,
+                  "path lines stay clear when fewer than two markers are visible")
         cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
         wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
         check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")

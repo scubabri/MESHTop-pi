@@ -10,6 +10,7 @@
 #include "app/radio_bridge.h"
 #include "core/companion.h"
 #include "core/model.h"
+#include "ws_queue.hpp"
 
 #include <pty.h>
 
@@ -352,7 +353,7 @@ static void testCoreScopeOriginatorOnly() {
   p.pubKey = sender;
   p.hops = {hop.substr(0, 2)};
   m.handlePacket(p);
-  CHECK(m.findKey(sender)->last == T);
+  CHECK(m.findKey(sender)->last == m.nodeHideAt);
   CHECK(m.findKey(hop)->last == m.nodeHideAt);
   CHECK(!m.findKey(hop)->heardRadio);
   CHECK(m.heardStamp(other, T + 1000) == m.nodeHideAt);
@@ -417,8 +418,223 @@ static void testResolvedPathsDraw() {
   for (auto &r : m.feed)
     if (r.src == "corescope" && r.pts.size() >= 2) sawScope = true;
   CHECK(sawScope);
-  CHECK(!m.findKey(mid)->fromScope || m.findKey(sender)->last == T);
-  CHECK(m.findKey(sender)->last == T);
+  CHECK(m.findKey(sender)->last == m.nodeHideAt);
+}
+
+static void testFarPrefixNotHeard() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 80;
+  m.center = {40.60, -112.46};
+  std::string me(64, 'c');
+  std::string local(64, '0');
+  local[0] = 'a';
+  local[1] = 'b';
+  local[2] = '1';
+  std::string pnw(64, '0');
+  pnw[0] = 'a';
+  pnw[1] = 'b';
+  pnw[2] = '9';
+  m.upsertNode(me, "Your radio", "companion", true, 40.60, -112.46, T - 1000, 1);
+  m.upsertNode(local, "ERC-FMND-RPTR", "repeater", true, 40.66, -112.42, T - 1000, 0);
+  m.upsertNode(pnw, "Seattle", "repeater", true, 47.60, -122.33, T - 1000, 0);
+  st::PacketIn radio;
+  radio.origin = "radio";
+  radio.typeName = "REQ";
+  radio.hash = "pnw";
+  radio.hops = {"ab"};
+  radio.observerId = me;
+  radio.observerName = "Your radio";
+  m.handlePacket(radio);
+  CHECK(m.findKey(local)->heardRadio);
+  CHECK(m.findKey(local)->last == T);
+  CHECK(!m.findKey(pnw)->heardRadio);
+  CHECK(m.findKey(pnw)->last == T - 1000);
+  CHECK(!m.feed.empty());
+  for (auto &lg : m.feed[0].legs) CHECK(lg.lat < 45.0);
+  // The packet's sender is the Seattle node itself. That full key must not
+  // become a hear, and it must not start a line that drops the Utah hop.
+  st::PacketIn farFrom;
+  farFrom.origin = "radio";
+  farFrom.typeName = "REQ";
+  farFrom.hash = "far-sender";
+  farFrom.pubKey = pnw;
+  farFrom.hops = {"ab"};
+  farFrom.observerId = me;
+  farFrom.observerName = "Your radio";
+  m.handlePacket(farFrom);
+  CHECK(m.findKey(local)->heardRadio);
+  CHECK(m.findKey(local)->last == T);
+  CHECK(!m.findKey(pnw)->heardRadio);
+  CHECK(m.findKey(pnw)->last == T - 1000);
+  CHECK(!m.feed.empty());
+  bool sawLocal = false;
+  for (auto &lg : m.feed[0].legs) {
+    CHECK(lg.lat < 45.0);
+    if (lg.name.find("ERC-FMND") != std::string::npos) sawLocal = true;
+  }
+  CHECK(sawLocal);
+  for (size_t i = 1; i < m.feed[0].legs.size(); i++) {
+    CHECK(std::fabs(m.feed[0].legs[i].lat - m.feed[0].legs[i - 1].lat) < 1.0);
+    CHECK(std::fabs(m.feed[0].legs[i].lon - m.feed[0].legs[i - 1].lon) < 1.0);
+  }
+  // The prefix matches only the distant node. No solid jump across the map.
+  st::PacketIn onlyFar;
+  onlyFar.origin = "radio";
+  onlyFar.typeName = "REQ";
+  onlyFar.hash = "only-far";
+  onlyFar.pubKey = pnw;
+  onlyFar.hops = {"ab9"};
+  onlyFar.observerId = me;
+  onlyFar.observerName = "Your radio";
+  m.handlePacket(onlyFar);
+  CHECK(!m.findKey(pnw)->heardRadio);
+  CHECK(m.findKey(pnw)->last == T - 1000);
+  for (auto &r : m.feed)
+    if (r.src == "radio")
+      for (auto &lg : r.legs) CHECK(lg.lat < 45.0);
+  for (size_t i = 1; i < m.feed[0].legs.size(); i++) {
+    double dlat = m.feed[0].legs[i].lat - m.feed[0].legs[i - 1].lat;
+    double dlon = m.feed[0].legs[i].lon - m.feed[0].legs[i - 1].lon;
+    CHECK(std::fabs(dlat) < 1.0);
+    CHECK(std::fabs(dlon) < 1.0);
+  }
+  int64_t pnwBefore = m.findKey(pnw)->last;
+  st::PacketIn scope;
+  scope.origin = "corescope";
+  scope.typeName = "REQ";
+  scope.hash = "scope-pnw";
+  scope.pubKey = pnw;
+  scope.hops = {"ab"};
+  scope.resolved = {pnw};
+  scope.observerId = me;
+  scope.observerName = "Your radio";
+  m.handlePacket(scope);
+  CHECK(m.findKey(pnw)->last == pnwBefore);
+  for (auto &r : m.feed)
+    if (r.src == "corescope")
+      for (auto &pt : r.pts) CHECK(pt.lat < 45.0);
+}
+
+static void testCompanionRxListed() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.pktLogOn = true;
+  m.cfg.radiusMi = 80;
+  m.center = {40.60, -112.46};
+  std::string me(64, 'c');
+  std::string hop(64, '1');
+  std::string pnw(64, '9');
+  pnw[0] = '1';
+  pnw[1] = '1';
+  pnw[2] = '1';
+  pnw[3] = '1';
+  m.upsertNode(me, "KA7KDX", "companion", true, 40.60, -112.46, T - 5000, 1);
+  m.upsertNode(hop, "ERC-FMND-RPTR", "repeater", true, 40.64, -112.44, T - 5000, 0);
+  m.upsertNode(pnw, "Seattle", "repeater", true, 47.60, -122.33, T - 5000, 0);
+  st::Companion radio;
+  radio.selfKey = me;
+  radio.selfName = "KA7KDX";
+  st::HeardPkt h;
+  h.type = 0;
+  h.snr = 7.5f;
+  h.rssi = -90;
+  h.id = 0xabc;
+  h.hops = {hop.substr(0, 4)};
+  h.raw = "0102";
+  st::bridgeHeard(m, radio, h);
+  CHECK(!m.pktLog.empty());
+  CHECK(m.pktLog.back().src == "radio");
+  CHECK(m.pktLog.back().type == "REQ");
+  CHECK(m.pktLog.back().to == "Your radio");
+  CHECK(m.pktLog.back().hasSnr);
+  CHECK(m.pktLog.back().hasRssi);
+  CHECK(m.findKey(hop)->heardRadio);
+  CHECK(m.findKey(hop)->last == T);
+  CHECK(m.findKey(me)->last == T);
+  CHECK(!m.feed.empty());
+  CHECK(m.feed[0].src == "radio");
+  CHECK(m.feed[0].pts.size() >= 2);
+  bool sawHop = false, sawFar = false;
+  for (auto &lg : m.feed[0].legs) {
+    if (lg.key == hop) sawHop = true;
+    if (lg.lat > 45) sawFar = true;
+  }
+  CHECK(sawHop);
+  CHECK(!sawFar);
+  CHECK(!m.findKey(pnw)->heardRadio);
+  CHECK(m.findKey(pnw)->last == T - 5000);
+  int markers = 0;
+  for (auto *n : {m.findKey(me), m.findKey(hop)})
+    if (n && n->heardRadio && n->last == T && n->hasLoc) markers++;
+  CHECK(markers == 2);
+}
+
+static void testRadioLogSurvivesFlood() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.pktLogOn = true;
+  for (int i = 0; i < 8; i++) {
+    st::PacketIn p;
+    p.origin = "radio";
+    p.typeName = "REQ";
+    p.hash = "radio-" + std::to_string(i);
+    p.observerName = "Your radio";
+    p.hasSnr = true;
+    p.snr = 4;
+    m.handlePacket(p);
+  }
+  for (int i = 0; i < 600; i++) {
+    st::PacketIn p;
+    p.origin = "corescope";
+    p.typeName = "GRP_TXT";
+    p.hash = "scope-" + std::to_string(i);
+    p.sender = "Far";
+    m.handlePacket(p);
+  }
+  int radio = 0;
+  for (auto &row : m.pktLog)
+    if (row.src == "radio") radio++;
+  CHECK(radio == 8);
+  CHECK(m.pktFromRadio == 8);
+  CHECK(m.pktFromCore == 600);
+  CHECK(m.pktLog.size() <= 500 + 120);
+}
+
+static void testSnapshotQueueKeepsLatest() {
+  http::WsQueue q;
+  std::string latest;
+  for (int i = 0; i < 30; i++) {
+    std::string state = std::string("{\"t\":\"state\",\"n\":") + std::to_string(i) + ",\"pad\":\"" + std::string(100000, 'x') + "\"}";
+    q.push(0x1, state);
+    latest = state;
+    q.push(0x1, std::string("{\"t\":\"nodes\",\"n\":") + std::to_string(i) + ",\"pad\":\"" + std::string(100000, 'y') + "\"}");
+    q.push(0x1, std::string("{\"t\":\"raw\",\"full\":false,\"i\":") + std::to_string(i) + "}");
+  }
+  CHECK(q.droppedSmall == 0);
+  CHECK(q.replaced > 0);
+  int small = 0, states = 0, nodes = 0;
+  std::string lastState, lastNodes, first;
+  http::WsQueue::Item it;
+  while (q.pop(it)) {
+    if (first.empty()) first = it.payload;
+    if (it.payload.find("\"t\":\"state\"") != std::string::npos) {
+      states++;
+      lastState = it.payload;
+    } else if (it.payload.find("\"t\":\"nodes\"") != std::string::npos) {
+      nodes++;
+      lastNodes = it.payload;
+    } else small++;
+  }
+  CHECK(small == 30);
+  CHECK(states == 1);
+  CHECK(nodes == 1);
+  CHECK(lastState == latest);
+  CHECK(lastNodes.find("\"n\":29") != std::string::npos);
+  CHECK(first.find("\"t\":\"raw\"") != std::string::npos);
 }
 
 static void testPortRank() {
@@ -1070,6 +1286,10 @@ int main() {
   testRadioHopRange();
   testCoreScopeOriginatorOnly();
   testResolvedPathsDraw();
+  testFarPrefixNotHeard();
+  testCompanionRxListed();
+  testRadioLogSurvivesFlood();
+  testSnapshotQueueKeepsLatest();
   testPortRank();
   testFraming();
   testFakeRadio();

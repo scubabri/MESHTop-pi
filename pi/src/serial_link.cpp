@@ -32,7 +32,9 @@ static std::deque<Event> evs;
 
 static void post(Event e) {
   std::lock_guard<std::mutex> g(evMu);
-  if (evs.size() > 500) evs.pop_front();
+  // RX log frames were the oldest events and got dropped once CoreScope
+  // packets kept the main thread in path resolution.
+  if (evs.size() > 4000) evs.pop_front();
   evs.push_back(std::move(e));
 }
 bool poll(Event &e) {

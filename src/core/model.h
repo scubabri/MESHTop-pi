@@ -77,6 +77,7 @@ struct Route {
     double lat = 0, lon = 0;
     bool dash = false;  // the segment arriving here is an unplaced hop
     std::string name;
+    std::string key;  // directory key, so the map can require a marker for this vertex
   };
   std::vector<PathLeg> legs;
 };

@@ -62,22 +62,25 @@ int Demo::tick(Model &m, int64_t now) {
   std::string t = types[rnd() % 8];
   Node *src = (t == "ADVERT" && (rnd() & 1)) ? rpts[rnd() % rpts.size()] : comps[rnd() % comps.size()];
   const Observer &obs = m.observers[rnd() % m.observers.size()];
-  int hopsN = 1 + rnd() % 4;
+  int hopsN = 1 + rnd() % 3;
   PacketIn p;
-  LatLon cur{src->lat, src->lon};
+  // Walk outward from the observer in short legs so each hop is one RF hop apart.
+  LatLon cur{obs.lat, obs.lon};
   std::vector<Node *> used;
   for (int i = 0; i < hopsN; i++) {
     std::vector<Node *> c;
     for (auto *r : rpts)
-      if (std::find(used.begin(), used.end(), r) == used.end()) c.push_back(r);
+      if (std::find(used.begin(), used.end(), r) == used.end() && milesBetween(cur, {r->lat, r->lon}) <= 25) c.push_back(r);
     std::sort(c.begin(), c.end(), [&](Node *a, Node *b) { return milesBetween(cur, {a->lat, a->lon}) < milesBetween(cur, {b->lat, b->lon}); });
     if (c.empty()) break;
-    Node *pick = c[rnd() % std::min<size_t>(3, c.size())];
+    Node *pick = c[0];
     used.push_back(pick);
     p.hops.push_back(pick->key.substr(0, 4));
     p.resolved.push_back(pick->key);
     cur = {pick->lat, pick->lon};
   }
+  std::reverse(p.hops.begin(), p.hops.end());
+  std::reverse(p.resolved.begin(), p.resolved.end());
   char h[20];
   snprintf(h, sizeof h, "%08x%04x", rnd(), rnd() & 0xFFFF);
   p.hash = h;

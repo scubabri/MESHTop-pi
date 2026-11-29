@@ -1,6 +1,7 @@
 #include "http.hpp"
 
 #include "util.hpp"
+#include "ws_queue.hpp"
 
 #include <openssl/sha.h>
 
@@ -36,17 +37,17 @@ struct WsConn {
   int fd = -1;
   std::mutex mu;
   std::atomic<bool> open{true};
-  std::string out;
+  std::string out;  // the frame currently being written
   size_t outOff = 0;
+  WsQueue q;
   std::string host;
   std::string why = "server stopped";
   int whyErrno = 0;
   unsigned closeCode = 0;
 };
 
-// One stalled browser must not freeze the radio loop. Sends are non-blocking;
-// a client that stops reading is dropped once its queue passes this cap.
-static constexpr size_t kWsOutCap = 1536 * 1024;
+// One stalled browser must not freeze the radio loop. Sends are non-blocking.
+// A full snapshot replaces the previous unsent one instead of filling this queue.
 static std::atomic<uint64_t> gWsConnects{0}, gWsDisconnects{0}, gWsDropped{0};
 
 struct Server::Shared {
@@ -97,8 +98,33 @@ static void dropWs(WsConn &c) {
   if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
 }
 
+static std::string frameWs(uint8_t op, const std::string &payload) {
+  const size_t n = payload.size();
+  std::string fr;
+  fr.push_back((char)(0x80 | op));
+  if (n < 126) fr.push_back((char)n);
+  else if (n < 65536) {
+    fr.push_back((char)126);
+    fr.push_back((char)((n >> 8) & 0xFF));
+    fr.push_back((char)(n & 0xFF));
+  } else {
+    fr.push_back((char)127);
+    for (int i = 7; i >= 0; i--) fr.push_back((char)((n >> (8 * i)) & 0xFF));
+  }
+  fr.append(payload);
+  return fr;
+}
+
 static void flushWs(WsConn &c) {
-  while (c.fd >= 0 && c.outOff < c.out.size()) {
+  for (;;) {
+    if (c.outOff >= c.out.size()) {
+      c.out.clear();
+      c.outOff = 0;
+      WsQueue::Item next;
+      if (!c.q.pop(next)) return;
+      c.out = frameWs(next.op, next.payload);
+    }
+    if (c.fd < 0) return;
     ssize_t w = ::send(c.fd, c.out.data() + c.outOff, c.out.size() - c.outOff, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (w < 0) {
       if (errno == EINTR) continue;
@@ -115,38 +141,17 @@ static void flushWs(WsConn &c) {
     }
     c.outOff += (size_t)w;
   }
-  if (c.outOff > 0 && c.outOff >= c.out.size()) {
-    c.out.clear();
-    c.outOff = 0;
-  } else if (c.outOff > 65536) {
-    c.out.erase(0, c.outOff);
-    c.outOff = 0;
-  }
 }
 
 static bool sendWs(WsConn &c, uint8_t op, const uint8_t *d, size_t n) {
-  std::string fr;
-  fr.push_back((char)(0x80 | op));
-  if (n < 126) fr.push_back((char)n);
-  else if (n < 65536) {
-    fr.push_back((char)126);
-    fr.push_back((char)((n >> 8) & 0xFF));
-    fr.push_back((char)(n & 0xFF));
-  } else {
-    fr.push_back((char)127);
-    for (int i = 7; i >= 0; i--) fr.push_back((char)((n >> (8 * i)) & 0xFF));
-  }
-  fr.append((const char *)d, n);
   std::lock_guard<std::mutex> g(c.mu);
   if (!c.open || c.fd < 0) return false;
-  if (c.out.size() - c.outOff + fr.size() > kWsOutCap) {
-    // Dropping the socket here truncates the first frame. The browser then
-    // never fires onmessage and the badge stays on polling.
-    gWsDropped++;
+  uint64_t before = c.q.droppedSmall;
+  c.q.push(op, std::string((const char *)d, n));
+  if (c.q.droppedSmall > before) {
+    gWsDropped += c.q.droppedSmall - before;
     std::fprintf(stderr, "[ws] skipped a %zu byte frame; send queue is full\n", n);
-    return false;
   }
-  c.out.append(fr);
   flushWs(c);
   return (bool)c.open;
 }

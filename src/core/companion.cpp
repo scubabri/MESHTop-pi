@@ -1103,18 +1103,43 @@ void Companion::claimDmCopies(uint8_t src, RMsg &m) {
 }
 
 void Companion::rxLog(const uint8_t *d, size_t n) {
-  if (n < 3 + 2) return;
+  if (n < 3) return;
   float snr = (int8_t)d[1] / 4.0f;
-  int rssi = (int8_t)d[2];
+  int rssi = n >= 3 ? (int8_t)d[2] : 0;
   const uint8_t *p = d + 3;
   size_t len = n - 3, i = 0;
+  // A frame the parser does not fully understand is still a packet this radio
+  // received. Dropping it here left the radio filter empty while CoreScope,
+  // on its own socket, kept filling the log.
+  auto emitRaw = [&] {
+    if (!onHeard || len == 0) return;
+    HeardPkt h;
+    h.snr = snr;
+    h.rssi = rssi;
+    h.raw = toHex(p, len > 240 ? 240 : len);
+    h.id = packetId(0, p, len > 240 ? 240 : len);
+    static int badRx = 0;
+    if (badRx < 6) std::fprintf(stderr, "[radio] rx log kept unparsed len=%zu\n", n);
+    badRx++;
+    onHeard(h);
+  };
+  if (len < 2) {
+    emitRaw();
+    return;
+  }
   uint8_t header = p[i++];
   uint8_t route = header & 0x03, ptype = (header >> 2) & 0x0F;
   if (route == 0x00 || route == 0x03) i += 4;  // transport codes
-  if (i >= len) return;
+  if (i >= len) {
+    emitRaw();
+    return;
+  }
   uint8_t pl = p[i++];
   int hops = pl & 63, hsz = (pl >> 6) + 1;
-  if (hsz > 3 || i + (size_t)(hops * hsz) >= len) return;
+  if (hsz > 3 || i + (size_t)(hops * hsz) > len) {
+    emitRaw();
+    return;
+  }
   const uint8_t *path = p + i;
   i += hops * hsz;
   const uint8_t *pay = p + i;

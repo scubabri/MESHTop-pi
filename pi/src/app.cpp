@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -662,19 +663,22 @@ static bool pktKept(const st::Model::PktLog &it) {
 }
 
 static Json packetArray(size_t cap) {
-  Json arr = Json::arr();
-  size_t kept = 0;
-  for (auto &it : model.pktLog)
-    if (pktKept(it)) kept++;
-  size_t skip = kept > cap ? kept - cap : 0;
+  // Radio rows are older than the CoreScope flood, so "the newest cap rows"
+  // used to omit every companion packet. Always include the radio slice.
+  std::vector<const st::Model::PktLog *> radio, other;
   for (auto &it : model.pktLog) {
     if (!pktKept(it)) continue;
-    if (skip) {
-      skip--;
-      continue;
-    }
-    arr.push(pktJson(it));
+    if (it.src == "radio") radio.push_back(&it);
+    else other.push_back(&it);
   }
+  if (other.size() > cap) other.erase(other.begin(), other.begin() + (other.size() - cap));
+  std::vector<const st::Model::PktLog *> all;
+  all.reserve(radio.size() + other.size());
+  all.insert(all.end(), radio.begin(), radio.end());
+  all.insert(all.end(), other.begin(), other.end());
+  std::sort(all.begin(), all.end(), [](const st::Model::PktLog *a, const st::Model::PktLog *b) { return a->seq < b->seq; });
+  Json arr = Json::arr();
+  for (auto *it : all) arr.push(pktJson(*it));
   return arr;
 }
 
@@ -750,6 +754,7 @@ static Json buildState() {
         x["lon"] = Json::num(lg.lon);
         x["dash"] = Json::boolean(lg.dash);
         x["name"] = Json::str(lg.name);
+        x["key"] = Json::str(lg.key);
         legs.push(std::move(x));
       }
       e["legs"] = std::move(legs);
@@ -932,6 +937,9 @@ static Json buildState() {
   o["toasts"] = std::move(ts);
   o["nodeRev"] = Json::integer((long long)nodeRev);
   o["pktLogged"] = Json::integer((long long)model.pktLog.size());
+  o["pktFromRadio"] = Json::integer(model.pktFromRadio);
+  o["pktFromCore"] = Json::integer(model.pktFromCore);
+  o["pktFromOther"] = Json::integer(model.pktFromOther);
   return o;
 }
 
@@ -946,7 +954,9 @@ static std::string buildNodes() {
     if (!node.hasLoc) continue;
     // Clear nodes is applied here so the first page load, the poll, and the
     // websocket snapshot all omit markers heard at or before the cutoff.
-    if (cfg.nodeClearAt > 0 && node.last <= cfg.nodeClearAt) continue;
+    // The companion itself stays; it is the station, not a heard remote node.
+    bool self = !radio.selfKey.empty() && node.key.str() == radio.selfKey;
+    if (!self && cfg.nodeClearAt > 0 && node.last <= cfg.nodeClearAt) continue;
     if (++n > 8000) break;
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
@@ -973,7 +983,14 @@ static void publish(bool nodesToo) {
   std::string full = state.dump();
   std::string raw = rawSnapshot();
   std::string nd;
-  if (nodesToo || publishedNodes != nodeRev) nd = buildNodes();
+  // The directory is ~130 KB. Sending it on every heard-node tick filled the
+  // socket. Once a second is enough; the queue also keeps only the latest copy.
+  static int64_t nextNodesAt = 0;
+  bool nodesDue = nodesToo || (publishedNodes != nodeRev && wallMs() >= nextNodesAt);
+  if (nodesDue) {
+    nd = buildNodes();
+    nextNodesAt = wallMs() + 1000;
+  }
   std::string delta;
   Json newer = packetsSince(sentPktSeq);
   if (!newer.a.empty()) {
@@ -1458,7 +1475,7 @@ static void restoreChats() {
 static void takeRadioEvents() {
   seriallink::Event se;
   int n = 0;
-  while (usingSerial && seriallink::poll(se) && n++ < 80) {
+  while (usingSerial && seriallink::poll(se) && n++ < 4000) {
     if (se.type == seriallink::Event::FRAME) radio.frame(se.data.data(), se.data.size());
     else onLink(se.up, se.text);
   }
@@ -1499,8 +1516,9 @@ static void takeCoreEvents() {
     } else if (e.type == corescope::EV_NODES || e.type == corescope::EV_SEARCH) {
       if (!model.cfg.useCoreScope) continue;
       for (auto &node : e.nodes)
-        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon,
-                         model.heardStamp(node.key.str(), node.last), 2);
+        // Directory last_seen is not a hear. Passing it through put every node
+        // CoreScope had seen in the last hour onto the map.
+        model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, 0, 2);
       nodeRev++;
     } else if (e.type == corescope::EV_DIR_DONE) {
       if (model.cfg.useCoreScope) {

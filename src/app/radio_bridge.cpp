@@ -40,8 +40,11 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in
     bool own = r.hasSelfLoc && !(r.selfLat == 0 && r.selfLon == 0);
+    // The companion is this station, not a node that has to be heard again.
+    // A zero timestamp made Heard: 15 min hide BK until the map was panned.
+    int64_t now = m.nowMs ? m.nowMs() : 0;
     m.upsertNode(r.selfKey, r.selfName.empty() ? "Your radio" : r.selfName, "companion", true, own ? r.selfLat : m.center.lat,
-                 own ? r.selfLon : m.center.lon, 0, 1);
+                 own ? r.selfLon : m.center.lon, now > 0 ? now : 0, 1);
   }
   return true;
 }

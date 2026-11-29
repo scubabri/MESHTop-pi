@@ -224,12 +224,18 @@ function mergePackets(list) {
     if (seq > rawSeq) rawSeq = seq;
     added = true;
   }
-  if (rawLog.length > 500) {
-    rawLog.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
-    rawLog.splice(0, rawLog.length - 500);
-  }
+  trimRawLog();
   if (!added || rawPaused) return;
   if (screen === "packets") renderPackets();
+}
+function trimRawLog() {
+  const radio = [];
+  const other = [];
+  for (const r of rawLog) (r && r.src === "radio" ? radio : other).push(r);
+  const keepR = radio.length > 120 ? radio.slice(radio.length - 120) : radio;
+  const keepO = other.length > 500 ? other.slice(other.length - 500) : other;
+  rawLog = keepR.concat(keepO);
+  rawLog.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
 }
 function packetRows() {
   return rawPaused && rawFrozen ? rawFrozen : rawLog;
@@ -246,6 +252,8 @@ function renderPackets() {
   const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
   const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType));
   const seen = Number(S && S.linesSeen) || 0;
+  const radioHeard = Number(S && S.pktFromRadio) || 0;
+  const coreHeard = Number(S && S.pktFromCore) || 0;
   const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
     const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
     const rssi = r.rssi == null ? "" : " · " + r.rssi + " dBm";
@@ -259,7 +267,7 @@ function renderPackets() {
     : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
   const countLabel = rawPaused
     ? (viewRows.length + " paused · " + rawLog.length + " buffered")
-    : (rawLog.length + " in this log · " + seen + " seen by the map");
+    : (rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
   $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
@@ -399,7 +407,11 @@ function ensureMap() {
 // display:none, so the tiles stay grey until we tell it the pane has a size again.
 function wakeMap() {
   if (!map) return;
-  const fix = () => { if (map) map.invalidateSize({ pan: false, animate: false }); };
+  const fix = () => {
+    if (!map) return;
+    map.invalidateSize({ pan: false, animate: false });
+    pokeMarkers();
+  };
   requestAnimationFrame(fix);
   setTimeout(fix, 50);
   setTimeout(fix, 250);
@@ -625,19 +637,77 @@ function radioRoute(r) {
   if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
   return false;
 }
-function pathInArea(r) {
-  if (!mapF || mapF.radius !== "area") return true;
-  const c = (S && S.center) || [0, 0];
-  const rad = (S && S.radiusMi) || 30;
-  const pts = r.legs && r.legs.length ? r.legs.map((l) => [l.lat, l.lon]) : (r.pts || []);
-  return pts.some((p) => miles(c, p) <= rad);
+const RADIO_HOP_MI = 50 / 1.609344;
+let shownKeys = new Set();
+let shownPts = [];
+function selfRadio() {
+  return (S && S.radio && S.radio.selfKey) ? S.radio : null;
 }
-function pathAllowed(r) {
-  if (!mapF.paths) return false;
-  if (!pathInArea(r)) return false;
+function isSelfKey(key) {
+  const r = selfRadio();
+  if (!r || !key) return false;
+  return String(key).toLowerCase() === String(r.selfKey).toLowerCase();
+}
+function finiteLL(ll) {
+  return Array.isArray(ll) && Number.isFinite(ll[0]) && Number.isFinite(ll[1]) && Math.abs(ll[0]) <= 90 && Math.abs(ll[1]) <= 180 && !(ll[0] === 0 && ll[1] === 0);
+}
+function nodePasses(n) {
+  if (!n || !n[0]) return false;
+  const kind = stationKind(n[2]);
+  const ll = [n[3], n[4]];
+  const last = Number(n[5]) || 0;
+  const src = n[6] || "";
+  if (!finiteLL(ll)) return false;
+  if (isSelfKey(n[0])) return mapF.types[kind] !== false;
+  if (!nodeFresh(last) || mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) return false;
+  return true;
+}
+function rememberShown(key, ll) {
+  if (key) shownKeys.add(key);
+  if (finiteLL(ll)) shownPts.push({ lat: ll[0], lon: ll[1] });
+}
+function pointInside(leg) {
+  if (!leg || !Number.isFinite(Number(leg.lat)) || !Number.isFinite(Number(leg.lon))) return false;
+  if (!mapF || mapF.radius !== "area") return true;
+  return inArea([Number(leg.lat), Number(leg.lon)]);
+}
+function pointShown(leg) {
+  if (!leg) return false;
+  if (leg.key && (shownKeys.has(leg.key) || isSelfKey(leg.key))) return true;
+  const lat = Number(leg.lat), lon = Number(leg.lon);
+  if (!Number.isFinite(lat)) return false;
+  for (const p of shownPts) {
+    if (Math.abs(p.lat - lat) < 0.002 && Math.abs(p.lon - lon) < 0.002) return true;
+  }
+  return false;
+}
+function pathRouteOk(r) {
+  if (!r || !mapF.paths) return false;
   if ((mapF.radioPaths || mapF.source === "radio") && !radioRoute(r)) return false;
   if (mapF.source === "corescope" && radioRoute(r)) return false;
   return true;
+}
+// A drawn segment needs both ends inside the radius and both ends already
+// shown as markers. One inside point used to keep the whole line, which is
+// how Washington stayed on a Grantsville map. A hop with no marker is a gap,
+// not a solid line into empty space.
+function pathSegments(r) {
+  if (!pathRouteOk(r)) return [];
+  const legs = Array.isArray(r.legs) && r.legs.length >= 2
+    ? r.legs
+    : (r.pts || []).map((p) => ({ lat: p[0], lon: p[1], dash: false, name: "", key: "" }));
+  const out = [];
+  for (let i = 1; i < legs.length; i++) {
+    const a = legs[i - 1], b = legs[i];
+    if (!pointInside(a) || !pointInside(b)) continue;
+    if (!pointShown(a) || !pointShown(b)) continue;
+    if (miles([Number(a.lat), Number(a.lon)], [Number(b.lat), Number(b.lon)]) > RADIO_HOP_MI) continue;
+    out.push({ a, b, dash: !!b.dash });
+  }
+  return out;
+}
+function pathAllowed(r) {
+  return pathSegments(r).length > 0;
 }
 function nodeFresh(last) {
   // Heard window never cancels a clear. Show all is the only path back to 0.
@@ -731,11 +801,27 @@ function dropMissing(markers, layer, seen) {
     markers.delete(key);
   }
 }
+function pokeMarkers() {
+  const poke = (m) => { try { if (m && m.update) m.update(); } catch (e) {} };
+  nodeMarkers.forEach(poke);
+  obsMarkers.forEach(poke);
+}
+function sweepOrphanPins() {
+  if (!map) return;
+  const pane = map.getPane("markerPane");
+  if (!pane) return;
+  const live = new Set();
+  nodeMarkers.forEach((m) => { if (m._icon) live.add(m._icon); });
+  obsMarkers.forEach((m) => { if (m._icon) live.add(m._icon); });
+  pane.querySelectorAll(".node-pin").forEach((el) => { if (!live.has(el)) el.remove(); });
+}
 function drawNodes() {
   if (!layerNodes || !layerObs) return;
   const center = S.center || [0, 0];
   const seen = new Set();
   const hits = [];
+  shownKeys = new Set();
+  shownPts = [];
   for (const n of nodes) {
     const key = n[0];
     if (!key) continue;
@@ -743,10 +829,9 @@ function drawNodes() {
     const kind = stationKind(role);
     const name = n[1] || key.slice(0, 8);
     const ll = [n[3], n[4]];
-    const last = Number(n[5]) || 0;
-    const src = n[6] || "";
-    if (!nodeFresh(last) || mapF.types[kind] === false || !sourceOk(src) || !heardOk(last) || !inArea(ll)) continue;
+    if (!nodePasses(n)) continue;
     seen.add(key);
+    rememberShown(key, ll);
     const hit = queryHit(name, key);
     if (hit) hits.push(ll);
     const dist = miles(center, ll).toFixed(1);
@@ -755,6 +840,21 @@ function drawNodes() {
       "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
     keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit), html);
   }
+  const self = selfRadio();
+  let haveSelf = false;
+  for (const k of seen) if (isSelfKey(k)) haveSelf = true;
+  if (self && !haveSelf && mapF.types.companion !== false) {
+    let ll = null;
+    if (self.hasLoc && finiteLL([self.lat, self.lon])) ll = [Number(self.lat), Number(self.lon)];
+    else if (finiteLL(center)) ll = center.slice();
+    if (ll) {
+      const name = self.selfName || "Your radio";
+      const html = "<b>" + esc(name) + "</b><br>companion";
+      keepMarker(nodeMarkers, layerNodes, self.selfKey, ll, badge("companion", name, false), html);
+      seen.add(self.selfKey);
+      rememberShown(self.selfKey, ll);
+    }
+  }
   dropMissing(nodeMarkers, layerNodes, seen);
   const seenObs = new Set();
   for (const o of S.observers || []) {
@@ -762,6 +862,7 @@ function drawNodes() {
     if (!nodeFresh(o.last) || mapF.types.observer === false || !sourceOk("corescope") || !heardOk(o.last) || !inArea([o.lat, o.lon])) continue;
     const key = o.id || o.name || (o.lat + "," + o.lon);
     seenObs.add(key);
+    rememberShown(key, [o.lat, o.lon]);
     const hit = queryHit(o.name, key);
     if (hit) hits.push([o.lat, o.lon]);
     const html = "<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h";
@@ -775,6 +876,8 @@ function drawNodes() {
     else if (q && hits.length > 1) map.fitBounds(L.latLngBounds(hits), { padding: [48, 48], maxZoom: 12, animate: true });
   }
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
+  sweepOrphanPins();
+  pokeMarkers();
   paintMapStat();
 }
 window.watchNode = (key, name, mine) => {
@@ -933,17 +1036,16 @@ function startRouteAnim(r, key) {
   if (!traceVisible(r) || !pathAllowed(r)) return;
   const now = performance.now();
   const color = routeColor(r);
-  const legs = Array.isArray(r.legs) && r.legs.length >= 2 ? r.legs : null;
-  const animPts = legs ? legs.map((l) => [l.lat, l.lon]) : r.pts;
-  if (animPts.length >= 2) {
-    const segs = animPts.length - 1;
-    streakAnims.push({
-      pts: animPts, legs, color, t0: now, dur: Math.min(4200, 650 + segs * 520),
-      mine: !!r.mine, pulsed: false, key, ts: r.ts, src: r.src || ""
-    });
-    if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
-  } else pushPulse(r.pts[0], color, r.ts, false, now);
-  pushPulse(r.pts[0], color, r.ts, true, now);
+  const segs = pathSegments(r);
+  if (!segs.length) return;
+  const animPts = [];
+  segs.forEach((s) => { animPts.push([s.a.lat, s.a.lon], [s.b.lat, s.b.lon]); });
+  streakAnims.push({
+    pts: animPts, legs: r.legs, segs, color, t0: now, dur: Math.min(4200, 650 + segs.length * 520),
+    mine: !!r.mine, pulsed: false, key, ts: r.ts, src: r.src || ""
+  });
+  if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
+  pushPulse([segs[0].a.lat, segs[0].a.lon], color, r.ts, true, now);
   kickFx();
 }
 function noteTraces() {
@@ -1003,7 +1105,28 @@ function stepAnims(now) {
   }
   return ended;
 }
+function paintSegs(a, fade, dark) {
+  for (const seg of a.segs) {
+    const A = map.latLngToContainerPoint([seg.a.lat, seg.a.lon]);
+    const B = map.latLngToContainerPoint([seg.b.lat, seg.b.lon]);
+    fxCtx.beginPath();
+    fxCtx.moveTo(A.x, A.y);
+    fxCtx.lineTo(B.x, B.y);
+    fxCtx.setLineDash(seg.dash ? [7, 5] : []);
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = a.mine ? 3 : 2;
+    fxCtx.lineCap = "round";
+    fxCtx.globalAlpha = (dark ? 0.55 : 0.72) * fade;
+    fxCtx.stroke();
+    fxCtx.setLineDash([]);
+    fxCtx.globalAlpha = 1;
+  }
+}
 function paintLegs(a, prog, fade, dark) {
+  if (a.segs && a.segs.length) {
+    paintSegs(a, fade, dark);
+    return;
+  }
   const legs = a.legs;
   const xy = legs.map((l) => map.latLngToContainerPoint([l.lat, l.lon]));
   const n = legs.length - 1;
@@ -1054,6 +1177,13 @@ function paintFx() {
   const dark = mapDark();
   const now = performance.now();
   for (const a of streakAnims) {
+    if (a.segs && a.segs.length) {
+      const prog = (now - a.t0) / a.dur;
+      const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+      if (fade <= 0) continue;
+      paintSegs(a, fade, dark);
+      continue;
+    }
     if (a.legs && a.legs.length >= 2) {
       const prog = (now - a.t0) / a.dur;
       const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
@@ -1134,23 +1264,20 @@ function drawStreaks() {
     streakLines.delete(k);
   }
   for (const [k, item] of want) {
+    const segs = pathSegments(item.r);
+    if (!segs.length) continue;
     const tip = pathTip(item.r);
     const opacity = Math.max(0.25, 1 - item.i / 40);
-    const legs = Array.isArray(item.r.legs) && item.r.legs.length >= 2 ? item.r.legs : null;
-    const sig = (legs ? JSON.stringify(legs) : JSON.stringify(item.r.pts)) + "|" + (item.r.color || "") + "|" + opacity.toFixed(2);
+    const sig = JSON.stringify(segs.map((s) => [s.a.lat, s.a.lon, s.b.lat, s.b.lon, s.dash ? 1 : 0])) + "|" + (item.r.color || "") + "|" + opacity.toFixed(2);
     let group = streakLines.get(k);
     if (group && group._meshSig === sig) continue;
     if (group) layerStreaks.removeLayer(group);
     group = L.layerGroup();
     const style = { color: item.r.color || "#39d0ff", weight: 3, opacity };
-    if (legs) {
-      for (let i = 1; i < legs.length; i++) {
-        const opt = Object.assign({}, style);
-        if (legs[i].dash) opt.dashArray = "7 5";
-        L.polyline([[legs[i - 1].lat, legs[i - 1].lon], [legs[i].lat, legs[i].lon]], opt).bindTooltip(tip, { sticky: true }).addTo(group);
-      }
-    } else if (item.r.pts && item.r.pts.length >= 2) {
-      L.polyline(item.r.pts, style).bindTooltip(tip, { sticky: true }).addTo(group);
+    for (const seg of segs) {
+      const opt = Object.assign({}, style);
+      if (seg.dash) opt.dashArray = "7 5";
+      L.polyline([[seg.a.lat, seg.a.lon], [seg.b.lat, seg.b.lon]], opt).bindTooltip(tip, { sticky: true }).addTo(group);
     }
     group._meshSig = sig;
     group.addTo(layerStreaks);
