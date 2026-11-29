@@ -242,6 +242,10 @@ def main():
         time.sleep(1.3)
         held_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale, shown: nodeMarkers.size}; })()")
         check(held_nodes and held_nodes["cut"] > 0 and held_nodes["stale"] == 0, f"pushes do not restore cleared nodes ({held_nodes})")
+        cdp.ev("var h=document.querySelector('#mapheard'); if (h) { h.value='1h'; h.dispatchEvent(new Event('change', {bubbles:true})); }")
+        widened = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); var stat = (document.querySelector('#mapstat') || {}).textContent || ''; var shown = Number(document.querySelector('#map').dataset.nodes) || 0; return {cut: cut, stale: stale, shown: shown, stat: stat}; })()")
+        check(widened and widened["cut"] > 0 and widened["stale"] == 0 and widened["stat"].startswith(str(widened["shown"]) + " nodes · "),
+              f"heard window does not undo the clear ({widened})")
         cdp.call("Page.reload", ignoreCache=True)
         wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && nodes.length > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 8, "reload keeps the node clear")
         reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); if (n && (Number(n[5]) || 0) <= cut) stale++; }); return {cut: cut, stale: stale}; })()")

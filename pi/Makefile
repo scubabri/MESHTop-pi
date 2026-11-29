@@ -6,8 +6,9 @@ PKG_CFLAGS := $(shell pkg-config --cflags openssl dbus-1 2>/dev/null)
 PKG_LIBS := $(shell pkg-config --libs openssl dbus-1 2>/dev/null)
 SQL_CFLAGS := $(shell pkg-config --cflags sqlite3 2>/dev/null)
 SQL_LIBS := $(shell pkg-config --libs sqlite3 2>/dev/null)
+BUILD_ID := $(shell git -C $(ROOT) rev-parse --short HEAD 2>/dev/null || echo dev)
 CXXFLAGS := -std=gnu++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-	-DMESHTOP_HAVE_DBUS=1 -I$(ROOT)/src -Isrc $(PKG_CFLAGS) $(SQL_CFLAGS)
+	-DMESHTOP_HAVE_DBUS=1 -DMESHTOP_BUILD=\"$(BUILD_ID)\" -I$(ROOT)/src -Isrc $(PKG_CFLAGS) $(SQL_CFLAGS)
 LIBS := $(PKG_LIBS) $(SQL_LIBS) -lz -lutil -pthread
 ifneq ($(SQL_LIBS),)
 CXXFLAGS += -DMESHTOP_HAVE_SQLITE=1

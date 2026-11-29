@@ -79,7 +79,13 @@ function apply(msg) {
     return;
   }
   if (msg.t === "nodes") {
-    if (msg.nodeClearAt != null && nodeClearWant == null) nodeClearAt = Number(msg.nodeClearAt) || 0;
+    // A snapshot must not wipe a clear. Show all is the only way back to 0.
+    if (msg.nodeClearAt != null) {
+      const n = Number(msg.nodeClearAt) || 0;
+      if (nodeClearWant === 0) {
+        if (n === 0) { nodeClearAt = 0; nodeClearWant = null; }
+      } else if (n > nodeClearAt) nodeClearAt = n;
+    }
     nodes = msg.nodes || [];
     if (mapReady) drawNodes();
     return;
@@ -91,13 +97,12 @@ function apply(msg) {
   if (S.nodeClearAt != null) {
     const n = Number(S.nodeClearAt) || 0;
     const prev = nodeClearAt;
-    if (nodeClearWant == null) nodeClearAt = n;
-    else if (nodeClearWant === 0) {
+    if (nodeClearWant === 0) {
       if (n === 0) { nodeClearAt = 0; nodeClearWant = null; }
-    } else if (n >= nodeClearWant) {
-      nodeClearAt = n;
-      nodeClearWant = null;
-    } else nodeClearAt = nodeClearWant; // snapshot from before the click
+    } else if (nodeClearWant != null) {
+      if (n >= nodeClearWant) { nodeClearAt = n; nodeClearWant = null; }
+      else nodeClearAt = nodeClearWant;
+    } else if (n > nodeClearAt) nodeClearAt = n;
     if (nodeClearAt !== prev && mapReady) drawNodes();
   }
   if (Number(S.pktClearAt) > rawClearAt) {
@@ -627,8 +632,9 @@ function pathAllowed(r) {
   return true;
 }
 function nodeFresh(last) {
+  // Heard window never cancels a clear. Show all is the only path back to 0.
   let cut = nodeClearAt || 0;
-  if (nodeClearWant == null && S && S.nodeClearAt != null) cut = Math.max(cut, Number(S.nodeClearAt) || 0);
+  if (nodeClearWant != null && nodeClearWant > cut) cut = nodeClearWant;
   if (!cut) return true;
   let t = Number(last) || 0;
   if (t > 0 && t < 1e11) t *= 1000; // a device clock left in seconds
@@ -761,6 +767,7 @@ function drawNodes() {
     else if (q && hits.length > 1) map.fitBounds(L.latLngBounds(hits), { padding: [48, 48], maxZoom: 12, animate: true });
   }
   if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
+  paintMapStat();
 }
 window.watchNode = (key, name, mine) => {
   if (mine) send({ op: "mynode", key, name, on: true });

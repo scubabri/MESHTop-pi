@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,10 @@ struct WsConn {
   std::atomic<bool> open{true};
   std::string out;
   size_t outOff = 0;
+  std::string host;
+  std::string why = "server stopped";
+  int whyErrno = 0;
+  unsigned closeCode = 0;
 };
 
 // One stalled browser must not freeze the radio loop. Sends are non-blocking;
@@ -98,10 +103,13 @@ static void flushWs(WsConn &c) {
     if (w < 0) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      c.why = "send";
+      c.whyErrno = errno;
       dropWs(c);
       return;
     }
     if (w == 0) {
+      c.why = "send returned 0";
       dropWs(c);
       return;
     }
@@ -409,10 +417,12 @@ void Server::client(int fd) {
     }
     gWsConnects++;
     std::fprintf(stderr, "[ws] connect host=%s origin=%s\n", req.hdr("host").c_str(), req.hdr("origin").c_str());
+    std::string peerHost = req.hdr("host");
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     auto conn = std::make_shared<WsConn>();
     conn->fd = fd;
+    conn->host = peerHost;
     {
       std::lock_guard<std::mutex> g(shared_->mu);
       shared_->clients.push_back(conn);
@@ -452,6 +462,10 @@ void Server::client(int fd) {
         }
         acc.erase(0, hdr + mask + (size_t)len);
         if (op == 0x8) {
+          unsigned code = 0;
+          if (pl.size() >= 2) code = ((unsigned char)pl[0] << 8) | (unsigned char)pl[1];
+          conn->closeCode = code;
+          conn->why = "client close" + (pl.size() > 2 ? " " + pl.substr(2) : std::string());
           conn->open = false;
           return;
         }
@@ -478,6 +492,8 @@ void Server::client(int fd) {
       if (!conn->open || !run_) break;
       if (pr < 0) {
         if (errno == EINTR) continue;
+        conn->why = "poll";
+        conn->whyErrno = errno;
         break;
       }
       if (pfd.revents & POLLOUT) {
@@ -487,17 +503,32 @@ void Server::client(int fd) {
       if (pfd.revents & POLLIN) {
         ssize_t n = ::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
         if (n < 0) {
-          if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
-        } else if (n == 0) break;
-        else takeFrames(std::string(tmp, tmp + n));
-      } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+          if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            conn->why = "recv";
+            conn->whyErrno = errno;
+            break;
+          }
+        } else if (n == 0) {
+          conn->why = "peer closed tcp";
+          break;
+        } else takeFrames(std::string(tmp, tmp + n));
+      } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        conn->why = "poll hangup revents=" + std::to_string(pfd.revents);
+        break;
+      }
       if (conn->open && wallMs() >= nextPing) {
         static const uint8_t ping[] = {'h', 'b'};
         sendWs(*conn, 0x9, ping, sizeof ping);
         nextPing = wallMs() + 10000;
       }
     }
-    std::fprintf(stderr, "[ws] disconnect\n");
+    size_t queued = 0;
+    {
+      std::lock_guard<std::mutex> g(conn->mu);
+      queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
+    }
+    std::fprintf(stderr, "[ws] disconnect host=%s reason=%s errno=%d (%s) queued=%zu close=%u\n", conn->host.c_str(),
+                 conn->why.c_str(), conn->whyErrno, conn->whyErrno ? std::strerror(conn->whyErrno) : "-", queued, conn->closeCode);
     gWsDisconnects++;
     {
       std::lock_guard<std::mutex> g(conn->mu);
@@ -521,6 +552,24 @@ void Server::client(int fd) {
   if (!handled) {
     std::string rel = req.path == "/" ? "/index.html" : req.path;
     std::string path = root_ + rel;
+    if (rel == "/index.html") {
+      std::ifstream in(path);
+      if (in) {
+        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+#ifndef MESHTOP_BUILD
+#define MESHTOP_BUILD "dev"
+#endif
+        const std::string build = MESHTOP_BUILD;
+        for (size_t at = 0; (at = body.find("__MESHTOP_BUILD__", at)) != std::string::npos;) body.replace(at, 17, build);
+        Response page;
+        page.status = 200;
+        page.type = "text/html; charset=utf-8";
+        page.body = std::move(body);
+        sendResp(fd, page);
+        ::close(fd);
+        return;
+      }
+    }
     if (root_.empty() || rel.find("..") != std::string::npos) {
       resp.status = 404;
       resp.body = "not found";

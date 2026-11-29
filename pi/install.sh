@@ -58,7 +58,8 @@ fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload
-  systemctl enable --now meshtop-pi.service
+  systemctl enable meshtop-pi.service
+  systemctl restart meshtop-pi.service
 else
   echo "systemd is not running here. The binary is installed; start meshtop-pi when systemd is up."
 fi

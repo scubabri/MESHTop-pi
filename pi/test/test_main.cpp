@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -931,6 +932,67 @@ static void testDemoHttp() {
   CHECK(sawMsg);
   auto n = corescope::counters();
   CHECK(n.connects == 0);
+  {
+    int fd = dialLocal(port);
+    CHECK(fd >= 0);
+    std::string cmd = "{\"op\":\"bench\",\"nodes\":4000,\"packets\":500}";
+    std::string req = "POST /api/cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-MESHtop: 1\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(cmd.size()) + "\r\n\r\n" + cmd;
+    send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+    char buf[256];
+    while (recv(fd, buf, sizeof buf, 0) > 0) {}
+    ::close(fd);
+    bool big = false;
+    for (int i = 0; i < 50 && !big; i++) {
+      std::string b = httpGet("127.0.0.1", port, "/api/state");
+      Json j;
+      if (Json::parse(b, j) && j.intv("nodesKnown", 0) >= 4000) big = true;
+      else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK(big);
+    std::atomic<int> frames{0};
+    std::atomic<int> dead{0};
+    auto reader = [&] {
+      int cfd = dialLocal(port);
+      if (cfd < 0) { dead++; return; }
+      std::string acc;
+      if (!wsHandshake(cfd, port, acc)) { dead++; ::close(cfd); return; }
+      auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (std::chrono::steady_clock::now() < end) {
+        pollfd p{cfd, POLLIN, 0};
+        int pr = poll(&p, 1, 500);
+        if (pr < 0) { dead++; break; }
+        if (pr == 0) continue;
+        char tmp[8192];
+        ssize_t nread = ::recv(cfd, tmp, sizeof tmp, 0);
+        if (nread <= 0) { dead++; break; }
+        frames++;
+      }
+      ::close(cfd);
+    };
+    auto quiet = [&] {
+      int cfd = dialLocal(port);
+      if (cfd < 0) { dead++; return; }
+      std::string acc;
+      if (!wsHandshake(cfd, port, acc)) { dead++; ::close(cfd); return; }
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      pollfd p{cfd, POLLIN, 0};
+      poll(&p, 1, 0);
+      if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) dead++;
+      ::close(cfd);
+    };
+    std::thread a(reader), b(reader), c(quiet);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    std::string dbg = httpGet("127.0.0.1", port, "/api/debug");
+    Json dj;
+    CHECK(Json::parse(dbg, dj));
+    CHECK(dj.intv("wsClients", 0) >= 3);
+    a.join();
+    b.join();
+    c.join();
+    CHECK(dead.load() == 0);
+    CHECK(frames.load() > 0);
+  }
   app::requestStop();
   t.join();
 }

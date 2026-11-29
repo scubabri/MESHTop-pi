@@ -82,8 +82,8 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
     }
   } else if (h.type == 2 && h.srcHash >= 0) {
     // a direct message: name the sender when exactly one contact has that 1-byte hash
-    char hx[3];
-    snprintf(hx, sizeof hx, "%02x", h.srcHash);
+    char hx[8];
+    snprintf(hx, sizeof hx, "%02x", h.srcHash & 0xFF);
     const RContact *who = nullptr;
     int count = 0;
     for (auto &c : r.contacts)

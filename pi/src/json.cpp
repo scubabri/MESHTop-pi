@@ -95,22 +95,31 @@ bool Json::boolv(const char *k, bool def) const {
   return def;
 }
 
+static void dumpU(std::string &o, unsigned c) {
+  char b[8];
+  std::snprintf(b, sizeof b, "\\u%04x", c & 0xFFFF);
+  o += b;
+}
+// Text websocket frames must be valid UTF-8. A node name with a stray byte makes
+// the browser close the socket the moment that frame arrives.
 static void dumpStr(std::string &o, const std::string &s) {
   o.push_back('"');
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\n': o += "\\n"; break;
-      case '\r': o += "\\r"; break;
-      case '\t': o += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char b[8];
-          std::snprintf(b, sizeof b, "\\u%04x", c);
-          o += b;
-        } else o.push_back((char)c);
-    }
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"') { o += "\\\""; i++; continue; }
+    if (c == '\\') { o += "\\\\"; i++; continue; }
+    if (c == '\n') { o += "\\n"; i++; continue; }
+    if (c == '\r') { o += "\\r"; i++; continue; }
+    if (c == '\t') { o += "\\t"; i++; continue; }
+    if (c < 0x20 || c == 0x7F) { dumpU(o, c); i++; continue; }
+    if (c < 0x80) { o.push_back((char)c); i++; continue; }
+    int need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 0;
+    bool ok = need > 0 && i + (size_t)need <= s.size();
+    for (int k = 1; ok && k < need; k++)
+      if (((unsigned char)s[i + k] & 0xC0) != 0x80) ok = false;
+    if (!ok) { dumpU(o, c); i++; continue; }
+    o.append(s, i, (size_t)need);
+    i += (size_t)need;
   }
   o.push_back('"');
 }

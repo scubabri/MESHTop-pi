@@ -698,7 +698,10 @@ static std::string rawSnapshot() {
 static Json buildState() {
   Json o = Json::obj();
   o["t"] = Json::str("state");
-  o["v"] = Json::str("3.1.4-pi");
+#ifndef MESHTOP_BUILD
+#define MESHTOP_BUILD "dev"
+#endif
+  o["v"] = Json::str(std::string("3.1.4-pi+") + MESHTOP_BUILD);
   o["wsClients"] = Json::integer(server.wsStats().clients);
   o["now"] = Json::integer(wallMs());
   o["conn"] = Json::str(connName());
@@ -1344,6 +1347,37 @@ static void handleCmd(const Json &j) {
   if (op == "clearTraces") {
     cfg.traceClearAt = wallMs();
     saveAll();
+    return;
+  }
+  if (op == "bench" && model.cfg.demo) {
+    int nn = j.intv("nodes", 4000);
+    int np = j.intv("packets", 500);
+    if (nn < 0) nn = 0;
+    if (nn > 8000) nn = 8000;
+    if (np < 0) np = 0;
+    if (np > 500) np = 500;
+    for (int i = 0; i < nn; i++) {
+      char key[80];
+      std::snprintf(key, sizeof key, "%064d", i);
+      std::string name = "Bench-" + std::to_string(i);
+      if (i == 7) name.push_back('\xff');  // must not kill a text websocket frame
+      model.upsertNode(key, name, (i % 5) == 0 ? "repeater" : "companion", true, 40.6 + (i % 40) * 0.01,
+                       -112.46 + (i / 40) * 0.01, wallMs() - 3600000, 2);
+    }
+    for (int i = 0; i < np; i++) {
+      st::PacketIn p;
+      p.origin = "corescope";
+      p.typeName = "ACK";
+      char hash[32];
+      std::snprintf(hash, sizeof hash, "bench%04d", i);
+      p.hash = hash;
+      char key[80];
+      std::snprintf(key, sizeof key, "%064d", i % std::max(1, nn));
+      p.pubKey = key;
+      model.handlePacket(p);
+    }
+    nodeRev++;
+    publish(true);
     return;
   }
   if (op == "clearNodes") {
