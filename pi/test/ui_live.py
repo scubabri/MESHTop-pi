@@ -231,6 +231,20 @@ def main():
           return {pz: pz, mz: mz, pe: getComputedStyle(paths).pointerEvents};
         })()""")
         check(above and above["pz"] > above["mz"] and above["pe"] == "none", f"path lines sit above markers and stay click-through ({above})")
+        dot = cdp.ev("""(() => {
+          var fx = map.getPane('fx');
+          var paths = map.getPane('paths');
+          var mid = animProgress(2, 0.25);
+          return {
+            fz: fx ? Number(getComputedStyle(fx).zIndex) : 0,
+            pz: paths ? Number(getComputedStyle(paths).zIndex) : 0,
+            whole: mid.whole,
+            partial: mid.partial,
+            frac: mid.frac
+          };
+        })()""")
+        check(dot and dot["fz"] > dot["pz"] and dot["whole"] == 0 and dot["partial"] is True and dot["frac"] > 0.4 and dot["frac"] < 0.6,
+              f"the moving dot traces a path instead of drawing it all at once ({dot})")
         inv = cdp.ev("(() => { var nodes = Number(document.querySelector('#map').dataset.nodes)||0; var paths = Number(document.querySelector('#map').dataset.traces)||0; return {nodes: nodes, paths: paths}; })()")
         check(inv and (inv["paths"] == 0 or inv["nodes"] > 0), f"paths are not drawn with zero markers ({inv})")
         leaked = cdp.ev("""(() => {

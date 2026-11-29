@@ -1157,13 +1157,25 @@ function stepAnims(now) {
   }
   return ended;
 }
-function paintSegs(a, fade, dark) {
-  for (const seg of a.segs) {
+function animProgress(n, prog) {
+  const travel = Math.min(1, Math.max(0, prog)) * n;
+  const whole = Math.min(n, Math.floor(travel + 1e-6));
+  const frac = travel - Math.floor(travel);
+  return { whole, frac, partial: prog < 1 && whole < n };
+}
+function paintSegs(a, prog, fade, dark) {
+  const segs = a.segs;
+  const n = segs.length;
+  const step = animProgress(n, prog);
+  let head = null;
+  const draw = (seg, t) => {
     const A = map.latLngToContainerPoint([seg.a.lat, seg.a.lon]);
     const B = map.latLngToContainerPoint([seg.b.lat, seg.b.lon]);
+    const x = A.x + (B.x - A.x) * t;
+    const y = A.y + (B.y - A.y) * t;
     fxCtx.beginPath();
     fxCtx.moveTo(A.x, A.y);
-    fxCtx.lineTo(B.x, B.y);
+    fxCtx.lineTo(x, y);
     fxCtx.setLineDash(seg.dash ? [7, 5] : []);
     fxCtx.strokeStyle = a.color;
     fxCtx.lineWidth = a.mine ? 3 : 2;
@@ -1171,6 +1183,21 @@ function paintSegs(a, fade, dark) {
     fxCtx.globalAlpha = (dark ? 0.55 : 0.72) * fade;
     fxCtx.stroke();
     fxCtx.setLineDash([]);
+    fxCtx.globalAlpha = 1;
+    head = { x, y };
+  };
+  const full = prog >= 1 ? n : step.whole;
+  for (let i = 0; i < full; i++) draw(segs[i], 1);
+  if (step.partial) draw(segs[step.whole], Math.max(step.frac, 0.02));
+  if (head && prog <= 1.15) {
+    fxCtx.beginPath();
+    fxCtx.arc(head.x, head.y, 4, 0, Math.PI * 2);
+    fxCtx.fillStyle = "#ffffff";
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = 2;
+    fxCtx.globalAlpha = Math.min(1, fade + 0.15);
+    fxCtx.fill();
+    fxCtx.stroke();
     fxCtx.globalAlpha = 1;
   }
 }
@@ -1233,7 +1260,7 @@ function paintFx() {
       const prog = (now - a.t0) / a.dur;
       const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
       if (fade <= 0) continue;
-      paintSegs(a, fade, dark);
+      paintSegs(a, prog, fade, dark);
       continue;
     }
     if (a.legs && a.legs.length >= 2) {
