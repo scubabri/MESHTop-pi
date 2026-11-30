@@ -755,20 +755,25 @@ function pathRouteOk(r) {
   if (mapF.source === "corescope" && radioRoute(r)) return false;
   return true;
 }
-// A drawn segment needs both ends inside the radius and both ends already
-// shown as markers. One inside point used to keep the whole line, which is
-// how Washington stayed on a Grantsville map. A hop with no marker is a gap,
-// not a solid line into empty space.
+// CoreScope-only routes stay inside the circle: both ends must be visible
+// markers and both must sit in the radius, so a distant Public chat does not
+// draw a line across the map. A packet the companion radio heard keeps its
+// whole resolved path, including hops outside that circle.
 function pathSegments(r) {
   if (!pathRouteOk(r)) return [];
   const legs = Array.isArray(r.legs) && r.legs.length >= 2
     ? r.legs
     : (r.pts || []).map((p) => ({ lat: p[0], lon: p[1], dash: false, name: "", key: "" }));
+  const heardHere = radioRoute(r);
   const out = [];
   for (let i = 1; i < legs.length; i++) {
     const a = legs[i - 1], b = legs[i];
-    if (!pointInside(a) || !pointInside(b)) continue;
-    if (!pointShown(a) || !pointShown(b)) continue;
+    if (!Number.isFinite(Number(a.lat)) || !Number.isFinite(Number(a.lon))) continue;
+    if (!Number.isFinite(Number(b.lat)) || !Number.isFinite(Number(b.lon))) continue;
+    if (!heardHere) {
+      if (!pointInside(a) || !pointInside(b)) continue;
+      if (!pointShown(a) || !pointShown(b)) continue;
+    }
     out.push({ a, b, dash: !!b.dash });
   }
   return out;

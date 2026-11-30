@@ -295,6 +295,23 @@ def main():
           return {n: segs.length, outside: outside};
         })()""")
         check(leaked and leaked["n"] == 0 and leaked["outside"] is False, f"inside radius does not draw a line to Washington ({leaked})")
+        heard_path = cdp.ev("""(() => {
+          var saved = mapF.radius;
+          mapF.radius = "area";
+          var c = (S && S.center) || [0, 0];
+          var legs = [
+            {lat: c[0] + 3, lon: c[1], key: "tigard", name: "Tigard"},
+            {lat: c[0], lon: c[1], key: "bk", name: "BK"}
+          ];
+          var radio = pathSegments({src: "radio", ts: Date.now(), obs: "Brian", legs: legs});
+          var scope = pathSegments({src: "corescope", ts: Date.now(), obs: "Shad Obs", legs: legs});
+          var far = radio.some(function (s) { return Math.abs(s.a.lat - c[0]) > 2 || Math.abs(s.b.lat - c[0]) > 2; });
+          mapF.radius = saved;
+          if (typeof drawNodes === "function") drawNodes();
+          return {radio: radio.length, far: far, scope: scope.length};
+        })()""")
+        check(heard_path and heard_path["radio"] == 1 and heard_path["far"] is True and heard_path["scope"] == 0,
+              f"a radio-heard path keeps hops outside the radius; CoreScope does not ({heard_path})")
         check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge.scope-only').length > 0") is True, "corescope markers are ringed")
         check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge:not(.scope-only)').length > 0") is True, "radio markers stay solid")
         before_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")
