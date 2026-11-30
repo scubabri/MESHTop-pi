@@ -430,6 +430,21 @@ def main():
         cdp.ev("(() => { var s=document.querySelector('#chatterScope'); s.value='area'; s.dispatchEvent(new Event('change')); return true; })()")
         time.sleep(0.5)
         check(cdp.ev("document.querySelector('#chatterScope').value") == "area", "chatter scope applies")
+        pinned = cdp.ev("""(() => {
+          var list = document.querySelector('#chatlist');
+          var box = document.querySelector('.chat-pane .composer, .chat-pane .chat-note');
+          var main = document.querySelector('main');
+          if (!list || !box || !main) return null;
+          for (var i = 0; i < 80; i++) list.insertAdjacentHTML('beforeend', "<div class='feed-item'><b>Net</b> line " + i + " of a long chatter transcript</div>");
+          var r = box.getBoundingClientRect();
+          return {
+            inView: r.top >= 0 && r.bottom <= window.innerHeight + 2,
+            listScrolls: list.scrollHeight > list.clientHeight + 20,
+            pageFits: main.scrollHeight <= window.innerHeight + 8
+          };
+        })()""")
+        check(pinned and pinned["inView"] is True and pinned["listScrolls"] is True and pinned["pageFits"] is True,
+              f"chatter composer stays on screen while the transcript scrolls ({pinned})")
 
         # My Nodes.
         cdp.ev("document.querySelector('nav button[data-s=nodes]').click()")

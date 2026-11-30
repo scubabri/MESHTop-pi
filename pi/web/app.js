@@ -321,6 +321,8 @@ function renderPackets() {
 }
 function render() {
   if (!S) return;
+  const view = document.getElementById("view");
+  if (view) view.classList.toggle("chat-screen", screen === "chatter");
   if (screen === "map") renderMap();
   else if (screen === "feed") renderFeed();
   else if (screen === "packets") {
@@ -1596,13 +1598,13 @@ function renderChatter() {
     esc(statusName[m.status] || "") + "</div>").join("");
   const composer = radioCh
     ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
-      (mine ? "<div class='pad'>" + mine + "</div>" : "")
-    : "<div class='pad small'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>";
+      (mine ? "<div class='pad chat-note'>" + mine + "</div>" : "")
+    : "<div class='pad small chat-note'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
   const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
     (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
-  $("#view").innerHTML = "<div class='split'><div class='side' id='chanlist'><div class='pad row'>" + sortButton("chatter-channels") + "</div>" + side + "</div><div><div class='row pad'><h2 style='margin:0'>" +
-    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list' id='chatlist'>" + msgs + "</div>" + composer + "</div></div>";
+  $("#view").innerHTML = "<div class='split'><div class='side' id='chanlist'><div class='pad row'>" + sortButton("chatter-channels") + "</div>" + side + "</div><div class='chat-pane'><div class='row pad chat-head'><h2 style='margin:0'>" +
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list chat-log' id='chatlist'>" + msgs + "</div>" + composer + "</div></div>";
   followChan();
   followMsg();
   wireSort("chatter-channels", renderChatter);
