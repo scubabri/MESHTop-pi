@@ -312,6 +312,63 @@ def main():
         })()""")
         check(heard_path and heard_path["radio"] == 1 and heard_path["far"] is True and heard_path["scope"] == 0,
               f"a radio-heard path keeps hops outside the radius; CoreScope does not ({heard_path})")
+        matrix = cdp.ev("""(() => {
+          var saved = {radius: mapF.radius, source: mapF.source, paths: mapF.paths, radioPaths: mapF.radioPaths, feed: S.feed, nodes: nodes};
+          var c = (S && S.center) || [40.6, -112.46];
+          var now = (S && S.now) || Date.now();
+          var origin = "f".repeat(64), near = "a".repeat(64), scopeFar = "b".repeat(64), heardFar = "c".repeat(64);
+          nodes = [
+            [near, "Tooele", "repeater", c[0], c[1], now, "radio", 0],
+            [origin, "Daniel", "repeater", c[0] + 3, c[1], 0, "path", 0],
+            [heardFar, "LocalFar", "repeater", c[0] + 2.2, c[1], now, "radio", 0],
+            [scopeFar, "Seattle", "repeater", c[0] + 4, c[1], 0, "corescope", now]
+          ];
+          var radio = {src: "radio", ts: now, obs: "Brian", legs: [
+            {lat: c[0] + 3, lon: c[1], key: origin, name: "Daniel"},
+            {lat: c[0] + 2.2, lon: c[1], key: heardFar, name: "LocalFar"},
+            {lat: c[0], lon: c[1], key: near, name: "Tooele"}
+          ], pts: [[c[0] + 3, c[1]], [c[0] + 2.2, c[1]], [c[0], c[1]]]};
+          var scope = {src: "corescope", ts: now, obs: "Shad Obs", legs: [
+            {lat: c[0] + 4, lon: c[1], key: scopeFar, name: "Seattle"},
+            {lat: c[0], lon: c[1], key: near, name: "Tooele"}
+          ], pts: [[c[0] + 4, c[1]], [c[0], c[1]]]};
+          S.feed = [radio, scope];
+          mapF.paths = true;
+          mapF.radioPaths = false;
+          function badgeOf(key) {
+            var m = nodeMarkers.get(key);
+            var b = m && m._icon && m._icon.querySelector(".node-badge");
+            if (!b) return "";
+            if (b.classList.contains("scope-only")) return "scope";
+            if (b.classList.contains("path-only")) return "path";
+            return "solid";
+          }
+          function snap(source, radius) {
+            mapF.source = source;
+            mapF.radius = radius;
+            drawNodes();
+            var segs = pathSegments(radio);
+            return {
+              origin: badgeOf(origin), heard: badgeOf(heardFar), scope: badgeOf(scopeFar),
+              radioFar: segs.some(function (s) { return Math.abs(s.a.lat - c[0]) > 2 || Math.abs(s.b.lat - c[0]) > 2; }),
+              scopeSeg: pathSegments(scope).length
+            };
+          }
+          var out = {radioArea: snap("radio", "area"), radioAll: snap("radio", "all"), bothAll: snap("both", "all"), bothArea: snap("both", "area")};
+          mapF.radius = saved.radius; mapF.source = saved.source; mapF.paths = saved.paths; mapF.radioPaths = saved.radioPaths;
+          S.feed = saved.feed; nodes = saved.nodes;
+          drawNodes();
+          return out;
+        })()""")
+        ra, rl, ba, br = (matrix or {}).get("radioArea"), (matrix or {}).get("radioAll"), (matrix or {}).get("bothAll"), (matrix or {}).get("bothArea")
+        check(ra and ra["origin"] == "path" and ra["heard"] == "solid" and ra["scope"] == "" and ra["radioFar"] is True and ra["scopeSeg"] == 0,
+              f"Radio-heard + Inside radius keeps the full path and origin, not CoreScope ({ra})")
+        check(rl and rl["origin"] == "path" and rl["heard"] == "solid" and rl["scope"] == "" and rl["radioFar"] is True and rl["scopeSeg"] == 0,
+              f"Radio-heard + Everywhere is still only radio traffic ({rl})")
+        check(ba and ba["origin"] == "path" and ba["heard"] == "solid" and ba["scope"] == "scope" and ba["radioFar"] is True and ba["scopeSeg"] == 1,
+              f"Radio + CoreScope + Everywhere draws both full paths ({ba})")
+        check(br and br["origin"] == "path" and br["heard"] == "solid" and br["scope"] == "" and br["radioFar"] is True and br["scopeSeg"] == 0,
+              f"Radio + CoreScope + Inside radius clips CoreScope and keeps the radio path ({br})")
         check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge.scope-only').length > 0") is True, "corescope markers are ringed")
         check(cdp.ev("document.querySelectorAll('.leaflet-marker-icon .node-badge:not(.scope-only)').length > 0") is True, "radio markers stay solid")
         before_radio = cdp.ev("Number(document.querySelector('#map').dataset.traces)")

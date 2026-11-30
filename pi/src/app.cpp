@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <unordered_set>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -953,6 +954,14 @@ static std::string buildNodes() {
   o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   Json arr = Json::arr();
   int n = 0;
+  // Hops on a radio-heard path need an icon even when the 50 km walk did not
+  // mark them heard. Clear nodes still hides a station it already removed.
+  std::unordered_set<std::string> onRadioPath;
+  for (auto &r : model.feed) {
+    if (r.src != "radio") continue;
+    for (auto &lg : r.legs)
+      if (!lg.key.empty()) onRadioPath.insert(lg.key);
+  }
   for (auto &node : model.nodes) {
     if (!node.hasLoc) continue;
     // Clear nodes is applied here so the first page load, the poll, and the
@@ -964,7 +973,10 @@ static std::string buildNodes() {
     // for a CoreScope marker.
     bool radioShow = node.heardRadio && (cfg.nodeClearAt <= 0 || node.last > cfg.nodeClearAt);
     bool scopeShow = node.scopeLast > 0 && (cfg.nodeClearAt <= 0 || node.scopeLast > cfg.nodeClearAt);
-    if (!self && !radioShow && !scopeShow) continue;
+    bool hadHear = node.heardRadio || node.scopeLast > 0;
+    bool cleared = cfg.nodeClearAt > 0 && hadHear && !radioShow && !scopeShow;
+    bool pathPin = !cleared && onRadioPath.count(node.key.str()) > 0;
+    if (!self && !radioShow && !scopeShow && !pathPin) continue;
     if (++n > 8000) break;
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
@@ -973,7 +985,7 @@ static std::string buildNodes() {
     e.push(Json::num(node.lat));
     e.push(Json::num(node.lon));
     e.push(Json::integer(node.last));
-    const char *nsrc = node.heardRadio && node.fromScope ? "both" : node.heardRadio ? "radio" : node.fromScope ? "corescope" : "";
+    const char *nsrc = node.heardRadio && node.fromScope ? "both" : node.heardRadio ? "radio" : node.fromScope ? "corescope" : "path";
     e.push(Json::str(nsrc));
     e.push(Json::integer(node.scopeLast));
     arr.push(std::move(e));

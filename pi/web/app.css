@@ -190,6 +190,10 @@ dd { margin: 0; }
   background: #163044 !important;
   box-shadow: inset 0 0 0 2px #7eb6ff, 0 1px 3px rgba(0, 0, 0, .45);
 }
+.node-badge.path-only {
+  background: #24180c !important;
+  box-shadow: inset 0 0 0 2px #e0a04a, 0 1px 3px rgba(0, 0, 0, .45);
+}
 .map-filter {
   position: absolute; z-index: 650; top: 78px; left: 10px; width: 210px;
   max-height: calc(100% - 78px - 52px);

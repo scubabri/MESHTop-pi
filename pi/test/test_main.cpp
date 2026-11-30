@@ -470,17 +470,16 @@ static void testFarPrefixNotHeard() {
   CHECK(!m.findKey(pnw)->heardRadio);
   CHECK(m.findKey(pnw)->last == T - 1000);
   CHECK(!m.feed.empty());
-  bool sawLocal = false;
+  // The sender is outside the 50 km walk, so it is not heard, but the path
+  // still starts there and still includes the Utah hop.
+  bool sawLocal = false, sawSender = false;
   for (auto &lg : m.feed[0].legs) {
-    CHECK(lg.lat < 45.0);
     if (lg.name.find("ERC-FMND") != std::string::npos) sawLocal = true;
+    if (lg.key == pnw || lg.lat > 45.0) sawSender = true;
   }
   CHECK(sawLocal);
-  for (size_t i = 1; i < m.feed[0].legs.size(); i++) {
-    CHECK(std::fabs(m.feed[0].legs[i].lat - m.feed[0].legs[i - 1].lat) < 1.0);
-    CHECK(std::fabs(m.feed[0].legs[i].lon - m.feed[0].legs[i - 1].lon) < 1.0);
-  }
-  // The prefix matches only the distant node. No solid jump across the map.
+  CHECK(sawSender);
+  // The prefix matches only the distant node. Draw it. Do not mark it heard.
   st::PacketIn onlyFar;
   onlyFar.origin = "radio";
   onlyFar.typeName = "REQ";
@@ -492,15 +491,13 @@ static void testFarPrefixNotHeard() {
   m.handlePacket(onlyFar);
   CHECK(!m.findKey(pnw)->heardRadio);
   CHECK(m.findKey(pnw)->last == T - 1000);
-  for (auto &r : m.feed)
-    if (r.src == "radio")
-      for (auto &lg : r.legs) CHECK(lg.lat < 45.0);
-  for (size_t i = 1; i < m.feed[0].legs.size(); i++) {
-    double dlat = m.feed[0].legs[i].lat - m.feed[0].legs[i - 1].lat;
-    double dlon = m.feed[0].legs[i].lon - m.feed[0].legs[i - 1].lon;
-    CHECK(std::fabs(dlat) < 1.0);
-    CHECK(std::fabs(dlon) < 1.0);
+  bool farLeg = false, nearLeg = false;
+  for (auto &lg : m.feed[0].legs) {
+    if (lg.lat > 45.0) farLeg = true;
+    if (lg.lat < 45.0) nearLeg = true;
   }
+  CHECK(farLeg);
+  CHECK(nearLeg);
   int64_t pnwBefore = m.findKey(pnw)->last;
   st::PacketIn scope;
   scope.origin = "corescope";
@@ -524,6 +521,75 @@ static void testFarPrefixNotHeard() {
       }
   CHECK(scopeFar);
   CHECK(scopeNear);
+}
+
+static void testRadioPathKeepsDistantOrigin() {
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.cfg.radiusMi = 30;
+  m.center = {40.60, -112.46};
+  std::string me(64, 'c');
+  std::string local(64, '1');
+  std::string cedar(64, '2');
+  std::string sender(64, '3');
+  std::string ambA(64, '0');
+  std::string ambB(64, '0');
+  ambA[0] = 'a'; ambA[1] = 'b'; ambA[2] = 'c'; ambA[3] = '1';
+  ambB[0] = 'a'; ambB[1] = 'b'; ambB[2] = 'c'; ambB[3] = '2';
+  m.upsertNode(me, "BK", "companion", true, 40.60, -112.46, T - 1000, 1);
+  m.upsertNode(local, "Tooele", "repeater", true, 40.68, -112.50, T - 1000, 0);
+  m.upsertNode(cedar, "Cedar City", "repeater", true, 37.70, -113.06, T - 1000, 0);
+  m.upsertNode(sender, "Daniel/JUA1", "repeater", true, 38.40, -112.70, T - 1000, 0);
+  m.upsertNode(ambA, "West-A", "repeater", true, 39.10, -113.40, T - 1000, 0);
+  m.upsertNode(ambB, "West-B", "repeater", true, 41.90, -113.90, T - 1000, 0);
+  st::PacketIn p;
+  p.origin = "radio";
+  p.typeName = "GRP_TXT";
+  p.hash = "full";
+  p.sender = "Daniel/JUA1";
+  p.channel = "Public";
+  p.hops = {cedar.substr(0, 4), "abc", local.substr(0, 4)};
+  p.observerId = me;
+  p.observerName = "Your radio";
+  m.handlePacket(p);
+  CHECK(m.findKey(local)->heardRadio);
+  CHECK(!m.findKey(cedar)->heardRadio);
+  CHECK(!m.findKey(sender)->heardRadio);
+  CHECK(!m.findKey(ambA)->heardRadio);
+  CHECK(!m.findKey(ambB)->heardRadio);
+  CHECK(m.findKey(cedar)->last == T - 1000);
+  CHECK(m.findKey(sender)->last == T - 1000);
+  bool sawSender = false, sawCedar = false, sawLocal = false, sawRadio = false, dashed = false;
+  CHECK(!m.feed.empty());
+  for (auto &lg : m.feed[0].legs) {
+    if (lg.key == sender) sawSender = true;
+    if (lg.key == cedar) sawCedar = true;
+    if (lg.key == local) sawLocal = true;
+    if (lg.key == me) sawRadio = true;
+    if (lg.dash) dashed = true;
+    CHECK(lg.name.find("West-A") == std::string::npos);
+    CHECK(lg.name.find("West-B") == std::string::npos);
+  }
+  CHECK(sawSender);
+  CHECK(sawCedar);
+  CHECK(sawLocal);
+  CHECK(sawRadio);
+  CHECK(dashed);
+  st::PacketIn scope;
+  scope.origin = "corescope";
+  scope.typeName = "GRP_TXT";
+  scope.hash = "scope-full";
+  scope.pubKey = sender;
+  scope.sender = "Daniel/JUA1";
+  scope.hops = {cedar.substr(0, 4)};
+  scope.resolved = {cedar};
+  scope.observerId = "obs";
+  scope.observerName = "Shad";
+  m.handlePacket(scope);
+  CHECK(!m.findKey(cedar)->heardRadio);
+  CHECK(!m.findKey(sender)->heardRadio);
+  CHECK(m.findKey(sender)->scopeLast == T);
 }
 
 static void testCoreScopePathNotRadio() {
@@ -1372,6 +1438,7 @@ int main() {
   testCoreScopeOriginatorOnly();
   testResolvedPathsDraw();
   testFarPrefixNotHeard();
+  testRadioPathKeepsDistantOrigin();
   testCoreScopePathNotRadio();
   testPacketPathRecordsHops();
   testCompanionRxListed();

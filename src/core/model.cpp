@@ -481,9 +481,9 @@ void Model::handlePacket(const PacketIn &p) {
   std::string label;
   Group g = groupOfType(p.typeName, label);
 
-  // Path hashes are the first 1-3 bytes of a key, so several nodes can share one. Walk from the
-  // receiver backward and keep the nearest located match, the same way the panel's route view does.
-  // Unresolved hops are skipped; the line is drawn between the positions we do have.
+  // Path hashes are the first 1-3 bytes of a key, so several nodes can share one. A radio
+  // hear is still only the 50 km walk from this radio. The drawn radio path also keeps a hop
+  // when exactly one directory node has that prefix, and leaves an ambiguous prefix as a gap.
   std::string senderKey = lower(p.pubKey);
   std::string oid = lower(p.observerId);
   LatLon here = center;
@@ -537,6 +537,17 @@ void Model::handlePacket(const PacketIn &p) {
     }
     return only;
   };
+    auto exactNamed = [&](const std::string &q0) -> Node * {
+      std::string q = lower(trim(q0));
+      if (q.empty()) return nullptr;
+      Node *only = nullptr;
+      for (auto &n : nodes) {
+        if (!n.hasLoc || lower(n.name.str()) != q) continue;
+        if (only) return nullptr;
+        only = &n;
+      }
+      return only;
+    };
   if (p.origin == "radio") {
     // Full path, in order: sender, every hop, then this radio. Unplaced hops stay as a dashed bridge.
     LatLon radioAt = center;
@@ -560,14 +571,17 @@ void Model::handlePacket(const PacketIn &p) {
         haveSender = true;
         if (senderName.empty()) senderName = s->name.str();
       }
-    } else if (Node *s = findByName(!p.sender.empty() ? p.sender : p.name); s && s->hasLoc) {
+    } else if (Node *s = exactNamed(!p.sender.empty() ? p.sender : p.name)) {
       senderAt = {s->lat, s->lon};
       haveSender = true;
       senderHeardKey = s->key.str();
       if (senderName.empty()) senderName = s->name.str();
     }
+    if (haveSender && milesBetween(radioAt, senderAt) > MAX_HOP_MILES && milesBetween(center, senderAt) > MAX_HOP_MILES)
+      haveSender = false;
     struct H {
       bool ok = false;
+      bool heard = false;
       LatLon ll{};
       std::string key, name;
     };
@@ -584,11 +598,35 @@ void Model::handlePacket(const PacketIn &p) {
         continue;
       }
       hs[i].ok = true;
+      hs[i].heard = true;
       hs[i].ll = {n->lat, n->lon};
       hs[i].key = n->key.str();
       hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
       noteHeardNow(hs[i].key);
       anchor = hs[i].ll;
+    }
+    // One directory position for a hop the walk did not place. Two matches, or
+    // none, stay a dashed gap. This does not mark the node heard.
+    auto uniqueLocated = [&](const std::string &prefix) -> Node * {
+      Node *only = nullptr;
+      std::string pfx = lower(prefix);
+      if (pfx.empty()) return nullptr;
+      for (auto &n : nodes) {
+        if (!n.hasLoc || !startsWith(n.key, pfx)) continue;
+        if (milesBetween(radioAt, {n.lat, n.lon}) > MAX_HOP_MILES && milesBetween(center, {n.lat, n.lon}) > MAX_HOP_MILES) continue;
+        if (only) return nullptr;
+        only = &n;
+      }
+      return only;
+    };
+    for (size_t i = 0; i < hs.size(); i++) {
+      if (hs[i].ok) continue;
+      Node *n = uniqueLocated(p.hops[i]);
+      if (!n) continue;
+      hs[i].ok = true;
+      hs[i].ll = {n->lat, n->lon};
+      hs[i].key = n->key.str();
+      hs[i].name = n->name.empty() ? p.hops[i] : n->name.str();
     }
     struct Stop {
       bool known;
@@ -596,20 +634,18 @@ void Model::handlePacket(const PacketIn &p) {
       std::string name, key;
     };
     std::vector<Stop> stops;
-    // The walk above starts at the radio. The sender joins only when that same
-    // chain reaches them. Otherwise the line would start hundreds of miles away
-    // and the local hops would be dropped as a "jump".
+    // Heard only walks out from the radio. A sender beyond that chain is still
+    // the start of the drawn path when the directory has one position for them.
     LatLon chainAt = radioAt;
     bool haveChain = haveRadio;
     for (int i = (int)hs.size() - 1; i >= 0; --i) {
-      if (!hs[i].ok) continue;
+      if (!hs[i].heard) continue;
       chainAt = hs[i].ll;
       haveChain = true;
     }
-    if (haveSender && haveChain && milesBetween(senderAt, chainAt) <= RADIO_RF_MILES) {
-      noteHeardNow(senderHeardKey);
-      stops.push_back({true, senderAt, senderName.empty() ? senderHeardKey.substr(0, 8) : senderName, senderHeardKey});
-    }
+    if (haveSender && haveChain && milesBetween(senderAt, chainAt) <= RADIO_RF_MILES) noteHeardNow(senderHeardKey);
+    if (haveSender)
+      stops.push_back({true, senderAt, senderName.empty() ? (senderHeardKey.size() >= 8 ? senderHeardKey.substr(0, 8) : senderHeardKey) : senderName, senderHeardKey});
     for (size_t i = 0; i < hs.size(); i++) {
       if (hs[i].ok) stops.push_back({true, hs[i].ll, hs[i].name, hs[i].key});
       else stops.push_back({false, {}, p.hops[i], {}});
@@ -622,7 +658,6 @@ void Model::handlePacket(const PacketIn &p) {
     std::string pending;
     bool gap = false;
     bool started = false;
-    LatLon lastLL{};
     for (auto &s : stops) {
       if (!s.known) {
         if (!pending.empty()) pending += " ";
@@ -630,8 +665,10 @@ void Model::handlePacket(const PacketIn &p) {
         gap = true;
         continue;
       }
-      // A dashed label is fine for a missing hop. A line of hundreds of miles is not.
-      if (started && milesBetween(lastLL, s.ll) > RADIO_RF_MILES) continue;
+      if (started && !gap && !s.key.empty() && s.key == legs.back().key) {
+        pending.clear();
+        continue;
+      }
       if (!started) {
         legs.push_back({s.ll.lat, s.ll.lon, false, s.name, s.key});
         started = true;
@@ -640,7 +677,6 @@ void Model::handlePacket(const PacketIn &p) {
       }
       pending.clear();
       gap = false;
-      lastLL = s.ll;
       push(s.ll, s.key, true);
     }
   } else if (p.origin == "corescope" || p.origin.empty()) {

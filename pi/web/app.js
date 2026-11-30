@@ -534,10 +534,11 @@ function glyph(kind) {
   }
   return "<span class='node-q'>?</span>";
 }
-function badge(kind, name, hit, scopeOnly) {
+function badge(kind, name, hit, scopeOnly, pathOnly) {
   const bg = kind === "companion" ? nameColor(name || "Companion") : NODE_DISC;
   const inner = kind === "companion" ? esc(initials(name)) : glyph(kind);
-  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + (hit ? " hit" : "") + (scopeOnly ? " scope-only" : "") + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
+  const extra = (hit ? " hit" : "") + (scopeOnly ? " scope-only" : "") + (pathOnly ? " path-only" : "");
+  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + extra + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
 }
 function markerIcon(html) {
   const px = pinPxNow;
@@ -680,6 +681,8 @@ function queryHit(name, key) {
 }
 function radioRoute(r) {
   if (!r) return false;
+  // Source wins. A CoreScope copy is not radio-heard just because a hop is named like the radio.
+  if (r.src === "corescope" || r.src === "demo") return false;
   if (r.src === "radio") return true;
   if (/your radio/i.test(r.obs || "")) return true;
   if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
@@ -722,12 +725,32 @@ function showMode(n) {
   if (scope) return "scope";
   return "";
 }
-function nodePasses(n) {
+function pinMode(n) {
+  if (radioVisible(n)) return "radio";
+  if (scopeVisible(n)) return "scope";
+  return "path";
+}
+// Vertices of a radio-heard packet. Source Radio-heard uses only these routes.
+// Inside radius does not clip them. CoreScope-only routes never add pins.
+function radioPathPinKeys() {
+  const keys = new Set();
+  if (!S || (mapF && mapF.source === "corescope")) return keys;
+  for (const r of S.feed || []) {
+    if (!radioRoute(r) || !traceVisible(r)) continue;
+    for (const lg of r.legs || []) {
+      if (lg && lg.key) keys.add(String(lg.key).toLowerCase());
+    }
+  }
+  return keys;
+}
+function nodePasses(n, pinKeys) {
   if (!n || !n[0]) return false;
   const kind = stationKind(n[2]);
   const ll = [n[3], n[4]];
-  if (!finiteLL(ll) || mapF.types[kind] === false || !inArea(ll)) return false;
+  if (!finiteLL(ll) || mapF.types[kind] === false) return false;
   if (isSelfKey(n[0])) return true;
+  if (pinKeys && pinKeys.has(String(n[0]).toLowerCase())) return true;
+  if (!inArea(ll)) return false;
   return showMode(n) !== "";
 }
 function rememberShown(key, ll) {
@@ -755,10 +778,10 @@ function pathRouteOk(r) {
   if (mapF.source === "corescope" && radioRoute(r)) return false;
   return true;
 }
-// CoreScope-only routes stay inside the circle: both ends must be visible
-// markers and both must sit in the radius, so a distant Public chat does not
-// draw a line across the map. A packet the companion radio heard keeps its
-// whole resolved path, including hops outside that circle.
+// Source and Where:
+//   Radio-heard: only packets this radio heard, full path and origin, inside or outside the circle.
+//   Radio + CoreScope, Everywhere: every route, full path.
+//   Radio + CoreScope, Inside radius: CoreScope stays in the circle. A radio-heard packet keeps its whole path.
 function pathSegments(r) {
   if (!pathRouteOk(r)) return [];
   const legs = Array.isArray(r.legs) && r.legs.length >= 2
@@ -894,6 +917,7 @@ function drawNodes() {
   const hits = [];
   shownKeys = new Set();
   shownPts = [];
+  const pinKeys = radioPathPinKeys();
   for (const n of nodes) {
     const key = n[0];
     if (!key) continue;
@@ -901,18 +925,19 @@ function drawNodes() {
     const kind = stationKind(role);
     const name = n[1] || key.slice(0, 8);
     const ll = [n[3], n[4]];
-    if (!nodePasses(n)) continue;
-    const mode = isSelfKey(key) ? "radio" : showMode(n);
+    if (!nodePasses(n, pinKeys)) continue;
+    const onPath = pinKeys.has(String(key).toLowerCase());
+    const mode = isSelfKey(key) ? "radio" : (onPath ? pinMode(n) : showMode(n));
     seen.add(key);
     rememberShown(key, ll);
     const hit = queryHit(name, key);
     if (hit) hits.push(ll);
     const dist = miles(center, ll).toFixed(1);
-    const via = mode === "scope" ? "CoreScope" : "radio";
+    const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
       "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
-    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope"), html);
+    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope", mode === "path"), html);
   }
   const self = selfRadio();
   let haveSelf = false;
