@@ -28,6 +28,19 @@ that draws on outside work.
 | [ESP-IDF](https://github.com/espressif/esp-idf) v5.5 (rebuilt with the settings below; its FatFs with exFAT switched on) | Apache-2.0 (FatFs: ChaN's BSD-style licence) |
 | Montserrat font (as shipped with LVGL) | SIL Open Font License 1.1 |
 
+## Raspberry Pi service
+
+The Pi build (`pi/`) links the system libraries and vendors one browser library. No panel code was replaced.
+
+| Piece | Licence | How it's used |
+|---|---|---|
+| [Leaflet](https://leafletjs.com/) 1.9.4 (`pi/web/vendor`) | BSD-2-Clause | Map in the browser. The files are the upstream distro, licence header intact. |
+| OpenSSL | Apache-2.0 | HTTPS and the CoreScope WebSocket, from the OS package. Not shipped. |
+| BlueZ (libdbus) | GPL-2.0 | Talks to the system's `bluetoothd` over D-Bus. Not copied into the binary beyond linking the D-Bus client library. |
+| zlib | zlib | Gzip inside an offline PMTiles pack. |
+
+The companion frames, the CoreScope field names, and the chat-log lines are the same protocol as the panel (see the table above). No MeshCore or CoreScope source is compiled in.
+
 ## Data and services
 
 - Map tiles © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL), served by

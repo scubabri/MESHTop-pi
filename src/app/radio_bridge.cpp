@@ -26,13 +26,25 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
   contactsSig = sig;
   for (auto &c : r.contacts) {
     if (c.key.empty()) continue;
-    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, c.lastAdvert);
+    // last_advert / lastmod are the radio's clock (seconds since its RTC). That clock is
+    // often unset or running fast, which used to leave the node newer than Clear nodes.
+    int64_t now = m.nowMs ? m.nowMs() : 0;
+    auto plausible = [&](int64_t t) { return t > 0 && (now <= 0 || t <= now + 120000); };
+    int64_t heard = c.lastAdvert;
+    if (!plausible(heard) && plausible(c.lastMod)) heard = c.lastMod;
+    else if (heard <= 0) heard = c.lastMod;
+    // The contact list is not an advert the radio just received. Name and position
+    // are useful for resolving a path; they do not make the node radio-heard.
+    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 0);
   }
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in
     bool own = r.hasSelfLoc && !(r.selfLat == 0 && r.selfLon == 0);
+    // The companion is this station, not a node that has to be heard again.
+    // A zero timestamp made Heard: 15 min hide BK until the map was panned.
+    int64_t now = m.nowMs ? m.nowMs() : 0;
     m.upsertNode(r.selfKey, r.selfName.empty() ? "Your radio" : r.selfName, "companion", true, own ? r.selfLat : m.center.lat,
-                 own ? r.selfLon : m.center.lon, 0);
+                 own ? r.selfLon : m.center.lon, now > 0 ? now : 0, 1);
   }
   return true;
 }
@@ -50,6 +62,10 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
   p.snr = h.snr;
   p.observerId = r.selfKey;
   p.observerName = "Your radio";
+  p.origin = "radio";
+  p.rawHex = h.raw;
+  p.hasRssi = true;
+  p.rssi = h.rssi;
   if (h.type == 4) {
     p.pubKey = h.key;
     p.name = h.name;
@@ -61,10 +77,16 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
     p.sender = h.sender;
     p.text = h.text;
     p.noChatter = true;  // CHATTER is hidden (MESH shows your radio's chats); keyword and @mention alerts still run
+    if (p.text.empty() && p.channel.empty()) {
+      char b[40];
+      if (h.chanPrefix >= 0) std::snprintf(b, sizeof b, "channel (no key) %02x", h.chanPrefix & 0xFF);
+      else std::snprintf(b, sizeof b, "channel (no key)");
+      p.sender = b;
+    }
   } else if (h.type == 2 && h.srcHash >= 0) {
     // a direct message: name the sender when exactly one contact has that 1-byte hash
-    char hx[3];
-    snprintf(hx, sizeof hx, "%02x", h.srcHash);
+    char hx[8];
+    snprintf(hx, sizeof hx, "%02x", h.srcHash & 0xFF);
     const RContact *who = nullptr;
     int count = 0;
     for (auto &c : r.contacts)
@@ -72,10 +94,13 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
         who = &c;
         count++;
       }
-    if (count == 1) p.name = who->name.str();
+    if (count == 1) {
+      p.name = who->name.str();
+      p.pubKey = who->key.str();
+    }
   }
   m.handlePacket(p);
-  if (h.type == 4 && !h.key.empty() && h.role) m.upsertNode(h.key, "", roleFor(h.role), false, 0, 0, 0);
+  if (h.type == 4 && !h.key.empty() && h.role) m.upsertNode(h.key, "", roleFor(h.role), false, 0, 0, 0, 1);
 }
 
 void radioOnlyCards(Model &m) {
@@ -109,6 +134,7 @@ void clearForSourceSwitch(Model &m) {
   m.myCards.clear();
   m.directoryReady = false;
   m.resetLive();
+  m.forgetHeardStamps();
   contactsSig = 0;
 }
 

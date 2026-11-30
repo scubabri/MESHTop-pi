@@ -1,0 +1,2333 @@
+"use strict";
+const $ = (s) => document.querySelector(s);
+let S = null;
+let nodes = [];
+let screen = (location.hash || "#map").slice(1);
+let ws;
+let map, layerNodes, layerObs, layerStreaks, tileLayer;
+let mapReady = false;
+let seenToast = 0;
+let toastedUpTo = 0;
+let primedToasts = false;
+let meshTab = "chats";
+let openConv = "";
+let openChan = "";
+let pickedRepeater = "";
+let link = "connecting";
+let lastPush = 0;
+let pollTimer = null;
+let connectTimer = null;
+let wsStarted = 0;
+let reconnectDelay = 1000;
+let via = "ws";
+let wsNote = "starting";
+let traceClearAt = 0;
+let nodeClearAt = 0;
+let nodeClearWant = null; // null: follow the server. A number: the clear we asked for, until the server agrees.
+let feedOpen = false;
+try { feedOpen = localStorage.getItem("meshtop-feed-open") === "1"; } catch (e) {}
+let rawLog = [];
+let rawFrozen = null;
+let rawSeq = 0;
+let rawClearAt = 0;
+let rawPaused = false;
+let rawSrc = "all";
+let rawType = "all";
+let rawOpen = 0;
+
+function send(op) {
+  const body = JSON.stringify(op);
+  const socketLive = ws && ws.readyState === 1 && link === "live" && ws.bufferedAmount < 256000;
+  if (socketLive) ws.send(body);
+  else fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body });
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function when(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString();
+}
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+}
+function miles(a, b) {
+  const R = 3958.8, p = Math.PI / 180;
+  const dLat = (b[0] - a[0]) * p, dLon = (b[1] - a[1]) * p;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * p) * Math.cos(b[0] * p) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
+}
+
+function apply(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (via === "ws") {
+    lastPush = Date.now();
+    if (link !== "live") {
+      link = "live";
+      stopPoll();
+    }
+  }
+  if (msg.t === "raw" || msg.t === "packets") {
+    mergePackets(msg.items || msg.packets || []);
+    return;
+  }
+  if (msg.t === "nodes") {
+    // A snapshot must not wipe a clear. Show all is the only way back to 0.
+    if (msg.nodeClearAt != null) {
+      const n = Number(msg.nodeClearAt) || 0;
+      if (nodeClearWant === 0) {
+        if (n === 0) { nodeClearAt = 0; nodeClearWant = null; }
+      } else if (n > nodeClearAt) nodeClearAt = n;
+    }
+    nodes = msg.nodes || [];
+    if (mapReady) drawNodes();
+    return;
+  }
+  if (msg.t && msg.t !== "state") return;
+  const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
+  S = msg;
+  if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
+  if (S.nodeClearAt != null) {
+    const n = Number(S.nodeClearAt) || 0;
+    const prev = nodeClearAt;
+    if (nodeClearWant === 0) {
+      if (n === 0) { nodeClearAt = 0; nodeClearWant = null; }
+    } else if (nodeClearWant != null) {
+      if (n >= nodeClearWant) { nodeClearAt = n; nodeClearWant = null; }
+      else nodeClearAt = nodeClearWant;
+    } else if (n > nodeClearAt) nodeClearAt = n;
+    if (nodeClearAt !== prev && mapReady) drawNodes();
+  }
+  if (Number(S.pktClearAt) > rawClearAt) {
+    rawClearAt = Number(S.pktClearAt);
+    rawLog = rawLog.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    if (rawFrozen) rawFrozen = rawFrozen.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+  }
+  if (Array.isArray(S.packets) || Array.isArray(S.raw)) mergePackets(Array.isArray(S.packets) ? S.packets : S.raw);
+  paintChrome();
+  showServerToasts();
+  if (S.alerts && S.alerts[0]) {
+    const id = S.alerts[0].ts + S.alerts[0].title;
+    if (id !== prevAlert && S.alerts[0].ts !== seenToast) {
+      seenToast = S.alerts[0].ts;
+      toast(S.alerts[0].title, S.alerts[0].body);
+      if (S.settings && S.settings.alertSound) beep();
+    }
+  }
+  render();
+  refreshMapLive();
+}
+function showServerToasts() {
+  const list = (S && S.toasts) || [];
+  if (!primedToasts) {
+    primedToasts = true;
+    for (const t of list) if (t.ts > toastedUpTo) toastedUpTo = t.ts;
+    return;
+  }
+  for (const t of list) {
+    if (!t.ts || t.ts <= toastedUpTo) continue;
+    toastedUpTo = t.ts;
+    toast(t.text, "");
+  }
+}
+function paintChrome() {
+  const pill = $("#pill");
+  if (!S) return;
+  if (link !== "live") {
+    pill.className = "pill down";
+    pill.textContent = link === "polling" ? "polling" : link === "connecting" ? "connecting" : "reconnecting";
+  } else {
+    pill.className = "pill " + (S.conn || "wait");
+    pill.textContent = S.conn === "demo" ? "demo" : S.conn === "live" ? "live" : S.conn === "err" ? "offline" : "connecting";
+  }
+  const src = S.source === "radio" ? "Radio only" : S.source === "corescope" ? "CoreScope only" : "CoreScope + radio";
+  $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
+  const ppm = $("#ppm");
+  ppm.textContent = (S.ppm || 0) + " pkt/min · " + (S.nodesKnown || 0) + " nodes";
+  const wx = document.getElementById("wx");
+  if (wx) {
+    const w = S.weather || {};
+    wx.textContent = w.ok ? (w.temp || "") + "  " + (w.rh || "") + "  " + (w.wind || "") : (w.on ? (w.status || "weather") : "");
+    wx.title = w.line || w.status || "";
+  }
+  ppm.dataset.now = String(S.now || 0);
+  noteClock(S.clock);
+}
+function viewBusy() {
+  const a = document.activeElement;
+  const view = document.getElementById("view");
+  if (!a || !view || !view.contains(a)) return false;
+  const t = a.tagName;
+  return t === "INPUT" || t === "TEXTAREA" || t === "SELECT";
+}
+// The header clock follows the Pi's configured time zone (the server stamps HH:MM:SS).
+// Tick it here so it moves every second even when no new packets arrive, and across tab switches.
+let clockAnchor = null;
+function noteClock(text) {
+  const m = /^(\d{2}):(\d{2}):(\d{2})$/.exec(text || "");
+  if (!m) return;
+  const secs = (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+  const shown = clockAnchor ? clockNowSecs() : null;
+  let drift = shown == null ? 99 : shown - secs;
+  if (drift > 43200) drift -= 86400;
+  if (drift < -43200) drift += 86400;
+  if (shown == null || Math.abs(drift) > 1) clockAnchor = { at: Date.now(), secs };
+  paintClock();
+}
+function clockNowSecs() {
+  const add = Math.floor((Date.now() - clockAnchor.at) / 1000);
+  return (clockAnchor.secs + add) % 86400;
+}
+function paintClock() {
+  const el = $("#clock");
+  if (!el || !clockAnchor) return;
+  const s = clockNowSecs();
+  const p = (n) => String(n).padStart(2, "0");
+  el.textContent = p(Math.floor(s / 3600)) + ":" + p(Math.floor((s % 3600) / 60)) + ":" + p(s % 60);
+}
+setInterval(paintClock, 1000);
+function toast(title, body) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.innerHTML = "<strong>" + esc(title) + "</strong><div class='small'>" + esc(body || "") + "</div>";
+  $("#toasts").prepend(el);
+  setTimeout(() => el.remove(), 8000);
+}
+function beep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(ctx.destination); g.gain.value = 0.04;
+    o.start(); o.stop(ctx.currentTime + 0.12);
+  } catch (e) {}
+}
+
+function mergePackets(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const have = new Set();
+  for (const r of rawLog) if (r && r.seq) have.add(r.seq);
+  let added = false;
+  for (const it of list) {
+    if (!it) continue;
+    if (rawClearAt && it.ts && Number(it.ts) <= rawClearAt) continue;
+    const seq = Number(it.seq) || 0;
+    if (seq && have.has(seq)) continue;
+    if (seq) have.add(seq);
+    rawLog.push(it);
+    if (seq > rawSeq) rawSeq = seq;
+    added = true;
+  }
+  trimRawLog();
+  if (!added || rawPaused) return;
+  if (screen === "packets") renderPackets();
+}
+function trimRawLog() {
+  const radio = [];
+  const other = [];
+  for (const r of rawLog) (r && r.src === "radio" ? radio : other).push(r);
+  const keepR = radio.length > 120 ? radio.slice(radio.length - 120) : radio;
+  const keepO = other.length > 500 ? other.slice(other.length - 500) : other;
+  rawLog = keepR.concat(keepO);
+  rawLog.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+}
+function packetRows() {
+  return rawPaused && rawFrozen ? rawFrozen : rawLog;
+}
+let rawInRadius = false;
+// Same center and radius the map uses for Inside radius. A packet stays when
+// any located hop is inside, including a path that started outside.
+function packetTouchesRadius(path, center, radiusMi) {
+  const c = center && center.length >= 2 ? center : [0, 0];
+  const rad = Number(radiusMi);
+  const limit = rad > 0 ? rad : 30;
+  if (!Array.isArray(path) || !path.length) return false;
+  return path.some((p) => Array.isArray(p) && p.length >= 2 && miles(c, [Number(p[0]), Number(p[1])]) <= limit);
+}
+function packetInRadius(r) {
+  if (!rawInRadius) return true;
+  return packetTouchesRadius(r && r.path, S && S.center, S && S.radiusMi);
+}
+function renderPackets() {
+  const srcs = ["all", "radio", "corescope", "demo"];
+  const types = ["all"];
+  const viewRows = packetRows();
+  for (const r of viewRows) if (r && r.type && types.indexOf(r.type) < 0) types.push(r.type);
+  for (const t of ["ADVERT", "GRP_TXT", "TXT_MSG", "TRACE", "PATH"]) if (types.indexOf(t) < 0) types.push(t);
+  if (rawType !== "all" && types.indexOf(rawType) < 0) rawType = "all";
+  const chips = srcs.map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
+    "<button data-radius='1' class='" + (rawInRadius ? "on" : "") + "'>In Radius</button>" +
+    types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
+  const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
+  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType) && packetInRadius(r));
+  const seen = Number(S && S.linesSeen) || 0;
+  const radioHeard = Number(S && S.pktFromRadio) || 0;
+  const coreHeard = Number(S && S.pktFromCore) || 0;
+  const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
+    const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
+    const rssi = r.rssi == null ? "" : " · " + r.rssi + " dBm";
+    return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
+      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
+      "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
+      "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
+  }).join("");
+  const empty = rows ? "" : (viewRows.length
+    ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
+    : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
+  const countLabel = rawPaused
+    ? (matched.length + " shown · " + viewRows.length + " paused · " + rawLog.length + " buffered")
+    : ((rawInRadius ? matched.length + " in radius · " : "") + rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
+  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
+    "<div class='chips row' id='rawchips'>" + chips + "</div>" +
+    "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
+    sortButton("packets") + "<span class='small'>" + countLabel + "</span></div></div>" +
+    "<div class='list' id='rawlist'>" + (rows || empty) + "</div>";
+  follow();
+  wireSort("packets", renderPackets);
+  document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
+    if (b.dataset.src) rawSrc = b.dataset.src;
+    if (b.dataset.ty) rawType = b.dataset.ty;
+    if (b.dataset.radius) rawInRadius = !rawInRadius;
+    renderPackets();
+  });
+  const pause = document.getElementById("rawpause");
+  if (pause) pause.onclick = () => {
+    rawPaused = !rawPaused;
+    rawFrozen = rawPaused ? rawLog.slice() : null;
+    renderPackets();
+  };
+  const clear = document.getElementById("rawclear");
+  if (clear) clear.onclick = () => {
+    rawClearAt = (S && S.now) ? Number(S.now) : Date.now();
+    if (S) S.pktClearAt = rawClearAt;
+    rawLog = rawLog.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    if (rawFrozen) rawFrozen = rawFrozen.filter((r) => !r.ts || Number(r.ts) > rawClearAt);
+    send({ op: "clearRaw" });
+    renderPackets();
+  };
+  const reset = document.getElementById("rawreset");
+  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; renderPackets(); };
+  document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
+    const seq = Number(row.dataset.seq);
+    rawOpen = rawOpen === seq ? 0 : seq;
+    renderPackets();
+  });
+}
+function render() {
+  if (!S) return;
+  const view = document.getElementById("view");
+  if (view) view.classList.toggle("chat-screen", screen === "chatter");
+  if (screen === "map") renderMap();
+  else if (screen === "feed") renderFeed();
+  else if (screen === "packets") {
+    if (!rawPaused) renderPackets();
+  }
+  else if (screen === "chatter") {
+    if (viewBusy()) return;
+    renderChatter();
+  } else if (screen === "nodes") {
+    if (viewBusy()) return;
+    renderNodes();
+  } else if (screen === "mesh") {
+    if (viewBusy()) {
+      const box = document.getElementById("msgs");
+      if (box && meshTab === "chats") {
+        const hold = box.scrollTop;
+        const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+        const conv = ((S.radio && S.radio.convs) || []).find((c) => c.id === openConv);
+        box.innerHTML = ((conv && conv.msgs) || []).map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
+          "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
+          (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("") ||
+          "<div class='muted'>Pick a chat.</div>";
+        box.scrollTop = atEnd ? box.scrollHeight : hold;
+      }
+      return;
+    }
+    renderMesh();
+  } else if (screen === "status") renderStatus();
+  else if (screen === "settings") renderSettings();
+}
+
+function ensureMap() {
+  if (mapReady || !document.getElementById("map")) return;
+  map = L.map("map", { zoomControl: true });
+  ensurePathsPane();
+  map.on("zoomend", applyPinSize);
+  layerStreaks = L.layerGroup().addTo(map);
+  layerNodes = L.layerGroup().addTo(map);
+  layerObs = L.layerGroup().addTo(map);
+  const c = (S && S.center) || [41.88, -87.63];
+  const r = ((S && S.radiusMi) || 30) / 69;
+  map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
+  map.getContainer().dataset.mapAlive = "1";
+  mapReady = true;
+  document.addEventListener("keydown", (ev) => {
+    const k = ev.key || ev.code || "";
+    if ((k !== "Escape" && k !== "Esc") || !map) return;
+    const open = [];
+    map.eachLayer((layer) => { if (layer instanceof L.Popup) open.push(layer); });
+    for (const m of nodeMarkers.values()) if (m.isPopupOpen && m.isPopupOpen()) open.push(m.getPopup());
+    for (const m of obsMarkers.values()) if (m.isPopupOpen && m.isPopupOpen()) open.push(m.getPopup());
+    open.forEach((p) => p && p.close && p.close());
+    map.closePopup();
+  });
+  const ClearCtl = L.Control.extend({
+    onAdd: function () {
+      const box = L.DomUtil.create("div", "map-clear");
+      box.innerHTML = "<button type='button' id='clearTraces' class='clear-traces' title='Hide path lines already on the map'>Clear traces</button>" +
+        "<button type='button' id='clearNodes' class='clear-traces' title='Hide every node now. A node comes back only when that node itself is heard after this click.'>Clear nodes</button>" +
+        "<button type='button' id='showNodes' class='clear-traces' title='Show every node again'>Show all</button>";
+      L.DomEvent.disableClickPropagation(box);
+      L.DomEvent.on(box, "click", (ev) => {
+        const id = ev.target && ev.target.id;
+        if (!id) return;
+        L.DomEvent.stop(ev);
+        const now = (S && S.now) ? Number(S.now) : Date.now();
+        if (id === "clearTraces") {
+          traceClearAt = now;
+          if (S) S.traceClearAt = traceClearAt;
+          drawStreaks();
+          send({ op: "clearTraces" });
+        } else if (id === "clearNodes") {
+          nodeClearWant = now;
+          nodeClearAt = now;
+          if (S) S.nodeClearAt = nodeClearAt;
+          drawNodes();
+          paintMapStat();
+          // Always POST. A live socket that isn't actually delivering would leave
+          // the cutoff only in this tab, and a refresh would draw every node again.
+          fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body: JSON.stringify({ op: "clearNodes" }) });
+        } else if (id === "showNodes") {
+          nodeClearWant = 0;
+          nodeClearAt = 0;
+          if (S) S.nodeClearAt = 0;
+          drawNodes();
+          paintMapStat();
+          fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body: JSON.stringify({ op: "showNodes" }) });
+        }
+      });
+      return box;
+    }
+  });
+  map.addControl(new ClearCtl({ position: "topright" }));
+  installFilter();
+  setTiles();
+  drawNodes();
+  ensureFx();
+  drawStreaks();
+  wakeMap();
+}
+// The map stays in the page when another tab is shown. Leaflet measured it at 0×0 while it was
+// display:none, so the tiles stay grey until we tell it the pane has a size again.
+function wakeMap() {
+  if (!map) return;
+  const fix = () => {
+    if (!map) return;
+    map.invalidateSize({ pan: false, animate: false });
+    pokeMarkers();
+  };
+  requestAnimationFrame(fix);
+  setTimeout(fix, 50);
+  setTimeout(fix, 250);
+}
+window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
+function refreshMapLive() {
+  if (!S || !mapReady) return;
+  drawNodes();
+  drawStreaks();
+  const feed = document.getElementById("mapfeed");
+  if (feed) {
+    const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
+    feed.classList.toggle("collapsed", !feedOpen);
+    const wrap = document.getElementById("mapwrap");
+    if (wrap) wrap.classList.toggle("feed-open", feedOpen);
+    feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'>" + (feedOpen ? "Live ▾" : "Live ▸") + "</button><div class='map-feed-body'>" + rows + "</div>";
+    const toggle = document.getElementById("feedtoggle");
+    if (toggle) toggle.onclick = () => {
+      feedOpen = !feedOpen;
+      try { localStorage.setItem("meshtop-feed-open", feedOpen ? "1" : "0"); } catch (e) {}
+      refreshMapLive();
+    };
+  }
+  const stat = document.getElementById("mapstat");
+  if (stat) {
+    paintMapStat();
+  }
+}
+function renderMap() {
+  ensureMap();
+  setTiles();
+  refreshMapLive();
+}
+let tileStyle = "";
+function setTiles() {
+  if (!map) return;
+  const style = (S.settings && S.settings.mapStyle) || "dark";
+  if (style === tileStyle && (style === "none" || tileLayer)) return;
+  tileStyle = style;
+  if (tileLayer) { map.removeLayer(tileLayer); tileLayer = null; }
+  document.body.classList.toggle("map-dark", style === "dark");
+  if (style === "none") return;
+  tileLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    maxZoom: 19
+  }).addTo(map);
+}
+const nodeMarkers = new Map();
+const obsMarkers = new Map();
+const streakLines = new Map();
+const popupOpts = { autoClose: true, closeOnClick: true, autoPan: false };
+const NODE_DISC = "#667b89";
+const NODE_PX = 32;
+let pinPxNow = NODE_PX;
+function pinPxForZoom(z) {
+  if (z <= 5) return 14;
+  if (z <= 7) return 18;
+  if (z <= 9) return 24;
+  return NODE_PX;
+}
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function nameColor(name) {
+  return "hsl(" + (fnv1a(name || "?") % 360) + " 60% 50%)";
+}
+function initials(name) {
+  const words = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  const chars = (w) => Array.from(w);
+  const first = chars(words[0])[0] || "?";
+  if (words.length === 1) return first;
+  return first + (chars(words[words.length - 1])[0] || "");
+}
+function stationKind(role) {
+  if (role === "repeater") return "repeater";
+  if (role === "companion" || role === "chat") return "companion";
+  if (role === "room" || role === "room_server") return "room";
+  if (role === "sensor") return "sensor";
+  if (role === "observer") return "observer";
+  return "unknown";
+}
+function glyph(kind) {
+  if (kind === "repeater") {
+    return "<svg viewBox='0 0 24 24'><path d='M7.6 9.1a4.2 4.2 0 0 0 0 5.8M4.6 6.2a8 8 0 0 0 0 11.6M16.4 9.1a4.2 4.2 0 0 1 0 5.8M19.4 6.2a8 8 0 0 1 0 11.6' fill='none' stroke='#fff' stroke-width='1.6' stroke-linecap='round'/><path d='M12 13.2 9.4 19.4h5.2z' fill='#fff'/></svg>";
+  }
+  if (kind === "room") {
+    return "<svg viewBox='0 0 24 24'><circle cx='12' cy='7.2' r='2.2' fill='#fff'/><path d='M7.4 18.6v-1c0-2 2-3.4 4.6-3.4s4.6 1.4 4.6 3.4v1z' fill='#fff'/><circle cx='6.1' cy='9.2' r='1.5' fill='#fff'/><circle cx='17.9' cy='9.2' r='1.5' fill='#fff'/><path d='M3.4 18.2v-.5c0-1.4 1.2-2.4 2.7-2.6M20.6 18.2v-.5c0-1.4-1.2-2.4-2.7-2.6' fill='none' stroke='#fff' stroke-width='1.5' stroke-linecap='round'/></svg>";
+  }
+  if (kind === "sensor") {
+    return "<svg viewBox='0 0 24 24'><rect x='7.5' y='7.5' width='9' height='9' rx='1' fill='none' stroke='#fff' stroke-width='1.6'/><rect x='10.2' y='10.2' width='3.6' height='3.6' fill='#fff'/><path d='M9.2 7.5V4.6M12 7.5V4.6M14.8 7.5V4.6M9.2 19.4v-2.9M12 19.4v-2.9M14.8 19.4v-2.9M7.5 9.2H4.6M7.5 12H4.6M7.5 14.8H4.6M19.4 9.2H16.5M19.4 12H16.5M19.4 14.8H16.5' fill='none' stroke='#fff' stroke-width='1.4' stroke-linecap='round'/></svg>";
+  }
+  if (kind === "observer") {
+    return "<svg viewBox='0 0 24 24'><ellipse cx='12' cy='12' rx='7' ry='4.2' fill='none' stroke='#fff' stroke-width='1.7'/><circle cx='12' cy='12' r='2' fill='#fff'/></svg>";
+  }
+  return "<span class='node-q'>?</span>";
+}
+function badge(kind, name, hit, scopeOnly, pathOnly) {
+  const bg = kind === "companion" ? nameColor(name || "Companion") : NODE_DISC;
+  const inner = kind === "companion" ? esc(initials(name)) : glyph(kind);
+  const extra = (hit ? " hit" : "") + (scopeOnly ? " scope-only" : "") + (pathOnly ? " path-only" : "");
+  return "<span class='node-badge" + (kind === "companion" ? " initials" : "") + extra + "' data-kind='" + kind + "' style='background:" + bg + "'>" + inner + "</span>";
+}
+function markerIcon(html) {
+  const px = pinPxNow;
+  return L.divIcon({
+    className: "node-pin",
+    html: html,
+    iconSize: [px, px],
+    iconAnchor: [px / 2, px / 2],
+    popupAnchor: [0, -px / 2]
+  });
+}
+function applyPinSize() {
+  if (!map) return;
+  const px = pinPxForZoom(map.getZoom());
+  if (px === pinPxNow && map._pinReady) return;
+  pinPxNow = px;
+  map._pinReady = true;
+  const box = map.getContainer();
+  if (box) box.style.setProperty("--pin-font", Math.max(9, Math.round(px * 0.42)) + "px");
+  const redo = (m) => { if (m && m._meshIcon) m.setIcon(markerIcon(m._meshIcon)); };
+  nodeMarkers.forEach(redo);
+  obsMarkers.forEach(redo);
+}
+function ensurePathsPane() {
+  if (!map || map.getPane("paths")) return;
+  const pane = map.createPane("paths");
+  // Above the marker pane (600) so a hop line is not covered by the station disc.
+  // pointer-events stay off, so the disc underneath remains the click target.
+  pane.style.zIndex = "625";
+  pane.style.pointerEvents = "none";
+}
+function installLegend() {
+  if (!map || map._meshLegend) return;
+  const Legend = L.Control.extend({
+    options: { position: "bottomright" },
+    onAdd: function () {
+      const el = L.DomUtil.create("div", "map-legend");
+      const rows = [
+        ["repeater", "Repeater", ""],
+        ["companion", "Companion", "Ada"],
+        ["room", "Room server", ""],
+        ["sensor", "Sensor", ""],
+        ["observer", "Observer", ""],
+        ["unknown", "Unknown", ""]
+      ];
+      el.innerHTML = rows.map(([k, label, name]) =>
+        "<button type='button' class='leg-row" + (mapF.types[k] === false ? " off" : "") + "' data-kind='" + k + "'>" + badge(k, name) + "<span>" + label + "</span></button>").join("");
+      L.DomEvent.disableClickPropagation(el);
+      L.DomEvent.on(el, "click", (ev) => {
+        const row = ev.target.closest && ev.target.closest("[data-kind]");
+        if (!row) return;
+        L.DomEvent.stop(ev);
+        mapF.types[row.dataset.kind] = mapF.types[row.dataset.kind] === false;
+        applyMapFilter();
+        paintFilter();
+      });
+      return el;
+    }
+  });
+  map._meshLegend = new Legend();
+  map.addControl(map._meshLegend);
+}
+function keepMarker(markers, layer, key, ll, iconHtml, html) {
+  let m = markers.get(key);
+  if (!m) {
+    m = L.marker(ll, { icon: markerIcon(iconHtml), keyboard: true }).bindPopup(html, popupOpts);
+    m._meshHtml = html;
+    m._meshIcon = iconHtml;
+    m.addTo(layer);
+    markers.set(key, m);
+    return;
+  }
+  const at = m.getLatLng();
+  if (!at || Math.abs(at.lat - ll[0]) > 1e-7 || Math.abs(at.lng - ll[1]) > 1e-7) m.setLatLng(ll);
+  if (m._meshIcon !== iconHtml) {
+    m._meshIcon = iconHtml;
+    m.setIcon(markerIcon(iconHtml));
+  }
+  if (m._meshHtml !== html) {
+    m._meshHtml = html;
+    m.setPopupContent(html);
+  }
+}
+const HEARD_MS = { "15m": 15 * 60000, "1h": 3600000, "6h": 6 * 3600000, "24h": 86400000, "7d": 7 * 86400000 };
+function defaultMapFilter() {
+  return {
+    open: false,
+    types: { companion: true, repeater: true, room: true, sensor: true, observer: true, unknown: true },
+    source: "both",
+    heard: "all",
+    paths: true,
+    radioPaths: false,
+    radius: "area",
+    q: ""
+  };
+}
+let mapF = defaultMapFilter();
+let zoomedFor = null;
+function loadMapFilter() {
+  const base = defaultMapFilter();
+  try {
+    const j = JSON.parse(localStorage.getItem("meshtop-map-filter") || "null");
+    if (!j) return base;
+    base.open = !!j.open;
+    base.source = j.source || "both";
+    base.heard = j.heard || "all";
+    base.paths = j.paths !== false;
+    base.radioPaths = !!j.radioPaths;
+    base.radius = j.radius === "all" ? "all" : "area";
+    base.q = typeof j.q === "string" ? j.q : "";
+    if (j.types) for (const k of Object.keys(base.types)) if (j.types[k] === false) base.types[k] = false;
+  } catch (e) {}
+  return base;
+}
+function saveMapFilter() {
+  try { localStorage.setItem("meshtop-map-filter", JSON.stringify(mapF)); } catch (e) {}
+}
+mapF = loadMapFilter();
+function sourceOk(src) {
+  if (!mapF.source || mapF.source === "both") return true;
+  return src === mapF.source || src === "both";
+}
+function heardOk(last) {
+  const win = HEARD_MS[mapF.heard] || 0;
+  if (!win) return true;
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  return !!last && now - Number(last) <= win;
+}
+function inArea(ll) {
+  if (mapF.radius !== "area") return true;
+  const c = (S && S.center) || [0, 0];
+  return miles(c, ll) <= ((S && S.radiusMi) || 30);
+}
+function queryHit(name, key) {
+  const q = (mapF.q || "").trim().toLowerCase();
+  if (!q) return false;
+  const n = (name || "").toLowerCase();
+  const k = (key || "").toLowerCase();
+  return n.indexOf(q) >= 0 || (k && k.indexOf(q) === 0);
+}
+function radioRoute(r) {
+  if (!r) return false;
+  // Source wins. A CoreScope copy is not radio-heard just because a hop is named like the radio.
+  if (r.src === "corescope" || r.src === "demo") return false;
+  if (r.src === "radio") return true;
+  if (/your radio/i.test(r.obs || "")) return true;
+  if (r.legs && r.legs.some((l) => /your radio/i.test(l.name || ""))) return true;
+  return false;
+}
+let shownKeys = new Set();
+let shownPts = [];
+function selfRadio() {
+  return (S && S.radio && S.radio.selfKey) ? S.radio : null;
+}
+function isSelfKey(key) {
+  const r = selfRadio();
+  if (!r || !key) return false;
+  return String(key).toLowerCase() === String(r.selfKey).toLowerCase();
+}
+function finiteLL(ll) {
+  return Array.isArray(ll) && Number.isFinite(ll[0]) && Number.isFinite(ll[1]) && Math.abs(ll[0]) <= 90 && Math.abs(ll[1]) <= 180 && !(ll[0] === 0 && ll[1] === 0);
+}
+function radioVisible(n) {
+  const src = n[6] || "";
+  if (src !== "radio" && src !== "both") return false;
+  const last = Number(n[5]) || 0;
+  return nodeFresh(last) && heardOk(last);
+}
+function scopeVisible(n) {
+  const src = n[6] || "";
+  if (src !== "corescope" && src !== "both") return false;
+  const t = Number(n[7]) || 0;
+  // Directory presence is not activity. scopeLast is a CoreScope packet or advert.
+  if (!t) return false;
+  return nodeFresh(t) && heardOk(t);
+}
+function showMode(n) {
+  const src = mapF.source || "both";
+  const radio = radioVisible(n);
+  const scope = scopeVisible(n);
+  if (src === "radio") return radio ? "radio" : "";
+  if (src === "corescope") return scope ? "scope" : "";
+  if (radio) return "radio";
+  if (scope) return "scope";
+  return "";
+}
+function pinMode(n) {
+  if (radioVisible(n)) return "radio";
+  if (scopeVisible(n)) return "scope";
+  return "path";
+}
+// Vertices of a radio-heard packet. Source Radio-heard uses only these routes.
+// Inside radius does not clip them. CoreScope-only routes never add pins.
+function radioPathPinKeys() {
+  const keys = new Set();
+  if (!S || (mapF && mapF.source === "corescope")) return keys;
+  for (const r of S.feed || []) {
+    if (!radioRoute(r) || !traceVisible(r)) continue;
+    for (const lg of r.legs || []) {
+      if (lg && lg.key) keys.add(String(lg.key).toLowerCase());
+    }
+  }
+  return keys;
+}
+function nodePasses(n, pinKeys) {
+  if (!n || !n[0]) return false;
+  const kind = stationKind(n[2]);
+  const ll = [n[3], n[4]];
+  if (!finiteLL(ll) || mapF.types[kind] === false) return false;
+  if (isSelfKey(n[0])) return true;
+  if (pinKeys && pinKeys.has(String(n[0]).toLowerCase())) return true;
+  if (!inArea(ll)) return false;
+  return showMode(n) !== "";
+}
+function rememberShown(key, ll) {
+  if (key) shownKeys.add(key);
+  if (finiteLL(ll)) shownPts.push({ lat: ll[0], lon: ll[1] });
+}
+function pointInside(leg) {
+  if (!leg || !Number.isFinite(Number(leg.lat)) || !Number.isFinite(Number(leg.lon))) return false;
+  if (!mapF || mapF.radius !== "area") return true;
+  return inArea([Number(leg.lat), Number(leg.lon)]);
+}
+function pointShown(leg) {
+  if (!leg) return false;
+  if (leg.key && (shownKeys.has(leg.key) || isSelfKey(leg.key))) return true;
+  const lat = Number(leg.lat), lon = Number(leg.lon);
+  if (!Number.isFinite(lat)) return false;
+  for (const p of shownPts) {
+    if (Math.abs(p.lat - lat) < 0.002 && Math.abs(p.lon - lon) < 0.002) return true;
+  }
+  return false;
+}
+function pathRouteOk(r) {
+  if (!r || !mapF.paths) return false;
+  if ((mapF.radioPaths || mapF.source === "radio") && !radioRoute(r)) return false;
+  if (mapF.source === "corescope" && radioRoute(r)) return false;
+  return true;
+}
+// Source and Where:
+//   Radio-heard: only packets this radio heard, full path and origin, inside or outside the circle.
+//   Radio + CoreScope, Everywhere: every route, full path.
+//   Radio + CoreScope, Inside radius: CoreScope stays in the circle. A radio-heard packet keeps its whole path.
+function pathSegments(r) {
+  if (!pathRouteOk(r)) return [];
+  const legs = Array.isArray(r.legs) && r.legs.length >= 2
+    ? r.legs
+    : (r.pts || []).map((p) => ({ lat: p[0], lon: p[1], dash: false, name: "", key: "" }));
+  const heardHere = radioRoute(r);
+  const out = [];
+  for (let i = 1; i < legs.length; i++) {
+    const a = legs[i - 1], b = legs[i];
+    if (!Number.isFinite(Number(a.lat)) || !Number.isFinite(Number(a.lon))) continue;
+    if (!Number.isFinite(Number(b.lat)) || !Number.isFinite(Number(b.lon))) continue;
+    if (!heardHere) {
+      if (!pointInside(a) || !pointInside(b)) continue;
+      if (!pointShown(a) || !pointShown(b)) continue;
+    }
+    out.push({ a, b, dash: !!b.dash });
+  }
+  return out;
+}
+function pathAllowed(r) {
+  return pathSegments(r).length > 0;
+}
+function nodeFresh(last) {
+  // Heard window never cancels a clear. Show all is the only path back to 0.
+  let cut = nodeClearAt || 0;
+  if (nodeClearWant != null && nodeClearWant > cut) cut = nodeClearWant;
+  if (!cut) return true;
+  let t = Number(last) || 0;
+  if (t > 0 && t < 1e11) t *= 1000; // a device clock left in seconds
+  if (!t) return false;
+  const now = (S && Number(S.now)) || 0;
+  // More than half a minute ahead of the Pi is a radio clock, not a new advert.
+  if (now && t > now + 30000) return false;
+  return t > cut;
+}
+function applyMapFilter() {
+  saveMapFilter();
+  syncFilterUi();
+  if (mapReady) {
+    drawNodes();
+    drawStreaks();
+    paintMapStat();
+  }
+}
+function syncFilterUi() {
+  const root = document.getElementById("mapfilter");
+  if (root) {
+    root.classList.toggle("open", !!mapF.open);
+    root.querySelectorAll("[data-kind]").forEach((b) => b.classList.toggle("on", mapF.types[b.dataset.kind] !== false));
+  }
+  const leg = document.querySelector(".map-legend");
+  if (leg) leg.querySelectorAll("[data-kind]").forEach((b) => b.classList.toggle("off", mapF.types[b.dataset.kind] === false));
+}
+function paintFilter() {
+  const el = document.getElementById("mapfilter");
+  if (!el) return;
+  const types = [["companion", "Companion"], ["repeater", "Repeater"], ["room", "Room"], ["sensor", "Sensor"], ["observer", "Observer"], ["unknown", "?"]];
+  const heard = [["all", "Any time"], ["15m", "15 min"], ["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"]];
+  el.classList.toggle("open", !!mapF.open);
+  el.innerHTML = "<button type='button' id='mapfilterbtn'>" + (mapF.open ? "Filter ▴" : "Filter ▾") + "</button>" +
+    "<div class='body'>" +
+    "<div class='map-legend kinds'>" + types.map(([k, lab]) => "<button type='button' data-kind='" + k + "' class='leg-row" + (mapF.types[k] !== false ? " on" : "") + "'>" + badge(k, k === "companion" ? "Ada" : "") + "<span>" + lab + "</span></button>").join("") + "</div>" +
+    "<label>Source<select id='mapsrc'>" + ["both", "radio", "corescope"].map((s) => "<option value='" + s + "'" + (mapF.source === s ? " selected" : "") + ">" + (s === "both" ? "Radio + CoreScope" : s === "radio" ? "Radio-heard" : "CoreScope") + "</option>").join("") + "</select></label>" +
+    "<label>Heard<select id='mapheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (mapF.heard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+    "<label class='chk'><input id='mappaths' type='checkbox'" + (mapF.paths ? " checked" : "") + "> Path lines</label>" +
+    "<label class='chk'><input id='mapradio' type='checkbox'" + (mapF.radioPaths ? " checked" : "") + "> Radio paths only</label>" +
+    "<label>Where<select id='mapradius'><option value='area'" + (mapF.radius !== "all" ? " selected" : "") + ">Inside radius</option><option value='all'" + (mapF.radius === "all" ? " selected" : "") + ">Everywhere</option></select></label>" +
+    "<input id='mapq' placeholder='Name or key prefix' value='" + esc(mapF.q || "") + "'>" +
+    "</div>";
+}
+function installFilter() {
+  if (!map || document.getElementById("mapfilter")) return;
+  const el = L.DomUtil.create("div", "map-filter", document.getElementById("mapwrap") || map.getContainer());
+  el.id = "mapfilter";
+  L.DomEvent.disableClickPropagation(el);
+  L.DomEvent.disableScrollPropagation(el);
+  paintFilter();
+  el.addEventListener("click", (ev) => {
+    if (ev.target.id === "mapfilterbtn") {
+      mapF.open = !mapF.open;
+      paintFilter();
+      saveMapFilter();
+      return;
+    }
+    const b = ev.target.closest && ev.target.closest("[data-kind]");
+    if (!b) return;
+    mapF.types[b.dataset.kind] = mapF.types[b.dataset.kind] === false;
+    applyMapFilter();
+    paintFilter();
+  });
+  el.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t.id === "mapsrc") mapF.source = t.value;
+    else if (t.id === "mapheard") mapF.heard = t.value;
+    else if (t.id === "mappaths") mapF.paths = t.checked;
+    else if (t.id === "mapradio") mapF.radioPaths = t.checked;
+    else if (t.id === "mapradius") mapF.radius = t.value;
+    else return;
+    applyMapFilter();
+  });
+  el.addEventListener("input", (ev) => {
+    if (ev.target.id !== "mapq") return;
+    mapF.q = ev.target.value;
+    saveMapFilter();
+    if (mapReady) { drawNodes(); paintMapStat(); }
+  });
+}
+function dropMissing(markers, layer, seen) {
+  for (const [key, m] of markers) {
+    if (seen.has(key)) continue;
+    layer.removeLayer(m);
+    markers.delete(key);
+  }
+}
+function pokeMarkers() {
+  const poke = (m) => { try { if (m && m.update) m.update(); } catch (e) {} };
+  nodeMarkers.forEach(poke);
+  obsMarkers.forEach(poke);
+}
+function sweepOrphanPins() {
+  if (!map) return;
+  const pane = map.getPane("markerPane");
+  if (!pane) return;
+  const live = new Set();
+  nodeMarkers.forEach((m) => { if (m._icon) live.add(m._icon); });
+  obsMarkers.forEach((m) => { if (m._icon) live.add(m._icon); });
+  pane.querySelectorAll(".node-pin").forEach((el) => { if (!live.has(el)) el.remove(); });
+}
+function drawNodes() {
+  if (!layerNodes || !layerObs) return;
+  const center = S.center || [0, 0];
+  const seen = new Set();
+  const hits = [];
+  shownKeys = new Set();
+  shownPts = [];
+  const pinKeys = radioPathPinKeys();
+  for (const n of nodes) {
+    const key = n[0];
+    if (!key) continue;
+    const role = n[2];
+    const kind = stationKind(role);
+    const name = n[1] || key.slice(0, 8);
+    const ll = [n[3], n[4]];
+    if (!nodePasses(n, pinKeys)) continue;
+    const onPath = pinKeys.has(String(key).toLowerCase());
+    const mode = isSelfKey(key) ? "radio" : (onPath ? pinMode(n) : showMode(n));
+    seen.add(key);
+    rememberShown(key, ll);
+    const hit = queryHit(name, key);
+    if (hit) hits.push(ll);
+    const dist = miles(center, ll).toFixed(1);
+    const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
+    const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
+      "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
+      "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
+    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope", mode === "path"), html);
+  }
+  const self = selfRadio();
+  let haveSelf = false;
+  for (const k of seen) if (isSelfKey(k)) haveSelf = true;
+  if (self && !haveSelf && mapF.types.companion !== false) {
+    let ll = null;
+    if (self.hasLoc && finiteLL([self.lat, self.lon])) ll = [Number(self.lat), Number(self.lon)];
+    else if (finiteLL(center)) ll = center.slice();
+    if (ll) {
+      const name = self.selfName || "Your radio";
+      const html = "<b>" + esc(name) + "</b><br>companion";
+      keepMarker(nodeMarkers, layerNodes, self.selfKey, ll, badge("companion", name, false), html);
+      seen.add(self.selfKey);
+      rememberShown(self.selfKey, ll);
+    }
+  }
+  dropMissing(nodeMarkers, layerNodes, seen);
+  const seenObs = new Set();
+  for (const o of S.observers || []) {
+    if (!o.hasLoc) continue;
+    if (!nodeFresh(o.last) || mapF.types.observer === false || !sourceOk("corescope") || !heardOk(o.last) || !inArea([o.lat, o.lon])) continue;
+    const key = o.id || o.name || (o.lat + "," + o.lon);
+    seenObs.add(key);
+    rememberShown(key, [o.lat, o.lon]);
+    const hit = queryHit(o.name, key);
+    if (hit) hits.push([o.lat, o.lon]);
+    const html = "<b>" + esc(o.name) + "</b><br>observer · " + (o.pkh || 0) + "/h";
+    keepMarker(obsMarkers, layerObs, key, [o.lat, o.lon], badge("observer", o.name, hit), html);
+  }
+  dropMissing(obsMarkers, layerObs, seenObs);
+  const q = (mapF.q || "").trim();
+  if (q !== zoomedFor) {
+    zoomedFor = q;
+    if (q && hits.length === 1) map.setView(hits[0], Math.max(map.getZoom(), 13), { animate: true });
+    else if (q && hits.length > 1) map.fitBounds(L.latLngBounds(hits), { padding: [48, 48], maxZoom: 12, animate: true });
+  }
+  if (map) map.getContainer().dataset.nodes = String(layerNodes.getLayers().length);
+  sweepOrphanPins();
+  pokeMarkers();
+  applyPinSize();
+  paintMapStat();
+}
+window.watchNode = (key, name, mine) => {
+  if (mine) send({ op: "mynode", key, name, on: true });
+  else send({ op: "mention", key, name, on: true });
+  toast(mine ? "Saved to My Nodes" : "Watching " + name, name);
+};
+function drawnPaths() {
+  let n = streakAnims.filter((a) => !a.revealed).length;
+  if (layerStreaks) {
+    layerStreaks.eachLayer((g) => {
+      let segs = 0;
+      if (g.eachLayer) g.eachLayer((l) => { if (l instanceof L.Polyline) segs++; });
+      n += segs;
+    });
+  }
+  return n;
+}
+function clearFx() {
+  if (!fxCanvas) return;
+  const ctx = fxCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+}
+function paintMapStat() {
+  const stat = document.getElementById("mapstat");
+  if (!stat || !S) return;
+  const nodesN = nodeMarkers.size + obsMarkers.size;
+  const linesN = drawnPaths();
+  const seen = S.linesSeen || 0, miss = S.linesUnresolved || 0;
+  stat.textContent = nodesN + " nodes · " + linesN + (linesN === 1 ? " path · " : " paths · ") + seen + " pkts · " + miss + " no position";
+}
+function traceVisible(r) {
+  const geom = r && ((r.legs && r.legs.length >= 2) || (r.pts && r.pts.length >= 2));
+  if (!geom) return false;
+  const cut = Math.max(traceClearAt || 0, S && Number(S.traceClearAt) || 0);
+  if (cut && r.ts && r.ts <= cut) return false;
+  const mins = S && S.settings && S.settings.traceMin != null ? Number(S.settings.traceMin) : 10;
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  if (mins > 0 && r.ts && now - r.ts > mins * 60000) return false;
+  return true;
+}
+// Streak motion from the panel: src/ui/ui_map.cpp mapRoute, fxDraw, fxTimer.
+// Duration is linear along screen pixels (no extra easing). Lines already in the feed
+// when the map first paints stay still. Clear traces and the fade timer drop in-flight ones.
+const FX_MAX_ANIMS = 36;
+const FX_MAX_PULSES = 40;
+const GROUP_DARK = { ADVERT: "#FFB547", CHANNEL: "#39D0FF", DM: "#5EEAD4", TRACE: "#B78CFF", PATH: "#3DDC97", CONTROL: "#8B98A8" };
+const GROUP_DAY = { ADVERT: "#D98A00", CHANNEL: "#0A8FD6", DM: "#0E9E8A", TRACE: "#7B4FE0", PATH: "#18A060", CONTROL: "#6B7785" };
+let fxCanvas = null;
+let fxCtx = null;
+let fxRAF = 0;
+let tracePrimed = false;
+const seenTraces = new Set();
+let streakAnims = [];
+let streakPulses = [];
+function mapDark() { return document.body.classList.contains("map-dark"); }
+function routeColor(r) {
+  const table = mapDark() ? GROUP_DARK : GROUP_DAY;
+  return table[r.group] || r.color || (mapDark() ? "#39D0FF" : "#0A8FD6");
+}
+function traceKey(r) {
+  const a = r.pts && r.pts[0] ? Number(r.pts[0][0]).toFixed(4) + "," + Number(r.pts[0][1]).toFixed(4) : "";
+  const b = r.pts && r.pts.length > 1 ? Number(r.pts[r.pts.length - 1][0]).toFixed(4) + "," + Number(r.pts[r.pts.length - 1][1]).toFixed(4) : "";
+  return [r.ts || 0, r.sender || "", r.who || "", r.label || "", r.hops || 0, a, b].join("|");
+}
+function ensureFx() {
+  if (!map || fxCanvas) return;
+  if (!map.getPane("fx")) {
+    map.createPane("fx");
+    const pane = map.getPane("fx");
+    pane.style.zIndex = "640";
+    pane.style.pointerEvents = "none";
+  }
+  fxCanvas = document.createElement("canvas");
+  fxCanvas.className = "map-fx";
+  fxCanvas.style.position = "absolute";
+  fxCanvas.style.left = "0";
+  fxCanvas.style.top = "0";
+  fxCanvas.style.pointerEvents = "none";
+  map.getPane("fx").appendChild(fxCanvas);
+  const redraw = () => {
+    if (!streakAnims.length && !streakPulses.length) return;
+    layoutFx();
+    paintFx();
+  };
+  map.on("move zoom resize", redraw);
+}
+function layoutFx() {
+  if (!fxCanvas || !map) return false;
+  const size = map.getSize();
+  if (!size || size.x < 2 || size.y < 2) return false;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(size.x * dpr);
+  const h = Math.round(size.y * dpr);
+  if (fxCanvas.width !== w || fxCanvas.height !== h) {
+    fxCanvas.width = w;
+    fxCanvas.height = h;
+    fxCanvas.style.width = size.x + "px";
+    fxCanvas.style.height = size.y + "px";
+  }
+  L.DomUtil.setPosition(fxCanvas, map.containerPointToLayerPoint([0, 0]));
+  fxCtx = fxCanvas.getContext("2d");
+  fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return true;
+}
+function projectPts(latlngs) {
+  const p = latlngs.map((ll) => {
+    const c = map.latLngToContainerPoint(ll);
+    return { x: c.x, y: c.y };
+  });
+  const cum = [0];
+  for (let i = 1; i < p.length; i++) cum.push(cum[i - 1] + Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y));
+  return { p, cum, L: cum[cum.length - 1] || 0 };
+}
+function pointAt(p, cum, d) {
+  for (let i = 1; i < p.length; i++) {
+    if (cum[i] >= d) {
+      const seg = cum[i] - cum[i - 1];
+      const f = seg > 0 ? (d - cum[i - 1]) / seg : 0;
+      return { x: p[i - 1].x + (p[i].x - p[i - 1].x) * f, y: p[i - 1].y + (p[i].y - p[i - 1].y) * f };
+    }
+  }
+  return { x: p[p.length - 1].x, y: p[p.length - 1].y };
+}
+function strokeRange(a, b, proj, color, width, opa) {
+  if (b <= a || opa < 4 || !proj.p.length) return;
+  const prev = pointAt(proj.p, proj.cum, a);
+  fxCtx.beginPath();
+  fxCtx.moveTo(prev.x, prev.y);
+  let last = prev;
+  for (let i = 1; i < proj.p.length; i++) {
+    if (proj.cum[i] > a && proj.cum[i] < b) {
+      const q = proj.p[i];
+      if (Math.abs(q.x - last.x) < 1 && Math.abs(q.y - last.y) < 1) continue;
+      fxCtx.lineTo(q.x, q.y);
+      last = q;
+    }
+  }
+  const end = pointAt(proj.p, proj.cum, b);
+  if (Math.abs(end.x - last.x) >= 1 || Math.abs(end.y - last.y) >= 1) fxCtx.lineTo(end.x, end.y);
+  fxCtx.strokeStyle = color;
+  fxCtx.lineWidth = width;
+  fxCtx.lineCap = "round";
+  fxCtx.lineJoin = "round";
+  fxCtx.globalAlpha = opa / 255;
+  fxCtx.stroke();
+  fxCtx.globalAlpha = 1;
+}
+function pushPulse(ll, color, ts, small, now) {
+  streakPulses.push({ ll, color, t0: now, small, ts });
+  while (streakPulses.length > FX_MAX_PULSES) streakPulses.shift();
+}
+function startRouteAnim(r, key) {
+  if (!traceVisible(r) || !pathAllowed(r)) return;
+  const segs = pathSegments(r);
+  if (!segs.length) return;
+  const geom = geomKeyFromSegs(segs);
+  if (!geom || settledGeoms.has(geom)) return;
+  if (streakAnims.some((a) => a.geom === geom && !a.revealed)) return;
+  const nowMs = (S && S.now) ? Number(S.now) : Date.now();
+  if (!r.ts || nowMs - Number(r.ts) > 8000) {
+    settledGeoms.add(geom);
+    return;
+  }
+  const now = performance.now();
+  const color = routeColor(r);
+  const animPts = [];
+  segs.forEach((s) => { animPts.push([s.a.lat, s.a.lon], [s.b.lat, s.b.lon]); });
+  streakAnims.push({
+    pts: animPts, legs: r.legs, segs, runs: segmentRuns(segs), geom, color, t0: now, dur: animDuration(segs),
+    mine: !!r.mine, pulsed: false, key, ts: r.ts, src: r.src || ""
+  });
+  if (streakAnims.length > FX_MAX_ANIMS) streakAnims.shift();
+  pushPulse([segs[0].a.lat, segs[0].a.lon], color, r.ts, true, now);
+  kickFx();
+}
+function settleVisible(slice) {
+  for (const r of slice) {
+    if (!traceVisible(r) || !pathAllowed(r)) continue;
+    seenTraces.add(traceKey(r));
+    const g = geomKeyFromSegs(pathSegments(r));
+    if (g) settledGeoms.add(g);
+  }
+}
+function noteTraces() {
+  const slice = ((S && S.feed) || []).slice(0, 160);
+  const token = traceFilterToken();
+  if (!tracePrimed || token !== traceFilterSig) {
+    const visible = slice.filter((r) => traceVisible(r) && pathAllowed(r));
+    if (!tracePrimed && !visible.length) return; // the feed hasn't arrived; don't replay it when it does
+    traceFilterSig = token;
+    settleVisible(slice);
+    tracePrimed = true;
+    return;
+  }
+  for (const r of slice) {
+    if (!traceVisible(r) || !pathAllowed(r)) continue;
+    const k = traceKey(r);
+    if (seenTraces.has(k)) continue;
+    seenTraces.add(k);
+    startRouteAnim(r, k);
+  }
+  if (seenTraces.size > 800) {
+    const live = new Set();
+    for (const r of slice) if (traceVisible(r) && pathAllowed(r)) live.add(traceKey(r));
+    for (const k of seenTraces) {
+      if (seenTraces.size <= 500) break;
+      if (!live.has(k)) seenTraces.delete(k);
+    }
+  }
+}
+function pruneAnims() {
+  streakAnims = streakAnims.filter((a) => traceVisible({ ts: a.ts, pts: a.pts }) && pathAllowed({ src: a.src, pts: a.pts, ts: a.ts }));
+  streakPulses = streakPulses.filter((p) => traceVisible({ ts: p.ts, pts: [[0, 0], [1, 1]] }));
+}
+function stepAnims(now) {
+  let ended = false;
+  for (let i = 0; i < streakAnims.length;) {
+    const a = streakAnims[i];
+    const prog = (now - a.t0) / a.dur;
+    const fade = prog <= 1 ? 1 : 1 - (prog - 1) * a.dur / 1600;
+    if (fade <= 0) {
+      streakAnims.splice(i, 1);
+      ended = true;
+      continue;
+    }
+    if (prog >= 1 && !a.revealed) {
+      a.revealed = true;
+      if (a.geom) settledGeoms.add(a.geom);
+      ended = true;
+    }
+    if (prog >= 1 && !a.pulsed) {
+      a.pulsed = true;
+      if (streakPulses.length < FX_MAX_PULSES) pushPulse(a.pts[a.pts.length - 1], a.color, a.ts, false, now);
+    }
+    i++;
+  }
+  for (let i = 0; i < streakPulses.length;) {
+    const age = (now - streakPulses[i].t0) / (streakPulses[i].small ? 700 : 1100);
+    if (age >= 1) streakPulses.splice(i, 1);
+    else i++;
+  }
+  return ended;
+}
+function animProgress(n, prog) {
+  const travel = Math.min(1, Math.max(0, prog)) * n;
+  const base = Math.floor(travel + 1e-6);
+  const whole = Math.min(n, base);
+  const frac = travel - base;
+  return { whole, frac, partial: prog < 1 && whole < n };
+}
+function hopKm(seg) {
+  return miles([Number(seg.a.lat), Number(seg.a.lon)], [Number(seg.b.lat), Number(seg.b.lon)]) * 1.609344;
+}
+const TRACE_MIN_MS = 900;
+const TRACE_MAX_MS = 20000;
+const TRACE_MS_PER_KM = 45;
+function animDuration(segs) {
+  let km = 0;
+  for (const s of segs || []) km += hopKm(s);
+  return Math.max(TRACE_MIN_MS, Math.min(TRACE_MAX_MS, 700 + km * TRACE_MS_PER_KM));
+}
+function sameLL(p, q) {
+  return !!p && !!q && Math.abs(Number(p.lat) - Number(q.lat)) < 1e-4 && Math.abs(Number(p.lon) - Number(q.lon)) < 1e-4;
+}
+function segmentRuns(segs) {
+  const runs = [];
+  let cur = [];
+  for (const s of segs || []) {
+    if (cur.length && !sameLL(cur[cur.length - 1].b, s.a)) {
+      runs.push(cur);
+      cur = [];
+    }
+    cur.push(s);
+  }
+  if (cur.length) runs.push(cur);
+  return runs;
+}
+function geomKeyFromSegs(segs) {
+  if (!segs || !segs.length) return "";
+  return segs.map((s) => [s.a.lat, s.a.lon, s.b.lat, s.b.lon].map((n) => Number(n).toFixed(3)).join(",")).join(">");
+}
+const settledGeoms = new Set();
+let traceFilterSig = "";
+function traceFilterToken() {
+  return JSON.stringify({
+    source: mapF.source, heard: mapF.heard, paths: mapF.paths, radioPaths: mapF.radioPaths,
+    radius: mapF.radius, q: mapF.q || "", types: mapF.types
+  });
+}
+function paintSegs(a, prog, fade, dark) {
+  const runs = a.runs && a.runs.length ? a.runs : segmentRuns(a.segs);
+  const pieces = [];
+  let total = 0;
+  for (const run of runs) {
+    for (const seg of run) {
+      const km = Math.max(0.05, hopKm(seg));
+      pieces.push({ seg, km, run });
+      total += km;
+    }
+  }
+  if (!pieces.length || total <= 0) return;
+  let budget = Math.min(1, Math.max(0, prog)) * total;
+  let head = null;
+  let prevRun = null;
+  const draw = (seg, t) => {
+    const A = map.latLngToContainerPoint([seg.a.lat, seg.a.lon]);
+    const B = map.latLngToContainerPoint([seg.b.lat, seg.b.lon]);
+    const x = A.x + (B.x - A.x) * t;
+    const y = A.y + (B.y - A.y) * t;
+    fxCtx.beginPath();
+    fxCtx.moveTo(A.x, A.y);
+    fxCtx.lineTo(x, y);
+    fxCtx.setLineDash(seg.dash ? [7, 5] : []);
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = a.mine ? 3 : 2;
+    fxCtx.lineCap = "round";
+    fxCtx.globalAlpha = (dark ? 0.55 : 0.72) * fade;
+    fxCtx.stroke();
+    fxCtx.setLineDash([]);
+    fxCtx.globalAlpha = 1;
+    head = { x, y };
+  };
+  for (const piece of pieces) {
+    if (budget <= 0) break;
+    if (prevRun && prevRun !== piece.run) head = null;
+    prevRun = piece.run;
+    const t = Math.min(1, budget / piece.km);
+    draw(piece.seg, prog >= 1 ? 1 : Math.max(t, piece.km <= budget ? 1 : 0.02));
+    budget -= piece.km;
+  }
+  if (head && prog <= 1.15) {
+    fxCtx.beginPath();
+    fxCtx.arc(head.x, head.y, 4, 0, Math.PI * 2);
+    fxCtx.fillStyle = "#ffffff";
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = 2;
+    fxCtx.globalAlpha = Math.min(1, fade + 0.15);
+    fxCtx.fill();
+    fxCtx.stroke();
+    fxCtx.globalAlpha = 1;
+  }
+}
+function paintLegs(a, prog, fade, dark) {
+  if (a.segs && a.segs.length) {
+    paintSegs(a, prog, fade, dark);
+    return;
+  }
+  const legs = a.legs;
+  const xy = legs.map((l) => map.latLngToContainerPoint([l.lat, l.lon]));
+  const n = legs.length - 1;
+  const travel = Math.min(1, Math.max(0, prog)) * n;
+  const whole = Math.min(n, Math.floor(travel + 1e-6));
+  const frac = travel - Math.floor(travel);
+  let head = null;
+  const seg = (i, t) => {
+    const A = xy[i], B = xy[i + 1];
+    const x = A.x + (B.x - A.x) * t, y = A.y + (B.y - A.y) * t;
+    fxCtx.beginPath();
+    fxCtx.moveTo(A.x, A.y);
+    fxCtx.lineTo(x, y);
+    fxCtx.setLineDash(legs[i + 1].dash ? [7, 5] : []);
+    fxCtx.strokeStyle = a.color;
+    fxCtx.lineWidth = a.mine ? 3 : 2;
+    fxCtx.lineCap = "round";
+    fxCtx.globalAlpha = (dark ? 0.55 : 0.72) * fade;
+    fxCtx.stroke();
+    fxCtx.setLineDash([]);
+    fxCtx.globalAlpha = 1;
+    head = { x, y };
+  };
+  const full = prog >= 1 ? n : whole;
+  for (let i = 0; i < full; i++) seg(i, 1);
+  if (prog < 1 && whole < n) seg(whole, Math.max(frac, 0.02));
+  if (head && prog <= 1.15) {
+    fxCtx.beginPath();
+    fxCtx.arc(head.x, head.y, 3, 0, Math.PI * 2);
+    fxCtx.fillStyle = dark ? "#ffffff" : "#10161D";
+    fxCtx.globalAlpha = (242 / 255) * Math.min(1, fade + 0.15);
+    fxCtx.fill();
+    fxCtx.globalAlpha = 1;
+  }
+}
+function pathTip(r) {
+  let t = (r.who || r.label || "") + (r.txt ? ": " + r.txt : "");
+  if (r.legs && r.legs.length) {
+    const bits = r.legs.map((l) => l.name).filter(Boolean);
+    if (bits.length) t += (t ? " — " : "") + bits.join(" → ");
+  }
+  return t;
+}
+function paintFx() {
+  if (!fxCtx || !map) return;
+  const size = map.getSize();
+  fxCtx.clearRect(0, 0, size.x, size.y);
+  const dark = mapDark();
+  const now = performance.now();
+  for (const a of streakAnims) {
+    if (a.segs && a.segs.length) {
+      const prog = (now - a.t0) / a.dur;
+      const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+      if (fade <= 0) continue;
+      paintSegs(a, prog, fade, dark);
+      continue;
+    }
+    if (a.legs && a.legs.length >= 2) {
+      const prog = (now - a.t0) / a.dur;
+      const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+      if (fade <= 0) continue;
+      paintLegs(a, prog, fade, dark);
+      continue;
+    }
+    if (!a.pts || a.pts.length < 2) continue;
+    const proj = projectPts(a.pts);
+    if (proj.L < 1) continue;
+    const prog = (now - a.t0) / a.dur;
+    const fade = prog <= 1 ? 1 : Math.max(0, 1 - (prog - 1) * a.dur / 1600);
+    if (fade <= 0) continue;
+    const head = Math.min(1, prog) * proj.L;
+    strokeRange(0, head, proj, a.color, a.mine ? 3 : 2, (dark ? 0.30 : 0.50) * fade * 255);
+    if (prog <= 1.15) {
+      const tail = Math.max(0, head - 70);
+      strokeRange(tail, head, proj, a.color, 9, dark ? 56 : 80);
+      strokeRange(tail, head, proj, a.color, 3, 255);
+      const h = pointAt(proj.p, proj.cum, head);
+      fxCtx.beginPath();
+      fxCtx.arc(h.x, h.y, 3, 0, Math.PI * 2);
+      fxCtx.fillStyle = dark ? "#ffffff" : "#10161D";
+      fxCtx.globalAlpha = 242 / 255;
+      fxCtx.fill();
+      fxCtx.globalAlpha = 1;
+    }
+  }
+  for (const pulse of streakPulses) {
+    const age = (now - pulse.t0) / (pulse.small ? 700 : 1100);
+    if (age < 0 || age >= 1) continue;
+    const pt = map.latLngToContainerPoint(pulse.ll);
+    fxCtx.beginPath();
+    fxCtx.arc(pt.x, pt.y, (pulse.small ? 4 : 5) + age * (pulse.small ? 10 : 20), 0, Math.PI * 2);
+    fxCtx.strokeStyle = pulse.color;
+    fxCtx.lineWidth = 2;
+    fxCtx.globalAlpha = (1 - age) * 0.9;
+    fxCtx.stroke();
+    fxCtx.globalAlpha = 1;
+  }
+}
+function fxFrame() {
+  fxRAF = 0;
+  const ended = stepAnims(performance.now());
+  if (!streakAnims.length && !streakPulses.length) {
+    clearFx();
+    if (ended) drawStreaks();
+    return;
+  }
+  if (map && layoutFx()) paintFx();
+  if (ended) drawStreaks();
+  if (!fxRAF && (streakAnims.length || streakPulses.length)) fxRAF = requestAnimationFrame(fxFrame);
+}
+function kickFx() {
+  if (fxRAF || (!streakAnims.length && !streakPulses.length)) return;
+  fxRAF = requestAnimationFrame(fxFrame);
+}
+function drawStreaks() {
+  if (!map || !S) return;
+  ensurePathsPane();
+  ensureFx();
+  pruneAnims();
+  noteTraces();
+  if (!layerStreaks || !map.hasLayer(layerStreaks)) {
+    layerStreaks = L.layerGroup().addTo(map);
+    for (const line of streakLines.values()) line.addTo(layerStreaks);
+  }
+  const moving = new Set(streakAnims.filter((a) => !a.revealed && a.geom).map((a) => a.geom));
+  const want = new Map();
+  (S.feed || []).slice(0, 160).forEach((r, i) => {
+    if (!traceVisible(r) || !pathAllowed(r)) return;
+    const segs = pathSegments(r);
+    const g = geomKeyFromSegs(segs);
+    if (!g || moving.has(g)) return;
+    const prev = want.get(g);
+    if (!prev || (Number(r.ts) || 0) >= (Number(prev.r.ts) || 0)) want.set(g, { r, i, segs });
+  });
+  for (const [k, line] of streakLines) {
+    if (want.has(k)) continue;
+    layerStreaks.removeLayer(line);
+    streakLines.delete(k);
+  }
+  for (const [k, item] of want) {
+    const segs = pathSegments(item.r);
+    if (!segs.length) continue;
+    const tip = pathTip(item.r);
+    const opacity = Math.max(0.25, 1 - item.i / 40);
+    const sig = JSON.stringify(segs.map((s) => [s.a.lat, s.a.lon, s.b.lat, s.b.lon, s.dash ? 1 : 0])) + "|" + (item.r.color || "") + "|" + opacity.toFixed(2);
+    let group = streakLines.get(k);
+    if (group && group._meshSig === sig) continue;
+    if (group) layerStreaks.removeLayer(group);
+    group = L.layerGroup();
+    const style = { color: item.r.color || "#39d0ff", weight: 3, opacity, pane: "paths", interactive: false };
+    for (const seg of segs) {
+      const opt = Object.assign({}, style);
+      if (seg.dash) opt.dashArray = "7 5";
+      L.polyline([[seg.a.lat, seg.a.lon], [seg.b.lat, seg.b.lon]], opt).bindTooltip(tip, { sticky: true }).addTo(group);
+    }
+    group._meshSig = sig;
+    group.addTo(layerStreaks);
+    streakLines.set(k, group);
+  }
+  const box = map.getContainer();
+  if (box) {
+    box.dataset.traces = String(drawnPaths());
+    box.dataset.anims = String(streakAnims.length);
+  }
+  if (!streakAnims.length && !streakPulses.length) clearFx();
+  kickFx();
+}
+function dropStream() { if (ws) ws.close(); }
+setInterval(() => { if (mapReady) drawStreaks(); }, 2000);
+function sortPref(view) {
+  try { return localStorage.getItem("meshtop-sort-" + view) === "asc" ? "asc" : "desc"; }
+  catch (e) { return "desc"; }
+}
+function setSortPref(view, dir) {
+  try { localStorage.setItem("meshtop-sort-" + view, dir); } catch (e) {}
+}
+function timeSort(arr, getTs, view) {
+  const dir = sortPref(view);
+  return (arr || []).slice().sort((a, b) => {
+    const d = (Number(getTs(a)) || 0) - (Number(getTs(b)) || 0);
+    return dir === "asc" ? d : -d;
+  });
+}
+function sortButton(view) {
+  const asc = sortPref(view) === "asc";
+  return "<button type='button' class='btn sort-toggle' data-sort='" + view + "'>" + (asc ? "Oldest first" : "Newest first") + "</button>";
+}
+let forceFollow = "";
+function wireSort(view, rerender) {
+  document.querySelectorAll(".sort-toggle[data-sort='" + view + "']").forEach((b) => b.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setSortPref(view, sortPref(view) === "asc" ? "desc" : "asc");
+    forceFollow = view;
+    rerender();
+    forceFollow = "";
+  });
+}
+function listFollow(id, newestAtEnd, view) {
+  const el = document.getElementById(id);
+  const gap = 48;
+  const forced = forceFollow === view;
+  const atNewest = forced || !el || (newestAtEnd ? el.scrollHeight - el.scrollTop - el.clientHeight < gap : el.scrollTop < gap);
+  const top = el ? el.scrollTop : 0;
+  return () => {
+    const box = document.getElementById(id);
+    if (!box) return;
+    if (atNewest) box.scrollTop = newestAtEnd ? box.scrollHeight : 0;
+    else box.scrollTop = top;
+  };
+}
+function feedRow(r) {
+  return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
+    "<b>" + esc(r.who || "—") + "</b> <span class='small'>" + esc(r.txt || "") + "</span>" +
+    "<div class='small'>" + esc(r.obs || "") + (r.snr != null ? " · " + Number(r.snr).toFixed(1) + " dB" : "") +
+    " · " + (r.hops >= 0 ? r.hops + " hops" : "") + " · " + ago(r.ts) + "</div></div>";
+}
+
+function renderFeed() {
+  const names = ["ADVERT", "CHANNEL", "DM", "TRACE", "PATH", "CONTROL"];
+  if (!S.groups || S.groups.length < names.length) S.groups = [true, true, true, true, true, false];
+  const chips = names.map((n, i) => "<button data-g='" + n + "' class='" + (S.groups[i] ? "on" : "") + "'>" + n + "</button>").join("");
+  const follow = listFollow("feedlist", sortPref("feed") === "asc", "feed");
+  const matched = timeSort((S.feed || []).filter((r) => {
+    const idx = names.indexOf(r.group);
+    return idx < 0 || S.groups[idx];
+  }), (r) => r.ts, "feed");
+  const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
+    ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
+  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='row'><div class='chips row' id='filters'>" + chips + "</div>" + sortButton("feed") + "</div></div><div class='list' id='feedlist'>" + rows + "</div>";
+  follow();
+  wireSort("feed", renderFeed);
+  $("#view").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
+    const i = names.indexOf(b.dataset.g);
+    S.groups[i] = !S.groups[i];
+    if (b.dataset.g === "CONTROL" && S.settings) S.settings.showControl = S.groups[i];
+    send({ op: "filter", group: b.dataset.g, on: !!S.groups[i] });
+    renderFeed();
+  });
+}
+
+function chatterScope() {
+  return (S.settings && S.settings.chatterScope) || "all";
+}
+function senderInArea(name) {
+  if (!name || !S.center) return true;
+  const want = name.trim().toLowerCase();
+  if (want.length < 2) return true;
+  let known = false, near = false;
+  const rad = S.radiusMi || 60;
+  for (const n of nodes) {
+    const nm = (n[1] || "").trim().toLowerCase();
+    if (!nm) continue;
+    const hit = nm === want || (nm.length >= 4 && (want.includes(nm) || nm.includes(want)));
+    if (!hit || n[3] == null || n[4] == null) continue;
+    known = true;
+    if (miles(S.center, [n[3], n[4]]) <= rad) near = true;
+  }
+  return !known || near;
+}
+function heardOnRadio(channel, text) {
+  const want = (channel || "").replace(/^#/, "").toLowerCase();
+  for (const cv of ((S.radio && S.radio.convs) || [])) {
+    if (!cv.channel) continue;
+    const title = (cv.title || "").replace(/^#/, "").toLowerCase();
+    if (want && title && title !== want) continue;
+    for (const m of cv.msgs || []) if ((m.text || "") === text) return true;
+  }
+  return false;
+}
+function visibleChat(channel, msgs) {
+  const scope = chatterScope();
+  if (scope === "radio" && (S.source === "radio")) return msgs;
+  return msgs.filter((m) => {
+    if (scope === "radio") return heardOnRadio(channel, m.text);
+    if (scope === "area") return senderInArea(m.who);
+    return true;
+  });
+}
+function renderChatter() {
+  const followChan = listFollow("chanlist", sortPref("chatter-channels") === "asc", "chatter-channels");
+  const followMsg = listFollow("chatlist", sortPref("chatter-msgs") === "asc", "chatter-msgs");
+  const chans = timeSort(S.channels || [], (c) => c.ts, "chatter-channels");
+  if (!openChan && chans[0]) openChan = chans[0].name;
+  const side = chans.map((c) => "<div class='chan" + (c.name === openChan ? " on" : "") + "' data-n='" + esc(c.name) + "' data-h='" + esc(c.hash) + "'><b>" +
+    esc(c.name) + "</b><div class='small'>" + esc(c.who) + ": " + esc(c.last) + "</div></div>").join("") || "<div class='pad muted'>No channels yet.</div>";
+  const key = (openChan || "").replace(/^#/, "").toLowerCase();
+  const hist = (S.histories && (S.histories[key] || S.histories[openChan] || S.histories[(openChan || "").toLowerCase()])) || [];
+  const shown = timeSort(visibleChat(openChan, hist), (m) => m.ts, "chatter-msgs");
+  const scope = chatterScope();
+  const msgs = shown.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
+    "<div class='small'>" + ago(m.ts) + (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + "</div></div>").join("") ||
+    "<div class='pad muted'>" + (hist.length && !shown.length ? "Nothing in this view. Try All messages." : "Open a channel to load its recent messages.") + "</div>";
+  const radioCh = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === key);
+  const radioConv = radioCh && ((S.radio.convs) || []).find((c) => c.channel && c.id === "c:" + radioCh.idx);
+  const statusName = ["", "sending", "sent", "delivered", "failed"];
+  const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => "<div class='small'>" + esc(m.text) + " · " +
+    esc(statusName[m.status] || "") + "</div>").join("");
+  const composer = "<div class='chat-foot'>" + (radioCh
+    ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
+      (mine ? "<div class='pad chat-note'>" + mine + "</div>" : "")
+    : "<div class='pad small chat-note'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>") + "</div>";
+  const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
+  const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
+    (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
+  $("#view").innerHTML = "<div class='split'><div class='side' id='chanlist'><div class='pad row'>" + sortButton("chatter-channels") + "</div>" + side + "</div><div class='chat-pane'><div class='row pad chat-head'><h2 style='margin:0'>" +
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list chat-log' id='chatlist'>" + msgs + "</div>" + composer + "</div></div>";
+  followChan();
+  followMsg();
+  wireSort("chatter-channels", renderChatter);
+  wireSort("chatter-msgs", renderChatter);
+  $("#view").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
+    openChan = el.dataset.n;
+    send({ op: "history", channel: el.dataset.n, hash: el.dataset.h });
+    renderChatter();
+  });
+  const mute = $("#mute");
+  if (mute) mute.onclick = () => {
+    const name = openChan || "";
+    const cur = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const next = muted ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : cur.concat([name]);
+    if (!S.settings) S.settings = {};
+    S.settings.mutedChannels = next.join(", ");
+    send({ op: "mute", channel: name, on: !muted });
+    renderChatter();
+  };
+  const sel = $("#chatterScope");
+  if (sel) sel.onchange = () => {
+    if (!S.settings) S.settings = {};
+    S.settings.chatterScope = sel.value;
+    send({ op: "chatterScope", scope: sel.value });
+    renderChatter();
+  };
+  const say = document.getElementById("chatsay");
+  if (say) say.onsubmit = (ev) => {
+    ev.preventDefault();
+    const text = new FormData(say).get("text");
+    const ch = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === (openChan || "").replace(/^#/, "").toLowerCase());
+    if (text && ch) send({ op: "send", conv: "c:" + ch.idx, text });
+    say.reset();
+    toast("Sending", "");
+  };
+}
+
+function renderNodes() {
+  const cards = timeSort(S.myNodes || [], (c) => c.last, "nodes").map((c) => {
+    const st = c.status === 0 ? "ok" : c.status === 1 ? "warn" : "bad";
+    const label = c.status === 0 ? "active" : c.status === 1 ? "quiet" : "silent";
+    return "<div class='card'><div><span class='dot " + st + "'></span><b>" + esc(c.name) + "</b></div>" +
+      "<div class='small'>" + esc(c.role) + " · " + label + " · " + ago(c.last) + "</div>" +
+      "<div class='small'>" + (c.today >= 0 ? c.today + " today" : "—") + " · " + (c.observers >= 0 ? c.observers + " observers" : "") +
+      (c.snr != null ? " · " + Number(c.snr).toFixed(1) + " dB" : "") + "</div>" +
+      "<div class='row' style='margin-top:8px'><button class='btn' data-k='" + esc(c.key) + "'>Remove</button></div></div>";
+  }).join("");
+  $("#view").innerHTML = "<div class='pad'><h2>My Nodes</h2><div class='row'><p class='muted'>Saved nodes, and a note when one goes quiet. Save one from the map, or list names below.</p>" + sortButton("nodes") + "</div>" +
+    "<div class='grid cards'>" + (cards || "<div class='card muted'>None yet. Tap a node on the map.</div>") + "</div>" +
+    "<form id='addnode' class='row' style='margin-top:14px'><input name='name' placeholder='Name or key prefix'><button>Add</button></form></div>";
+  $("#view").querySelectorAll(".card button").forEach((b) => b.onclick = () => {
+    S.myNodes = (S.myNodes || []).filter((c) => c.key !== b.dataset.k);
+    send({ op: "mynode", key: b.dataset.k, name: "", on: false });
+    renderNodes();
+  });
+  wireSort("nodes", renderNodes);
+  $("#addnode").onsubmit = (ev) => {
+    ev.preventDefault();
+    const name = new FormData(ev.target).get("name");
+    send({ op: "settings", myNodesText: ((S.settings.myNodesText || "") + ", " + name).replace(/^, /, "") });
+  };
+}
+
+function renderMesh() {
+  const followMsgs = listFollow("msgs", sortPref("mesh-msgs") === "asc", "mesh-msgs");
+  const followSide = listFollow("meshside", sortPref("mesh-convs") === "asc", "mesh-convs");
+  const followContacts = listFollow("meshcontacts", sortPref("mesh-contacts") === "asc", "mesh-contacts");
+  const r = S.radio || {};
+  const tabs = ["chats", "contacts", "repeaters", "radio"].map((t) =>
+    "<button data-t='" + t + "' class='" + (meshTab === t ? "on" : "") + "'>" + t[0].toUpperCase() + t.slice(1) + "</button>").join("");
+  let body = "";
+  if (meshTab === "chats") body = meshChats(r);
+  else if (meshTab === "contacts") body = meshContacts(r);
+  else if (meshTab === "repeaters") body = meshRepeaters(r);
+  else {
+    try { body = meshRadio(r); }
+    catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
+  }
+  $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  followMsgs();
+  followSide();
+  followContacts();
+  $("#view").querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { meshTab = b.dataset.t; renderMesh(); });
+  wireSort("mesh-convs", renderMesh);
+  wireSort("mesh-msgs", renderMesh);
+  wireSort("mesh-contacts", renderMesh);
+  wireSort("mesh-repeaters", renderMesh);
+  wireSort("neighbours", renderMesh);
+  wireSort("repeater-log", renderMesh);
+  wireMesh(r);
+}
+function meshChats(r) {
+  const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs");
+  if (!openConv && convs[0]) openConv = convs[0].id;
+  const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
+    "</b>" + (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
+  const conv = (r.convs || []).find((c) => c.id === openConv);
+  const msgs = timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs").map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
+    "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
+    (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("");
+  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+    "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form></div></div>";
+}
+function meshContacts(r) {
+  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+    ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
+    "</span><div class='row' style='margin-top:6px'>" +
+    "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
+    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
+    "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
+    "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
+  return "<div class='pad row'>" + sortButton("mesh-contacts") + "</div><div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
+}
+function meshRepeaters(r) {
+  const reps = timeSort((r.contacts || []).filter((c) => c.type === 2 || c.type === 3), (c) => c.last, "mesh-repeaters");
+  if (!pickedRepeater && reps[0]) pickedRepeater = reps[0].key;
+  const rep = reps.find((c) => c.key === pickedRepeater);
+  const prefix = (pickedRepeater || "").slice(0, 12);
+  const remote = (r.remote && r.remote[prefix]) || {};
+  const opts = reps.map((c) => "<option value='" + esc(c.key) + "'" + (c.key === pickedRepeater ? " selected" : "") + ">" + esc(c.name) + "</option>").join("");
+  const neigh = timeSort(remote.neigh || [], (n) => -(Number(n.ago) || 0), "neighbours").map((n) => "<div class='feed-item'>" + esc(n.name || n.prefix) + " <span class='small'>" +
+    Number(n.snr).toFixed(1) + " dB · " + n.ago + "s ago</span></div>").join("");
+  const cliLines = (remote.cli || []).map((l, i) => ({ l, i }));
+  const cli = timeSort(cliLines, (x) => x.i, "repeater-log").map((x) => esc(x.l)).join("\n");
+  return "<div class='pad grid'><div class='row'><select id='rep'>" + opts + "</select>" +
+    "<button class='btn' id='trace'>Trace</button><button class='btn' id='path'>Find route</button><button class='btn' id='who'>Who can hear me?</button>" + sortButton("mesh-repeaters") + "</div>" +
+    "<div class='card'><div class='row'><input id='rpw' type='password' placeholder='Repeater password'><button class='btn' id='login'>Log in</button>" +
+    "<button class='btn' id='rstat'>Status</button><button class='btn' id='rneigh'>Neighbours</button></div>" +
+    "<p class='small'>" + (remote.loggedIn ? (remote.admin ? "Logged in as admin" : "Logged in as guest") : "Not logged in") +
+    (remote.hasStats ? " · " + (remote.battMv / 1000).toFixed(2) + " V · up " + Math.round((remote.uptime || 0) / 3600) + " h · noise " + remote.noise + " dBm" : "") + "</p>" +
+    (remote.note ? "" : "") + "</div>" +
+    "<div class='card'><h2>Neighbours</h2><div class='row'>" + sortButton("neighbours") + "</div>" + (neigh || "<div class='muted'>Ask for neighbours after a login.</div>") + "</div>" +
+    "<form class='card' id='cli'><div class='row'><input name='cmd' placeholder='ver, clock, …'><button>Send</button>" + sortButton("repeater-log") + "</div><pre class='mono'>" + cli + "</pre></form>" +
+    "<div class='card'><h2>Trace</h2><p>" + esc((r.trace && r.trace.note) || (r.trace && r.trace.waiting ? "Tracing…" : "No trace yet.")) + "</p>" +
+    "<p class='small'>" + esc(((r.trace && r.trace.route) || []).join(" → ")) + "</p>" +
+    "<p class='small'>Path discovery: " + esc((r.path && r.path.note) || "") + " " + esc(((r.path && r.path.out) || []).join(" ")) + "</p></div></div>";
+}
+const RADIO_PRESETS = [
+  ["USA / Canada", 910.525, 62.5, 7, 5],
+  ["EU / UK (Narrow)", 869.618, 62.5, 8, 5],
+  ["Australia (Narrow)", 916.575, 62.5, 7, 5],
+  ["New Zealand (Narrow)", 917.375, 62.5, 7, 5],
+  ["Australia", 915.8, 250, 10, 5],
+  ["EU / UK (Long Range)", 869.525, 250, 11, 5]
+];
+function presetIndex(r) {
+  return RADIO_PRESETS.findIndex((p) => Math.abs(p[1] - (r.freq || 0)) < 0.002 && Math.abs(p[2] - (r.bw || 0)) < 0.1 && p[3] === r.sf);
+}
+function radioDesk(r) {
+  r = r || {};
+  const pct = r.battMv > 3000 ? Math.round(Math.max(0, Math.min(100, (r.battMv - 3300) / 9))) : null;
+  const kinds = ["public", "hashtag", "private"];
+  const cur = presetIndex(r);
+  const presets = RADIO_PRESETS.map((p, i) => "<button type='button' class='btn" + (i === cur ? " primary" : "") + "' data-preset='" + i + "'>" +
+    esc(p[0]) + (i === cur ? " · current" : "") + "</button>").join("");
+  const chans = timeSort(r.channels || [], (c) => {
+    const cv = (r.convs || []).find((x) => x.id === "c:" + c.idx);
+    return cv ? cv.last : 0;
+  }, "radio-channels").map((c) => "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " +
+    esc(kinds[c.kind] || "channel") + "</span>" +
+    (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
+    "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
+    "<input name='secret' placeholder='new secret hex, optional'><button>Save</button></form>" +
+    "<button class='btn' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
+    "<div class='muted'>No channels on the radio yet.</div>";
+  const people = timeSort(r.contacts || [], (c) => c.last, "radio-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+    ["", "companion", "repeater", "room", "sensor"][c.type] + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") + "</span>" +
+    "<div class='row' style='margin-top:6px'>" +
+    "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
+    "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
+    "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("") ||
+    "<div class='muted'>No contacts yet.</div>";
+  const st = r.stats || {};
+  return "<div class='grid' id='radiodesk'>" +
+    "<div class='card'><h2>This radio</h2><b>" + esc(r.selfName || "No name yet") + "</b>" +
+    "<div class='small'>" + esc(r.status || "offline") + " · " + esc(r.transport || "") + (r.link ? " · " + esc(r.link) : "") + "</div>" +
+    "<div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + (r.fwCode ? " · firmware code " + r.fwCode : "") + "</div>" +
+    "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "Battery not reported yet") + "</div>" +
+    "<div class='small mono'>" + esc(r.selfKey || "") + "</div>" +
+    "<div class='small'>Noise " + (st.noise != null ? st.noise + " dBm" : "—") + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
+    " · SNR " + (st.lastSnr != null ? st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
+    "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
+    "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
+    "<button class='btn' id='rdreboot'>Reboot radio</button></div></div>" +
+    "<div class='card'><h2>Name and hello</h2><p class='small'>The name is what other radios see. Say hello after you change it or the location.</p>" +
+    "<form id='rdname' class='row'><input name='name' maxlength='31' value='" + esc(r.selfName || "") + "'><button>Save name</button></form>" +
+    "<div class='row'><button class='btn' id='rdnear'>Hello nearby (zero hop)</button><button class='btn primary' id='rdflood'>Hello everywhere (flood)</button></div></div>" +
+    "<div class='card'><h2>Location</h2><p class='small'>" + (r.locPolicy ? "Location is included when you say hello." : "Location is not included in hellos.") + "</p>" +
+    "<form id='rdloc' class='grid'><div class='row'><input name='lat' type='number' step='0.000001' value='" + (r.hasLoc ? r.lat : "") + "' placeholder='Latitude'>" +
+    "<input name='lon' type='number' step='0.000001' value='" + (r.hasLoc ? r.lon : "") + "' placeholder='Longitude'></div>" +
+    "<label class='row'><input type='checkbox' name='share'" + (r.locPolicy ? " checked" : "") + "> Include location in adverts</label>" +
+    "<div class='row'><button type='button' class='btn' id='rdarea'>Use area location</button><button type='submit'>Save location</button></div></form>" +
+    "<p class='small'>" + (r.manualAdd ? "New radios are not added automatically." : "New radios you hear are added to contacts automatically.") + "</p>" +
+    "<button class='btn' id='rdauto'>" + (r.manualAdd ? "Add them automatically" : "Stop auto-adding") + "</button></div>" +
+    "<div class='card'><h2>Region</h2><p class='small'>Now " + (r.freq ? Number(r.freq).toFixed(3) + " MHz, BW " + r.bw + " kHz, SF" + r.sf + ", CR" + r.cr : "not reported yet") +
+    ". Everyone nearby has to use the same settings, or you will not hear each other. If a local group gave you different numbers, use theirs.</p>" +
+    "<div class='row' id='rdpresets'>" + presets + "</div>" +
+    "<form id='rdcustom' class='row'><input name='freq' type='number' step='0.001' value='" + (r.freq || "") + "' placeholder='MHz'>" +
+    "<input name='bw' type='number' step='0.1' value='" + (r.bw || "") + "' placeholder='BW kHz'>" +
+    "<input name='sf' type='number' value='" + (r.sf || "") + "' placeholder='SF'>" +
+    "<input name='cr' type='number' value='" + (r.cr || "") + "' placeholder='CR'><button>Save custom</button></form>" +
+    "<p class='small'>Transmit power is " + (r.txPower || 0) + " dBm (max " + (r.maxTx || 22) + "). Higher reaches further and uses more battery.</p>" +
+    "<div class='row'><button class='btn' data-dbm='10'>Low 10 dBm</button><button class='btn' data-dbm='17'>Normal 17 dBm</button>" +
+    "<button class='btn' data-dbm='" + (r.maxTx || 22) + "'>Max " + (r.maxTx || 22) + " dBm</button></div></div>" +
+    "<div class='card'><h2>Channels</h2><div class='row'>" + sortButton("radio-channels") + "</div><p class='small'>Public, a #hashtag, or a private channel with a secret. A meshcore:// link from someone else pastes in here.</p>" +
+    "<form id='rdjoin' class='row'><input name='link' placeholder='#hashtag or meshcore://channel/add?…'><button>Add</button></form>" +
+    "<div class='row'><form id='rdpriv' class='row'><input name='name' placeholder='New private channel'><button>Create</button></form>" +
+    "<button class='btn' id='rdpub'>Add Public</button></div>" + chans + "</div>" +
+    "<div class='card'><h2>Contacts on the radio</h2><div class='row'>" + sortButton("radio-contacts") + "</div><div class='list' id='rdcontacts'>" + people + "</div></div>" +
+    "<div class='card'><h2>Bluetooth PIN on the radio</h2><p class='small'>This changes the PIN stored on the Heltec. The next Bluetooth connection has to use it. USB does not use this PIN. Also put the new PIN in Settings so the Pi can answer it.</p>" +
+    "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='6 digits'><button>Change radio PIN</button></form></div>" +
+    "</div>";
+}
+function wireRadioDesk() {
+  const again = () => { if (screen === "settings") renderSettings(); else renderMesh(); };
+  wireSort("radio-channels", again);
+  wireSort("radio-contacts", again);
+  const root = document.getElementById("radiodesk");
+  if (!root) return;
+  const click = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  const name = document.getElementById("rdname");
+  if (name) name.onsubmit = (ev) => {
+    ev.preventDefault();
+    const n = new FormData(name).get("name");
+    if (!n) return;
+    send({ op: "setname", name: n });
+    toast("Saving name", "Say hello so other radios see it.");
+  };
+  click("rdnear", () => { send({ op: "advert", flood: false }); toast("Hello sent nearby", ""); });
+  click("rdflood", () => { send({ op: "advert", flood: true }); toast("Hello sent across the mesh", ""); });
+  click("rdstats", () => { send({ op: "stats" }); toast("Asked the radio for stats", ""); });
+  click("rdclock", () => { send({ op: "clock" }); toast("Setting the radio clock", ""); });
+  click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
+  click("rdarea", () => {
+    const c = (S && S.center) || [0, 0];
+    const lat = root.querySelector("input[name=lat]");
+    const lon = root.querySelector("input[name=lon]");
+    if (lat) lat.value = (Math.round(c[0] * 100) / 100).toFixed(2);
+    if (lon) lon.value = (Math.round(c[1] * 100) / 100).toFixed(2);
+    const share = root.querySelector("input[name=share]");
+    if (share) share.checked = true;
+  });
+  const loc = document.getElementById("rdloc");
+  if (loc) loc.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(loc);
+    send({ op: "location", share: fd.get("share") === "on", lat: Number(fd.get("lat")), lon: Number(fd.get("lon")) });
+    toast("Saving location", "");
+  };
+  click("rdauto", () => {
+    const manual = S && S.radio && S.radio.manualAdd;
+    send({ op: "autoadd", on: !!manual });
+    toast(manual ? "New radios will be added" : "Auto-add turned off", "");
+  });
+  root.querySelectorAll("#rdpresets button").forEach((b) => b.onclick = () => {
+    const p = RADIO_PRESETS[Number(b.dataset.preset)];
+    if (!p) return;
+    if (!confirm("Switch the radio to " + p[0] + " (" + p[1] + " MHz, BW " + p[2] + ", SF" + p[3] + ", CR" + p[4] + ")?\n\nEveryone near you has to use the same settings, or you will not hear each other.")) return;
+    send({ op: "setradio", freq: p[1], bw: p[2], sf: p[3], cr: p[4] });
+    toast("Saving " + p[0], "");
+  });
+  const custom = document.getElementById("rdcustom");
+  if (custom) custom.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(custom);
+    const freq = Number(fd.get("freq")), bw = Number(fd.get("bw")), sf = Number(fd.get("sf")), cr = Number(fd.get("cr"));
+    if (!confirm("Save custom radio settings (" + freq + " MHz, BW " + bw + ", SF" + sf + ", CR" + cr + ")?\n\nA mismatch with the rest of your area means you will stop hearing them.")) return;
+    send({ op: "setradio", freq, bw, sf, cr });
+  };
+  root.querySelectorAll("[data-dbm]").forEach((b) => b.onclick = () => send({ op: "txpower", dbm: Number(b.dataset.dbm) }));
+  const join = document.getElementById("rdjoin");
+  if (join) join.onsubmit = (ev) => {
+    ev.preventDefault();
+    const raw = String(new FormData(join).get("link") || "").trim();
+    if (!raw) return;
+    if (raw.startsWith("meshcore://")) {
+      let name = "", secret = "";
+      try {
+        const u = new URL(raw);
+        name = u.searchParams.get("name") || "";
+        secret = u.searchParams.get("secret") || "";
+      } catch (e) { toast("That link could not be read", ""); return; }
+      if (secret) send({ op: "channel", action: "private", name, secret });
+      else send({ op: "channel", action: "hashtag", name });
+    } else send({ op: "channel", action: "hashtag", name: raw });
+    join.reset();
+  };
+  const priv = document.getElementById("rdpriv");
+  if (priv) priv.onsubmit = (ev) => {
+    ev.preventDefault();
+    send({ op: "channel", action: "private", name: new FormData(priv).get("name") });
+    priv.reset();
+  };
+  click("rdpub", () => send({ op: "channel", action: "public" }));
+  root.querySelectorAll(".rdrename").forEach((form) => form.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const secret = String(fd.get("secret") || "").trim();
+    if (secret) send({ op: "channel", action: "update", idx: Number(form.dataset.idx), name: fd.get("name"), secret });
+    else send({ op: "channel", action: "rename", idx: Number(form.dataset.idx), name: fd.get("name") });
+  });
+  root.querySelectorAll("[data-act=chremove]").forEach((b) => b.onclick = () => {
+    if (!confirm("Remove " + (b.dataset.name || "this channel") + " from the radio?")) return;
+    send({ op: "channel", action: "remove", idx: Number(b.dataset.idx) });
+  });
+  root.querySelectorAll("#rdcontacts button").forEach((b) => b.onclick = () => {
+    const k = b.dataset.k;
+    if (b.dataset.act === "dm") {
+      meshTab = "chats";
+      openConv = "d:" + k.slice(0, 12);
+      show("mesh");
+    } else if (b.dataset.act === "share") {
+      send({ op: "share", key: k });
+      toast("Sharing with radios in range", "");
+    } else if (b.dataset.act === "reset") {
+      if (!confirm("Forget the saved route to this contact? The next message searches the mesh.")) return;
+      send({ op: "resetpath", key: k });
+    } else if (b.dataset.act === "drop") {
+      if (!confirm("Remove this contact from the radio?")) return;
+      send({ op: "remove", key: k });
+    }
+  });
+  const pin = document.getElementById("rdpin");
+  if (pin) pin.onsubmit = (ev) => {
+    ev.preventDefault();
+    const p = String(new FormData(pin).get("pin") || "");
+    if (!/^\d{6}$/.test(p)) { toast("The PIN must be 6 digits", ""); return; }
+    if (!confirm("Change the Bluetooth PIN stored on the radio? USB keeps working. The next Bluetooth connection needs this PIN.")) return;
+    send({ op: "pin", pin: Number(p) });
+    pin.reset();
+  };
+}
+function meshRadio(r) { return radioDesk(r); }
+function wireMesh(r) {
+  $("#view").querySelectorAll(".conv").forEach((el) => el.onclick = () => {
+    openConv = el.dataset.id;
+    send({ op: "markread", conv: openConv });
+    renderMesh();
+  });
+  const say = $("#say");
+  if (say) say.onsubmit = (ev) => {
+    ev.preventDefault();
+    const text = new FormData(say).get("text");
+    if (text && openConv) send({ op: "send", conv: openConv, text });
+    say.reset();
+  };
+  document.querySelectorAll("#meshcontacts button").forEach((b) => b.onclick = () => {
+    const k = b.dataset.k;
+    if (b.dataset.act === "dm") {
+      meshTab = "chats";
+      openConv = "d:" + k.slice(0, 12);
+      renderMesh();
+    } else if (b.dataset.act === "fav") {
+      const c = (r.contacts || []).find((x) => x.key === k);
+      if (c) c.fav = b.dataset.on === "1";
+      send({ op: "fav", key: k, on: b.dataset.on === "1" });
+      renderMesh();
+    } else if (b.dataset.act === "share") {
+      send({ op: "share", key: k });
+      toast("Sharing with radios in range", "");
+    } else if (b.dataset.act === "reset") {
+      if (!confirm("Forget the saved route to this contact? The next message searches the mesh.")) return;
+      send({ op: "resetpath", key: k });
+    } else if (b.dataset.act === "drop") {
+      if (!confirm("Remove this contact from the radio?")) return;
+      if (r.contacts) r.contacts = r.contacts.filter((x) => x.key !== k);
+      send({ op: "remove", key: k });
+      renderMesh();
+    }
+  });
+  const rep = $("#rep");
+  if (rep) rep.onchange = () => { pickedRepeater = rep.value; renderMesh(); };
+  const key = pickedRepeater;
+  const click = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+  click("#trace", () => { send({ op: "trace", key }); toast("Tracing", ""); });
+  click("#path", () => { send({ op: "path", key }); toast("Finding a route", ""); });
+  click("#who", () => { send({ op: "discover" }); toast("Asking who can hear this radio", ""); });
+  click("#login", () => send({ op: "login", key, password: $("#rpw").value }));
+  click("#rstat", () => send({ op: "statusreq", key }));
+  click("#rneigh", () => send({ op: "neigh", key }));
+  const cli = $("#cli");
+  if (cli) cli.onsubmit = (ev) => { ev.preventDefault(); send({ op: "cli", key, cmd: new FormData(cli).get("cmd") }); };
+  click("#sync", () => { send({ op: "sync" }); toast("Fetching the next message", ""); });
+  wireRadioDesk();
+}
+
+function renderStatus() {
+  const r = S.radio || {};
+  const rows = [
+    ["Connection", S.connMsg],
+    ["Data source", S.source],
+    ["Packets / min", S.ppm],
+    ["Nodes known", S.nodesKnown],
+    ["Area", (S.area || "") + " · " + (S.radiusMi || 0) + " mi"],
+    ["Radio", (r.selfName || "—") + " · " + (r.status || "")],
+    ["Transport", (r.transport || "—") + (r.link ? " · " + r.link : "")],
+    ["Battery", r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" : "—"],
+    ["Listen", S.settings && S.settings.runningListen],
+    ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
+    ["Version", S.v],
+    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")]
+  ];
+  const w = S.weather || {};
+  const wxRows = w.ok ? [["Temperature", w.temp], ["Humidity", w.rh], ["Barometer", w.baro], ["Wind", w.wind], ["Rain today", w.rain], ["Beacon", w.line], ["Status", (w.stale ? "stale — " : "") + (w.status || "")]] :
+    [["Status", w.status || "off"]];
+  $("#view").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
+    rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl></div>" +
+    "<h2>Weather</h2><div class='card'><dl>" +
+    wxRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
+    "</dl><p><button class='btn' id='wxnow2'>Send now</button></p></div>" +
+    "<p><button class='btn' id='test'>Test alert</button></p></div>";
+  $("#test").onclick = () => {
+    send({ op: "testalert" });
+    toast("Test alert", "If the stream is up, the server confirms it here too.");
+  };
+  const wx2 = document.getElementById("wxnow2");
+  if (wx2) wx2.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
+}
+
+function field(name, label, value, type) {
+  return "<label>" + esc(label) + "<input name='" + name + "' type='" + (type || "text") + "' value='" + esc(value ?? "") + "'></label>";
+}
+function renderSettings() {
+  const s = S.settings || {};
+  if (document.activeElement && $("#view").contains(document.activeElement) && document.activeElement.form) return;
+  $("#view").innerHTML = "<div class='pad'><h2>Settings</h2><form id='cfg' class='grid form pad'>" +
+    "<label>Live data<select name='source'>" +
+    ["both", "corescope", "radio"].map((m) => "<option value='" + m + "'" + (s.source === m ? " selected" : "") + ">" +
+      (m === "both" ? "CoreScope and my radio" : m === "corescope" ? "CoreScope only (no radio)" : "My radio only (CoreScope off)") + "</option>").join("") +
+    "</select></label>" +
+    field("server", "CoreScope server", s.server) +
+    field("area", "Area (city, postcode, or lat, lon)", s.area) +
+    field("radiusMi", "Radius (miles)", s.radiusMi, "number") +
+    "<label>Radio link<select name='transport'>" +
+    ["auto", "serial", "ble"].map((m) => "<option" + (s.transport === m ? " selected" : "") + ">" + m + "</option>").join("") +
+    "</select></label>" +
+    "<label>USB serial device<select name='serialDevice'><option value=''>Auto (USB by-id)</option>" +
+    (s.serialDevice && (s.serialPorts || []).indexOf(s.serialDevice) < 0 ? "<option selected>" + esc(s.serialDevice) + "</option>" : "") +
+    (s.serialPorts || []).map((p) => "<option" + (s.serialDevice === p ? " selected" : "") + ">" + esc(p) + "</option>").join("") +
+    "</select></label>" +
+    field("radioName", "Bluetooth name contains", s.radioName) +
+    field("radioPin", "Bluetooth PIN", s.radioPin, "number") +
+    field("keywords", "Keyword alerts", s.keywords) +
+    field("mentionNames", "Mention names", s.mentionNames) +
+    field("myNodesText", "My Nodes names", s.myNodesText) +
+    field("mutedChannels", "Muted channels", s.mutedChannels) +
+    "<label>Map<select name='mapStyle'><option" + (s.mapStyle === "dark" ? " selected" : "") + ">dark</option><option" +
+    (s.mapStyle === "light" ? " selected" : "") + ">light</option><option" + (s.mapStyle === "none" ? " selected" : "") + ">none</option></select></label>" +
+    field("traceMin", "Map traces fade after (minutes, 0 keeps them)", s.traceMin != null ? s.traceMin : 10, "number") +
+    field("tz", "Time zone (POSIX)", s.tz) +
+    field("listen", "Listen address (applies on restart)", s.listen) +
+    field("port", "Port (applies on restart)", s.port, "number") +
+    "<label>Password (blank leaves it, type one to set)<input name='password' type='password' placeholder='" + (s.passwordSet ? "password is set" : "no password") + "'></label>" +
+    "<label class='row'><input type='checkbox' name='clearPassword'> Clear the password</label>" +
+    "<label class='row'><input type='checkbox' name='demo'" + (s.demo ? " checked" : "") + "> Demo mode</label>" +
+    "<label class='row'><input type='checkbox' name='phoneMode'" + (s.phoneMode ? " checked" : "") + "> Leave messages for my phone</label>" +
+    "<label class='row'><input type='checkbox' name='chatsToSd'" + (s.chatsToSd ? " checked" : "") + "> Keep chats on disk</label>" +
+    "<label class='row'><input type='checkbox' name='alertSound'" + (s.alertSound ? " checked" : "") + "> Sound on alerts</label>" +
+    "<label class='row'><input type='checkbox' name='alertMyNodes'" + (s.alertMyNodes ? " checked" : "") + "> Alert when My Nodes go quiet</label>" +
+    "<label class='row'><input type='checkbox' name='alertNewNodes'" + (s.alertNewNodes ? " checked" : "") + "> Alert on new nodes</label>" +
+    "<label class='row'><input type='checkbox' name='showControl'" + (s.showControl ? " checked" : "") + "> Show control packets</label>" +
+    field("quietMin", "Quiet after (minutes)", s.quietMin, "number") +
+    field("silentHours", "Silent after (hours)", s.silentHours, "number") +
+    "<h3>Weather beacon</h3>" +
+    "<label class='row'><input type='checkbox' name='wxOn'" + (s.wxOn ? " checked" : "") + "> Send a weather line on the radio</label>" +
+    "<label>Source<select name='wxSource'>" +
+    ["http", "file", "mqtt", "sqlite"].map((m) => "<option value='" + m + "'" + (s.wxSource === m ? " selected" : "") + ">" +
+      (m === "http" ? "weewx HTTP JSON" : m === "file" ? "JSON file" : m === "mqtt" ? "MQTT topic" : "weewx SQLite archive") + "</option>").join("") +
+    "</select></label>" +
+    field("wxLocation", "HTTP URL or JSON file", s.wxLocation) +
+    field("wxMqtt", "MQTT URL (mqtt://host:1883/topic)", s.wxMqtt) +
+    field("wxDb", "weewx archive.sdb", s.wxDb) +
+    field("wxCall", "Callsign", s.wxCall || "KA7KDX") +
+    field("wxTemplate", "Line template", s.wxTemplate || "{call} WX {temp} {rh} {baro} {wind} R{rain}") +
+    "<label>Units<select name='wxUnits'><option value='us'" + (s.wxUnits !== "metric" ? " selected" : "") + ">US (F, inHg, mph, in)</option><option value='metric'" +
+    (s.wxUnits === "metric" ? " selected" : "") + ">Metric (C, hPa, km/h, mm)</option></select></label>" +
+    field("wxChannel", "Channel", s.wxChannel || "#weather") +
+    field("wxEvery", "Every (minutes, min 5)", s.wxEvery || 15, "number") +
+    "<div class='row'><button type='submit'>Save</button><button type='button' id='forget' class='btn'>Forget Bluetooth radio</button><button type='button' id='wxnow' class='btn'>Send weather now</button></div>" +
+    "<p class='small'>Nothing from your radio is sent to CoreScope. Radio only never contacts it. The page listens on your LAN" +
+    (s.runningListen ? " (" + esc(s.runningListen) + ")" : "") + ". Set a password if other people share the network.</p></form>" +
+    "<h2 style='margin-top:18px'>Radio</h2><p class='muted'>The companion on USB or Bluetooth. Same commands the MeshCore phone app sends. Nothing here is forwarded to CoreScope.</p>" +
+    radioDesk(S.radio) + "</div>";
+  $("#cfg").onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const bool = (n) => fd.get(n) === "on";
+    const body = {
+      op: "settings",
+      source: fd.get("source"),
+      server: fd.get("server"),
+      area: fd.get("area"),
+      radiusMi: Number(fd.get("radiusMi")),
+      transport: fd.get("transport"),
+      serialDevice: fd.get("serialDevice"),
+      radioName: fd.get("radioName"),
+      radioPin: Number(fd.get("radioPin")),
+      keywords: fd.get("keywords"),
+      mentionNames: fd.get("mentionNames"),
+      myNodesText: fd.get("myNodesText"),
+      mutedChannels: fd.get("mutedChannels"),
+      mapStyle: fd.get("mapStyle"),
+      traceMin: Number(fd.get("traceMin")),
+      tz: fd.get("tz"),
+      listen: fd.get("listen"),
+      port: Number(fd.get("port")),
+      demo: bool("demo"),
+      phoneMode: bool("phoneMode"),
+      chatsToSd: bool("chatsToSd"),
+      alertSound: bool("alertSound"),
+      alertMyNodes: bool("alertMyNodes"),
+      alertNewNodes: bool("alertNewNodes"),
+      showControl: bool("showControl"),
+      wxOn: bool("wxOn"),
+      wxSource: fd.get("wxSource"),
+      wxLocation: fd.get("wxLocation"),
+      wxMqtt: fd.get("wxMqtt"),
+      wxDb: fd.get("wxDb"),
+      wxCall: fd.get("wxCall"),
+      wxTemplate: fd.get("wxTemplate"),
+      wxUnits: fd.get("wxUnits"),
+      wxChannel: fd.get("wxChannel"),
+      wxEvery: Number(fd.get("wxEvery")),
+      quietMin: Number(fd.get("quietMin")),
+      silentHours: Number(fd.get("silentHours")),
+      clearPassword: bool("clearPassword")
+    };
+    const pw = fd.get("password");
+    if (pw) body.password = pw;
+    send(body);
+    if (!S.settings) S.settings = {};
+    S.settings.traceMin = body.traceMin;
+    S.settings.mapStyle = body.mapStyle;
+    toast("Saving settings", "");
+  };
+  $("#forget").onclick = () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); };
+  const wxnow = document.getElementById("wxnow");
+  if (wxnow) wxnow.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
+  wireRadioDesk();
+}
+
+function show(name) {
+  screen = name;
+  history.replaceState(null, "", "#" + name);
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.s === name));
+  const wrap = document.getElementById("mapwrap");
+  const view = document.getElementById("view");
+  if (name === "map") {
+    if (wrap) wrap.classList.remove("hidden");
+    if (view) view.classList.add("hidden");
+    if (S) renderMap();
+    wakeMap();
+  } else {
+    if (wrap) wrap.classList.add("hidden");
+    if (view) view.classList.remove("hidden");
+    render();
+  }
+}
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
+
+function stopPoll() {
+  if (!pollTimer) return;
+  clearInterval(pollTimer);
+  pollTimer = null;
+}
+function startPoll() {
+  if (pollTimer) return;
+  const tick = async () => {
+    via = "poll";
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.ok) {
+        apply(await res.json());
+        // A socket that just delivered a frame is live. Don't paint POLLING over it.
+        if (link !== "live" && !(lastPush && Date.now() - lastPush < 8000)) link = "polling";
+      }
+      const nr = await fetch("/api/nodes", { cache: "no-store" });
+      if (nr.ok) apply(await nr.json());
+      if (S) paintChrome();
+    } catch (e) {
+      link = "reconnecting";
+      if (S) paintChrome();
+    } finally {
+      via = "ws";
+    }
+  };
+  pollTimer = setInterval(tick, 1000);
+  tick();
+}
+function connect() {
+  if (ws && ws.readyState === 1) return;
+  if (ws && ws.readyState === 0) {
+    if (Date.now() - wsStarted < 8000) return;
+    try { ws.close(); } catch (e) {}
+    ws = null;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let sock;
+  try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
+  catch (e) { link = "reconnecting"; startPoll(); scheduleConnect(); return; }
+  ws = sock;
+  wsStarted = Date.now();
+  const page = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+  wsNote = "opening " + page;
+  sock.onopen = () => {
+    if (sock !== ws) return;
+    wsNote = "open " + page + ", waiting for a frame";
+    if (S) paintChrome();
+  };
+  sock.onmessage = (ev) => {
+    if (sock !== ws) return;
+    via = "ws";
+    lastPush = Date.now();
+    reconnectDelay = 1000;
+    wsNote = "live " + page;
+    if (link !== "live") {
+      link = "live";
+      stopPoll();
+      paintChrome();
+    }
+    try { apply(JSON.parse(ev.data)); } catch (e) { wsNote = "live, bad frame"; }
+  };
+  sock.onclose = (ev) => {
+    if (sock !== ws) return;
+    ws = null;
+    wsNote = "closed " + (ev && ev.code != null ? ev.code : "") + (ev && ev.reason ? " " + ev.reason : "");
+    if (link === "live" || link === "connecting") link = "reconnecting";
+    if (S) paintChrome();
+    startPoll();
+    scheduleConnect();
+  };
+  sock.onerror = () => {
+    wsNote = "error on " + page;
+    try { sock.close(); } catch (e) {}
+  };
+}
+function scheduleConnect() {
+  if (connectTimer) return;
+  const wait = reconnectDelay;
+  reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.6));
+  connectTimer = setTimeout(() => { connectTimer = null; connect(); }, wait);
+}
+setInterval(() => {
+  const stale = lastPush && Date.now() - lastPush > 8000;
+  if (link === "live" && stale) {
+    link = "reconnecting";
+    if (S) paintChrome();
+    startPoll();
+    if (ws) { try { ws.close(); } catch (e) {} }
+    scheduleConnect();
+  } else if (link !== "live") {
+    // An open socket that never delivers a frame leaves the badge on POLLING.
+    // Close it so the next attempt can receive the snapshot.
+    if (ws && ws.readyState === 1 && lastPush && Date.now() - lastPush < 8000) {
+      link = "live";
+      stopPoll();
+      if (S) paintChrome();
+    } else {
+      if (ws && ws.readyState === 1 && Date.now() - wsStarted > 8000 && (!lastPush || Date.now() - lastPush > 8000)) {
+        wsNote = "no frame for 8s on " + (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+        try { ws.close(); } catch (e) {}
+      }
+      startPoll();
+      scheduleConnect();
+    }
+  }
+}, 1000);
+async function boot() {
+  const res = await fetch("/api/state", { cache: "no-store" });
+  if (res.status === 401) {
+    $("#login").classList.remove("hidden");
+    return;
+  }
+  $("#login").classList.add("hidden");
+  via = "poll";
+  apply(await res.json());
+  const nr = await fetch("/api/nodes", { cache: "no-store" });
+  if (nr.ok) apply(await nr.json());
+  via = "ws";
+  connect();
+}
+$("#loginForm").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const res = await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MESHtop": "1" },
+    body: JSON.stringify({ password: $("#loginPw").value })
+  });
+  if (!res.ok) { $("#loginErr").textContent = "That password didn't match."; return; }
+  $("#loginErr").textContent = "";
+  boot();
+};
+if (["map", "feed", "packets", "chatter", "nodes", "mesh", "status", "settings"].includes(screen)) show(screen);
+boot();

@@ -2,6 +2,10 @@
 
 Updates keep your settings: flash the UPDATE file at 0x10000 without erasing. A new panel needs the FULL file at 0x0.
 
+## Pi service
+
+A Raspberry Pi build of the same desk screen, in `pi/`, beside the CrowPanel firmware. It is a headless service: browser UI (map, feed, chatter, My Nodes, mesh, status, settings), CoreScope read-only, and a MeshCore companion over USB serial or BlueZ. Settings choose CoreScope and the radio, CoreScope only, or the radio only. Demo mode needs neither. See [README-PI.md](README-PI.md).
+
 ## 3.1.4
 - **Chats saved on the SD card** (setting: "Keep my chats on the SD card", on by default). Messages you send and
   receive through your radio are kept in `/scopething/chats/`, one file per radio, and put back after a restart

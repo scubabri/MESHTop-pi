@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MESHtop</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="app.css?v=__MESHTOP_BUILD__">
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">MESH<span>top</span><sup>pi</sup></div>
+    <div id="pill" class="pill wait">starting</div>
+    <div id="src" class="src"></div>
+    <div class="grow"></div>
+    <div id="wx" class="stat"></div>
+    <div id="ppm" class="stat"></div>
+    <div id="clock" class="clock">--:--:--</div>
+  </header>
+  <nav id="nav">
+    <button data-s="map" class="on">Map</button>
+    <button data-s="feed">Feed</button>
+    <button data-s="packets">Packets</button>
+    <button data-s="chatter">Chatter</button>
+    <button data-s="nodes">My Nodes</button>
+    <button data-s="mesh">Mesh</button>
+    <button data-s="status">Status</button>
+    <button data-s="settings">Settings</button>
+  </nav>
+  <main id="main">
+    <div id="mapwrap">
+      <div id="map"></div>
+      <div id="mapstat" class="map-stat"></div>
+      <div class="map-feed card" id="mapfeed"></div>
+    </div>
+    <div id="view" class="hidden"></div>
+  </main>
+</div>
+<div id="toasts"></div>
+<div id="login" class="login hidden">
+  <form id="loginForm">
+    <h2>MESHtop</h2>
+    <p>This Pi asks for a password.</p>
+    <input id="loginPw" type="password" autocomplete="current-password" placeholder="Password">
+    <button type="submit">Open</button>
+    <p id="loginErr" class="err"></p>
+  </form>
+</div>
+<script src="vendor/leaflet.js"></script>
+<script src="app.js?v=__MESHTOP_BUILD__"></script>
+</body>
+</html>

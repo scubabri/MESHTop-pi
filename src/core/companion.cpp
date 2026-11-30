@@ -294,6 +294,14 @@ void Companion::refreshContacts() {
     if (c.kind == K_CONTACTS) return;
   queue({{CMD_GET_CONTACTS}, K_CONTACTS});
 }
+void Companion::requestChannels() {
+  if (state != R_READY && state != R_SYNCING) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_CHANNEL) return;
+  int n = maxChannels > 0 ? maxChannels : 8;
+  if (n > 40) n = 40;
+  for (int i = 0; i < n; i++) queue({{CMD_GET_CHANNEL, (uint8_t)i}, K_CHANNEL, i});
+}
 
 // ---------------------------------------------------------------- conversations
 Conv *Companion::conv(const std::string &id) {
@@ -532,6 +540,10 @@ void Companion::renameChannel(int idx, const std::string &name) {
   memcpy(sec, c->secret, 16);
   setChannelSlot(idx, name.substr(0, 31), sec, "Renamed to " + name);
 }
+void Companion::updateChannel(int idx, const std::string &name, const uint8_t secret[16]) {
+  if (name.empty() || idx < 0) return;
+  setChannelSlot(idx, name.substr(0, 31), secret, "Updated " + name);
+}
 
 // ---------------------------------------------------------------- contacts
 void Companion::removeContact(const std::string &key) {
@@ -560,7 +572,11 @@ void Companion::shareContact(const std::string &key) {
 }
 void Companion::setFavorite(const std::string &key, bool fav) {
   RContact *c = contactByPrefix(key);
-  if (!c || c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
+  if (!c) return;
+  // Remember it now so a desk that renders from the next push agrees with the click.
+  c->flags = fav ? (c->flags | 1) : (c->flags & ~1);
+  if (c->raw.size() > 1 + PUB_KEY + 1) c->raw[1 + PUB_KEY + 1] = (uint8_t)c->flags;
+  if (c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
   std::vector<uint8_t> f(c->raw.begin(), c->raw.end());
   f[0] = CMD_ADD_UPDATE_CONTACT;
   f[1 + PUB_KEY + 1] = fav ? (f[1 + PUB_KEY + 1] | 1) : (f[1 + PUB_KEY + 1] & ~1);
@@ -908,6 +924,15 @@ void Companion::setLocation(bool share, double lat, double lon) {
            if (onChange) onChange();
          });
 }
+void Companion::setClock() {
+  if (!clockValid || !clockValid()) {
+    toast(false, "The Pi's clock isn't set yet");
+    return;
+  }
+  std::vector<uint8_t> t = {CMD_SET_DEVICE_TIME};
+  put32(t, (uint32_t)(now() / 1000));
+  simple(t, "Radio clock set from the Pi", "Couldn't set the radio clock");
+}
 void Companion::setAutoAdd(bool autoAdd) {
   uint8_t m = autoAdd ? 0 : 1;
   std::vector<uint8_t> o = {CMD_SET_OTHER_PARAMS, m, telemetry, locPolicy, multiAcks};
@@ -950,6 +975,9 @@ void Companion::parseContact(const uint8_t *d, size_t n, RContact &c) {
   c.hasLoc = lat != 0 || lon != 0;
   c.lat = lat / 1e6;
   c.lon = lon / 1e6;
+  p += 8;
+  // Later firmware appends lastmod. Some radios leave last_advert at 0 and only fill this.
+  if ((size_t)(p - d) + 4 <= n) c.lastMod = (int64_t)u32(p) * 1000;
 }
 
 // ---------------------------------------------------------------- "heard by" and routes
@@ -987,6 +1015,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
   if (flood)
     for (int k = 0; k < hops; k++) h.hops.push_back(toHex(path + k * hsz, hsz));
   h.id = packetId(ptype, pay, payLen);
+  h.raw = toHex(pay, payLen > 240 ? 240 : payLen);
   if (ptype == 0x04 && payLen > 100) {
     h.key = toHex(pay, 32);
     const uint8_t *ad = pay + 100;
@@ -1026,6 +1055,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
       } else h.text = all;
       break;
     }
+    if (h.channel.empty() && payLen > 0) h.chanPrefix = pay[0];
   } else if (ptype == 0x02 && payLen >= 2) {
     h.srcHash = pay[1];
   }
@@ -1073,18 +1103,43 @@ void Companion::claimDmCopies(uint8_t src, RMsg &m) {
 }
 
 void Companion::rxLog(const uint8_t *d, size_t n) {
-  if (n < 3 + 2) return;
+  if (n < 3) return;
   float snr = (int8_t)d[1] / 4.0f;
-  int rssi = (int8_t)d[2];
+  int rssi = n >= 3 ? (int8_t)d[2] : 0;
   const uint8_t *p = d + 3;
   size_t len = n - 3, i = 0;
+  // A frame the parser does not fully understand is still a packet this radio
+  // received. Dropping it here left the radio filter empty while CoreScope,
+  // on its own socket, kept filling the log.
+  auto emitRaw = [&] {
+    if (!onHeard || len == 0) return;
+    HeardPkt h;
+    h.snr = snr;
+    h.rssi = rssi;
+    h.raw = toHex(p, len > 240 ? 240 : len);
+    h.id = packetId(0, p, len > 240 ? 240 : len);
+    static int badRx = 0;
+    if (badRx < 6) std::fprintf(stderr, "[radio] rx log kept unparsed len=%zu\n", n);
+    badRx++;
+    onHeard(h);
+  };
+  if (len < 2) {
+    emitRaw();
+    return;
+  }
   uint8_t header = p[i++];
   uint8_t route = header & 0x03, ptype = (header >> 2) & 0x0F;
   if (route == 0x00 || route == 0x03) i += 4;  // transport codes
-  if (i >= len) return;
+  if (i >= len) {
+    emitRaw();
+    return;
+  }
   uint8_t pl = p[i++];
   int hops = pl & 63, hsz = (pl >> 6) + 1;
-  if (hsz > 3 || i + (size_t)(hops * hsz) >= len) return;
+  if (hsz > 3 || i + (size_t)(hops * hsz) > len) {
+    emitRaw();
+    return;
+  }
   const uint8_t *path = p + i;
   i += hops * hsz;
   const uint8_t *pay = p + i;

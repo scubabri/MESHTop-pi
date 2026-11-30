@@ -1,0 +1,37 @@
+name: pi
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: packages
+        run: sudo apt-get update && sudo apt-get install -y g++ make pkg-config libssl-dev libdbus-1-dev zlib1g-dev libsqlite3-dev
+      - name: build and test
+        run: make -C pi test
+      - name: privacy check
+        run: python3 tools/privacy_check.py
+
+  install-ubuntu:
+    name: ubuntu-24.04 install
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install script
+        run: sudo sh pi/install.sh
+      - name: service is up
+        run: |
+          id meshtop | grep -q dialout
+          test -x /usr/bin/meshtop-pi
+          test -f /etc/udev/rules.d/99-meshtop.rules
+          test -f /lib/systemd/system/meshtop-pi.service || test -f /usr/lib/systemd/system/meshtop-pi.service
+          systemctl is-active meshtop-pi

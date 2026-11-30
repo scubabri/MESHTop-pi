@@ -24,7 +24,8 @@ struct RContact {
   uint8_t type = 0;
   uint8_t flags = 0;  // bit0 favourite
   int pathLen = -1;   // -1 = no known route yet (messages flood)
-  int64_t lastAdvert = 0;
+  int64_t lastAdvert = 0;  // ms; 0 = the radio did not say
+  int64_t lastMod = 0;     // ms; contact-record time, used when last_advert is missing or absurd
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::vector<uint8_t, ExtAlloc<uint8_t>> raw;  // the contact frame as the radio sent it (needed to update flags)
@@ -132,7 +133,9 @@ struct HeardPkt {
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::string channel, sender, text;  // channel messages your radio can read
+  int chanPrefix = -1;            // group text we can't decrypt: first byte of the channel MAC, or -1
   int srcHash = -1;               // direct messages: the sender's 1-byte hash
+  std::string raw;                // payload hex, capped
 };
 
 // Your radio's own counters (CMD_GET_STATS, companion firmware code 8+; MeshCore companion_radio/MyMesh.cpp)
@@ -264,6 +267,7 @@ class Companion {
   bool createPrivateChannel(const std::string &name);
   void removeChannel(int idx);
   void renameChannel(int idx, const std::string &name);
+  void updateChannel(int idx, const std::string &name, const uint8_t secret[16]);
   RChannel *channelByIdx(int idx);
   static ChanKind classify(const std::string &name, const uint8_t secret[16]);
 
@@ -296,12 +300,15 @@ class Companion {
   }
   TraceRun trace;
   void refreshContacts();
+  // CMD_GET_CHANNEL for each slot 0..maxChannels-1. Empty slots and errors are not channels.
+  void requestChannels();
 
   // my radio
   void setName(const std::string &name);
   void setRadio(double freqMHz, double bwKHz, int sf, int cr);
   void setTxPower(int dbm);
   void setLocation(bool share, double lat, double lon);
+  void setClock();
   void setAutoAdd(bool autoAdd);
   void setPin(uint32_t pin);
   void reboot();
