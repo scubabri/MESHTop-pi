@@ -1596,10 +1596,10 @@ function renderChatter() {
   const statusName = ["", "sending", "sent", "delivered", "failed"];
   const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => "<div class='small'>" + esc(m.text) + " · " +
     esc(statusName[m.status] || "") + "</div>").join("");
-  const composer = radioCh
+  const composer = "<div class='chat-foot'>" + (radioCh
     ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
       (mine ? "<div class='pad chat-note'>" + mine + "</div>" : "")
-    : "<div class='pad small chat-note'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>";
+    : "<div class='pad small chat-note'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>") + "</div>";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
   const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
     (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
