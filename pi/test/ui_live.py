@@ -579,6 +579,15 @@ def main():
         check("reconnecting" in seen or "polling" in seen, f"badge shows the stream drop ({sorted(seen)})")
         later = cdp.ev("document.querySelector('#ppm').dataset.now")
         check(later and later != before_now, "polling or a new stream keeps the desk moving")
+        cdp.ev("document.querySelector('nav button[data-s=settings]').click()")
+        wait_until(cdp, "document.querySelector('#rdhash')", 4, "path hash control")
+        ph = cdp.ev("""(() => {
+          var el = document.querySelector('#rdhash');
+          var card = document.querySelector('#pathhash');
+          return {disabled: !!(el && el.disabled), note: card ? card.textContent : ''};
+        })()""")
+        check(ph and ph["disabled"] is True and "1.14" in (ph.get("note") or ""),
+              f"path hash size stays off until the radio reports firmware 1.14 ({ph})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
     finally:
         server.terminate()

@@ -64,13 +64,20 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
   std::vector<uint8_t> r;
   switch (cmd) {
     case 22:
-      r = {13, 9, 175, 8};
+      r = {13, (uint8_t)fwCode, 175, 8};
       p32(r, 123456);
       pstr(r, "16 Nov 2026", 12);
       pstr(r, "Heltec V4", 40);
-      pstr(r, "v1.10.0", 20);
-      r.push_back(0);
-      r.push_back(0);
+      pstr(r, fwVersion, 20);
+      r.push_back(0);  // repeater flag, v9+
+      if (fwCode >= 10) r.push_back((uint8_t)pathHashMode);  // path_hash_mode, v10+
+      break;
+    case 61:  // CMD_SET_PATH_HASH_MODE [61, 0, mode]
+      if (fwCode < 10 || c.size() < 3 || c[1] != 0 || c[2] >= 3 || rejectPathHash) r = {1, 6};
+      else {
+        pathHashMode = c[2];
+        r = {0};
+      }
       break;
     case 1: {
       r = {5, 1, 17, 22};

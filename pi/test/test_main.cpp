@@ -849,6 +849,78 @@ static void testFakeRadio() {
   CHECK(c && !c->msgs.empty());
 }
 
+static void testPathHashMode() {
+  st::Companion radio;
+  FakeRadio fake;
+  std::vector<std::vector<uint8_t>> sent;
+  radio.nowMs = [] { return (int64_t)1700000000000LL; };
+  radio.clockValid = [] { return true; };
+  radio.write = [&](const std::vector<uint8_t> &f) {
+    sent.push_back(f);
+    fake.write(f);
+  };
+  auto drain = [&] {
+    std::vector<uint8_t> fr;
+    for (int pass = 0; pass < 8; pass++) {
+      int g = 0;
+      while (fake.take(fr) && g++ < 400) radio.frame(fr.data(), fr.size());
+    }
+  };
+  auto saw = [&](size_t from, uint8_t cmd) {
+    for (size_t i = from; i < sent.size(); i++)
+      if (!sent[i].empty() && sent[i][0] == cmd) return true;
+    return false;
+  };
+  fake.arm([] { return (int64_t)1700000000000LL; });
+  radio.connected();
+  drain();
+  CHECK(radio.state == st::R_READY);
+  CHECK(radio.fwCode == 9);
+  CHECK(!radio.pathHashKnown);
+  CHECK(radio.pathHashMode == -1);
+  size_t at = sent.size();
+  radio.setPathHashBytes(2);
+  drain();
+  CHECK(!saw(at, 61));
+  CHECK(!radio.pathHashKnown);
+
+  fake.fwCode = 10;
+  fake.fwVersion = "v1.14.0";
+  fake.pathHashMode = 0;
+  radio.requestDeviceInfo();
+  drain();
+  CHECK(radio.pathHashKnown);
+  CHECK(radio.fwCode == 10);
+  CHECK(radio.fwVersion == "v1.14.0");
+  CHECK(radio.pathHashMode == 0);
+
+  at = sent.size();
+  radio.setPathHashBytes(2);
+  drain();
+  bool framed = false;
+  for (size_t i = at; i < sent.size(); i++) {
+    const auto &f = sent[i];
+    if (f.size() == 3 && f[0] == 61 && f[1] == 0 && f[2] == 1) framed = true;
+  }
+  CHECK(framed);
+  CHECK(fake.pathHashMode == 1);
+  CHECK(radio.pathHashMode == 1);
+
+  fake.rejectPathHash = true;
+  radio.setPathHashBytes(3);
+  drain();
+  CHECK(fake.pathHashMode == 1);
+  CHECK(radio.pathHashMode == 1);
+
+  fake.rejectPathHash = false;
+  radio.setPathHashBytes(3);
+  drain();
+  CHECK(fake.pathHashMode == 2);
+  CHECK(radio.pathHashMode == 2);
+  radio.setPathHashBytes(4);
+  CHECK(radio.pathHashMode == 2);
+}
+
 static void testPrivacyGate() {
   CHECK(coreScopeBlocked(false, false));
   CHECK(coreScopeBlocked(true, true));
@@ -1447,6 +1519,7 @@ int main() {
   testPortRank();
   testFraming();
   testFakeRadio();
+  testPathHashMode();
   testPrivacyGate();
   testSerialPty();
   testDemoHttp();

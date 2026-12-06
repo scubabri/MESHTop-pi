@@ -212,6 +212,10 @@ class Companion {
   double selfLat = 0, selfLon = 0;
   uint8_t multiAcks = 0, locPolicy = 0, telemetry = 0, manualAdd = 0;
   int fwCode = 0;  // FIRMWARE_VER_CODE from the device query (stats and discovery need 8+)
+  // Path hash mode from RESP_CODE_DEVICE_INFO (FIRMWARE_VER_CODE 10+, companion 1.14).
+  // 0/1/2 means 1/2/3 bytes. Unknown until the radio reports it.
+  int pathHashMode = -1;
+  bool pathHashKnown = false;
   RadioStats stats;
   bool statsUnsupported = false;
   DiscoverRun discovery;
@@ -312,6 +316,10 @@ class Companion {
   void setAutoAdd(bool autoAdd);
   void setPin(uint32_t pin);
   void reboot();
+  // Bytes per hop on flood packets this companion sends: 1, 2, or 3.
+  // Writes CMD_SET_PATH_HASH_MODE, then reads RESP_CODE_DEVICE_INFO again.
+  void setPathHashBytes(int bytes);
+  void requestDeviceInfo();
 
  private:
   enum Kind : uint8_t {

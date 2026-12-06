@@ -41,6 +41,7 @@ enum : uint8_t {
   CMD_SEND_PATH_DISCOVERY_REQ = 52,
   CMD_SEND_CONTROL_DATA = 55,  // v8+
   CMD_GET_STATS = 56,          // v8+, second byte = stats type
+  CMD_SET_PATH_HASH_MODE = 61, // [61, 0, mode]; mode 0/1/2 = 1/2/3-byte path hashes. MyMesh.cpp (companion 1.14+, FIRMWARE_VER_CODE 10)
 
   RESP_OK = 0,
   RESP_ERR = 1,
@@ -181,6 +182,8 @@ void Companion::connected() {
   contacts.clear();
   channels.clear();
   selfInfoValid = false;
+  pathHashKnown = false;
+  pathHashMode = -1;
   setState(R_SYNCING, "Connected, syncing...");
   queue({{CMD_DEVICE_QUERY, 3}, K_QUERY});
   std::vector<uint8_t> app = {CMD_APP_START, 1, 0, 0, 0, 0, 0, 0};
@@ -196,6 +199,8 @@ void Companion::connected() {
 void Companion::disconnected() {
   outbox_.clear();
   inFlight_ = false;
+  pathHashKnown = false;
+  pathHashMode = -1;
   heardBuf_.clear();
   for (auto &c : convs)
     for (auto &m : c.msgs)
@@ -293,6 +298,31 @@ void Companion::refreshContacts() {
   for (auto &c : outbox_)
     if (c.kind == K_CONTACTS) return;
   queue({{CMD_GET_CONTACTS}, K_CONTACTS});
+}
+void Companion::requestDeviceInfo() {
+  if (state != R_READY && state != R_SYNCING) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_QUERY) return;
+  queue({{CMD_DEVICE_QUERY, 3}, K_QUERY});
+}
+void Companion::setPathHashBytes(int bytes) {
+  if (state != R_READY && state != R_SYNCING) {
+    toast(false, "The radio isn't connected");
+    return;
+  }
+  if (!pathHashKnown || fwCode < 10) {
+    toast(false, "This radio is older than firmware 1.14, or it did not report path hash size");
+    return;
+  }
+  if (bytes < 1 || bytes > 3) {
+    toast(false, "Path hash size is 1, 2, or 3 bytes");
+    return;
+  }
+  // MyMesh.cpp handleCmdFrame: CMD_SET_PATH_HASH_MODE requires byte 1 == 0 and mode < 3.
+  // The stored mode is bytes-1. The value shown comes from the following device query, not from this request.
+  uint8_t mode = (uint8_t)(bytes - 1);
+  simple({CMD_SET_PATH_HASH_MODE, 0, mode}, "Path hash size sent. Reading it back from the radio.",
+         "The radio rejected that path hash size", [this]() { requestDeviceInfo(); });
 }
 void Companion::requestChannels() {
   if (state != R_READY && state != R_SYNCING) return;
@@ -1469,7 +1499,17 @@ void Companion::frame(const uint8_t *d, size_t n) {
         model = cstr(d + 20, 40);
         fwVersion = cstr(d + 60, 20);
       }
+      // Byte 81 is path_hash_mode, written only on FIRMWARE_VER_CODE 10+ (companion 1.14).
+      // Layout in MyMesh.cpp handleCmdFrame for CMD_DEVICE_QUERY: ver, contacts, channels,
+      // ble pin, build date, manufacturer, version string, repeater flag (v9), path_hash_mode (v10).
+      pathHashKnown = false;
+      pathHashMode = -1;
+      if (fwCode >= 10 && n >= 82 && d[81] <= 2) {
+        pathHashKnown = true;
+        pathHashMode = d[81];
+      }
       done();
+      if (onChange) onChange();
       break;
     case RESP_SELF_INFO:
       if (n >= 58) {

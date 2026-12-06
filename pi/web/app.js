@@ -1821,6 +1821,7 @@ function radioDesk(r) {
     "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
     "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
     "<button class='btn' id='rdreboot'>Reboot radio</button></div></div>" +
+    pathHashCard(r) +
     "<div class='card'><h2>Name and hello</h2><p class='small'>The name is what other radios see. Say hello after you change it or the location.</p>" +
     "<form id='rdname' class='row'><input name='name' maxlength='31' value='" + esc(r.selfName || "") + "'><button>Save name</button></form>" +
     "<div class='row'><button class='btn' id='rdnear'>Hello nearby (zero hop)</button><button class='btn primary' id='rdflood'>Hello everywhere (flood)</button></div></div>" +
@@ -1850,6 +1851,21 @@ function radioDesk(r) {
     "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='6 digits'><button>Change radio PIN</button></form></div>" +
     "</div>";
 }
+function pathHashCard(r) {
+  const src = (S && S.settings && S.settings.source) || "";
+  const linked = !!(r && (r.state === "Connected" || r.state === "Syncing"));
+  const corescopeOnly = src === "corescope";
+  const supported = linked && !corescopeOnly && !!r.pathHashKnown && Number(r.fwCode) >= 10;
+  const bytes = supported ? (Number(r.pathHashBytes) || 1) : 1;
+  let note;
+  if (corescopeOnly) note = "CoreScope only: no companion radio is in use, so path hash size stays unset here.";
+  else if (!linked) note = "Connect the companion radio to read path hash size.";
+  else if (!supported) note = "This radio's firmware is older than 1.14, or it did not report path hash size. The control stays off, and 1-byte hashes stay in use.";
+  else note = "This is the size just read from the radio. 1-byte is the default, and the size to keep unless every repeater you use is on firmware 1.14 or newer. Older repeaters drop 2-byte and 3-byte messages.";
+  const opts = [1, 2, 3].map((n) => "<option value='" + n + "'" + (bytes === n ? " selected" : "") + ">" + n + " byte" + (n === 1 ? " (recommended)" : "s") + "</option>").join("");
+  return "<div class='card' id='pathhash'><h2>Path hash size</h2><p class='small'>" + note + "</p>" +
+    "<label>Bytes per hop<select id='rdhash'" + (supported ? "" : " disabled") + ">" + opts + "</select></label></div>";
+}
 function wireRadioDesk() {
   const again = () => { if (screen === "settings") renderSettings(); else renderMesh(); };
   wireSort("radio-channels", again);
@@ -1870,6 +1886,13 @@ function wireRadioDesk() {
   click("rdstats", () => { send({ op: "stats" }); toast("Asked the radio for stats", ""); });
   click("rdclock", () => { send({ op: "clock" }); toast("Setting the radio clock", ""); });
   click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
+  const hash = document.getElementById("rdhash");
+  if (hash && !hash.disabled) hash.onchange = () => {
+    const bytes = Number(hash.value);
+    hash.blur();
+    send({ op: "pathhash", bytes: bytes });
+    toast("Saving path hash size", "The radio is read back to confirm.");
+  };
   click("rdarea", () => {
     const c = (S && S.center) || [0, 0];
     const lat = root.querySelector("input[name=lat]");

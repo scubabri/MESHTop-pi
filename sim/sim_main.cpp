@@ -81,6 +81,9 @@ static bool fakeTraceSilent = false;      // nothing comes back at all
 static bool fakeTraceSilentDirect = false;  // straight to it gets nothing back; the saved route works
 static bool fakeTraceNoReport = false;    // the radio hears it come back but never sends its trace report
 static bool fakeTraceNoAir = false;       // only the trace report, no raw receive log
+static int fakeFwCode = 9;                 // 9 = companion 1.10; 10+ = 1.14 path hash field
+static int fakePathMode = 0;
+static bool fakeRejectHash = false;
 struct FakeSlot { std::string name; uint8_t sec[16]; };
 static FakeSlot slots[8];
 static void fakeInitSlots() {
@@ -92,7 +95,19 @@ static void fakeRadioRx(const std::vector<uint8_t> &c) {
   uint8_t cmd = c[0];
   std::vector<uint8_t> r;
   switch (cmd) {
-    case 22: r = {13, 9, 175, 8}; p32(r, 123456); pstr(r, "16 Nov 2026", 12); pstr(r, "Seeed Xiao nRF52840 + Wio-SX1262", 40); pstr(r, "v1.10.0", 20); r.push_back(0); r.push_back(0); break;
+    case 22: {
+      r = {13, (uint8_t)fakeFwCode, 175, 8};
+      p32(r, 123456); pstr(r, "16 Nov 2026", 12); pstr(r, "Seeed Xiao nRF52840 + Wio-SX1262", 40);
+      pstr(r, fakeFwCode >= 10 ? "v1.14.0" : "v1.10.0", 20);
+      r.push_back(0);
+      if (fakeFwCode >= 10) r.push_back((uint8_t)fakePathMode);
+      else r.push_back(0);
+      break;
+    }
+    case 61:
+      if (fakeFwCode < 10 || c.size() < 3 || c[1] != 0 || c[2] >= 3 || fakeRejectHash) r = {1, 6};
+      else { fakePathMode = c[2]; r = {0}; }
+      break;
     case 1: {
       r = {5, 1, 17, 22}; for (int i = 0; i < 32; i++) r.push_back((uint8_t)(0xD0 + i));
       p32(r, 0); p32(r, 0); r.push_back(0); r.push_back(0); r.push_back(0); r.push_back(0);
@@ -591,6 +606,24 @@ int main(int argc, char **argv) {
   shot("10-wifi-setup");
   // ---- protocol self-check against the fake radio
   check(radio.selfName == "DudeXIAO" && std::abs(radio.freqMHz - 910.525) < 1e-6 && radio.sf == 7, "self info parsed");
+  check(!radio.pathHashKnown && radio.fwCode == 9, "firmware older than 1.14 does not expose path hash size");
+  radio.setPathHashBytes(2);
+  run(400);
+  check(!radio.pathHashKnown && fakePathMode == 0, "an old radio is not sent a path hash change");
+  fakeFwCode = 10;
+  fakePathMode = 0;
+  radio.requestDeviceInfo();
+  run(1200);
+  check(radio.pathHashKnown && radio.pathHashMode == 0 && radio.fwVersion.find("1.14") != std::string::npos,
+        "1.14 device info reports 1-byte path hashes");
+  radio.setPathHashBytes(2);
+  run(1500);
+  check(fakePathMode == 1 && radio.pathHashMode == 1, "path hash size is written and read back as 2 bytes");
+  fakeRejectHash = true;
+  radio.setPathHashBytes(3);
+  run(800);
+  check(fakePathMode == 1 && radio.pathHashMode == 1, "a rejected path hash write leaves the last confirmed size");
+  fakeRejectHash = false;
   check(radio.contacts.size() == 6 && radio.contacts[0].fav(), "contacts + favourite flag parsed");
   st::RChannel *c0 = radio.channelByIdx(0), *c1 = radio.channelByIdx(1), *c2 = radio.channelByIdx(2), *c3 = radio.channelByIdx(3);
   check(c0 && c0->kind == st::CK_PUBLIC, "Public channel recognised by its key");

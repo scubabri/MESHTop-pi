@@ -11,6 +11,11 @@ class FakeRadio {
  public:
   void arm(std::function<int64_t()> now);
   void write(const std::vector<uint8_t> &frame);  // host -> radio; queues replies
+  // FIRMWARE_VER_CODE. 9 is companion 1.10 (no path hash field). 10+ is 1.14 and reports pathHashMode.
+  int fwCode = 9;
+  std::string fwVersion = "v1.10.0";
+  int pathHashMode = 0;       // 0/1/2 once the firmware is new enough to store it
+  bool rejectPathHash = false;
   bool pending() const { return !out_.empty(); }
   bool take(std::vector<uint8_t> &frame);
   void tick();  // occasional incoming traffic

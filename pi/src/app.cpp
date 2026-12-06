@@ -499,6 +499,9 @@ static Json radioJson() {
   o["lon"] = Json::num(radio.selfLon);
   o["unread"] = Json::integer(radio.unreadTotal());
   o["fwCode"] = Json::integer(radio.fwCode);
+  o["pathHashKnown"] = Json::boolean(radio.pathHashKnown);
+  o["pathHashMode"] = Json::integer(radio.pathHashMode);
+  o["pathHashBytes"] = Json::integer(radio.pathHashKnown ? radio.pathHashMode + 1 : 0);
   o["transport"] = Json::str(transportLabel);
   o["link"] = Json::str(linkMsg);
   Json contacts = Json::arr();
@@ -1376,6 +1379,10 @@ static void handleCmd(const Json &j) {
   }
   if (op == "setradio") {
     radio.setRadio(j.numv("freq", radio.freqMHz), j.numv("bw", radio.bwKHz), j.intv("sf", radio.sf), j.intv("cr", radio.cr));
+    return;
+  }
+  if (op == "pathhash") {
+    radio.setPathHashBytes(j.intv("bytes", 1));
     return;
   }
   if (op == "location") {
