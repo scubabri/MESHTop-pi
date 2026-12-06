@@ -199,7 +199,7 @@ def main():
             except Exception:
                 pass
             time.sleep(0.15)
-        cdp.ev("try { localStorage.removeItem('meshtop-map-filter'); localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-feed-open'); } catch (e) {}")
+        cdp.ev("try { localStorage.removeItem('meshtop-map-filter'); localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-feed-open'); localStorage.removeItem('meshtop-map-view'); } catch (e) {}")
         cdp.call("Page.reload", ignoreCache=True)
         time.sleep(0.8)
         wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 15, "badge demo")
@@ -225,6 +225,36 @@ def main():
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
         check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
         check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")
+        zoom = cdp.ev("""(() => {
+          var before = map.getZoom();
+          var center = map.getCenter();
+          map.setZoom(Math.round(before) + 0.25, {animate: false});
+          var z = map.getZoom();
+          var fx = map.getPane('fx');
+          var paths = map.getPane('paths');
+          var marker = map.getPane('markerPane');
+          var aligned = fx && paths && marker && getComputedStyle(fx).transform === getComputedStyle(paths).transform
+            && getComputedStyle(paths).transform === getComputedStyle(marker).transform;
+          var wasPaths = mapF.paths;
+          mapF.paths = false;
+          drawStreaks();
+          var cleared = true;
+          var canvas = document.querySelector('canvas.map-fx');
+          if (canvas) {
+            var ctx = canvas.getContext('2d');
+            var pix = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+            for (var i = 3; i < pix.length; i += 4) if (pix[i]) { cleared = false; break; }
+          }
+          mapF.paths = wasPaths;
+          drawStreaks();
+          map.setView(center, before, {animate: false});
+          var stored = JSON.parse(localStorage.getItem('meshtop-map-view') || 'null');
+          return {snap: map.options.zoomSnap, delta: map.options.zoomDelta, wheel: map.options.wheelPxPerZoomLevel, z: z, aligned: aligned, cleared: cleared, stored: stored && stored.zoom};
+        })()""")
+        check(zoom and zoom["snap"] == 0.25 and zoom["delta"] == 0.5 and zoom["wheel"] == 120
+              and abs(zoom["z"] - round(zoom["z"] * 4) / 4) < 1e-6 and zoom["aligned"] and zoom["cleared"]
+              and isinstance(zoom.get("stored"), (int, float)),
+              f"fractional zoom stays aligned and is remembered ({zoom})")
         live = cdp.ev("""(() => {
           var saved = S.feed;
           var savedCh = S.radio && S.radio.channels;

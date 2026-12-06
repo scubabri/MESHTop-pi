@@ -580,15 +580,18 @@ function render() {
 
 function ensureMap() {
   if (mapReady || !document.getElementById("map")) return;
-  map = L.map("map", { zoomControl: true });
+  map = L.map("map", { zoomControl: true, zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 120 });
   ensurePathsPane();
   map.on("zoomend", applyPinSize);
+  map.on("moveend", saveMapView);
   layerStreaks = L.layerGroup().addTo(map);
   layerNodes = L.layerGroup().addTo(map);
   layerObs = L.layerGroup().addTo(map);
+  const savedView = loadMapView();
   const c = (S && S.center) || [41.88, -87.63];
   const r = ((S && S.radiusMi) || 30) / 69;
-  map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
+  if (savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
+  else map.fitBounds([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
   map.getContainer().dataset.mapAlive = "1";
   mapReady = true;
   document.addEventListener("keydown", (ev) => {
@@ -936,6 +939,21 @@ function wireLiveFilter() {
     setLiveChannel(row.dataset.ch, !!ev.target.checked);
     refreshMapLive();
   });
+}
+function loadMapView() {
+  try {
+    const j = JSON.parse(localStorage.getItem("meshtop-map-view") || "null");
+    if (!j) return null;
+    const lat = Number(j.lat), lng = Number(j.lng), zoom = Number(j.zoom);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(zoom)) return null;
+    if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    return { lat: lat, lng: lng, zoom: zoom };
+  } catch (e) { return null; }
+}
+function saveMapView() {
+  if (!map) return;
+  const c = map.getCenter();
+  try { localStorage.setItem("meshtop-map-view", JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() })); } catch (e) {}
 }
 function refreshMapLive() {
   if (!S || !mapReady || screen !== "map") return;
@@ -1965,6 +1983,11 @@ function drawStreaks() {
   if (!map || !S) return;
   ensurePathsPane();
   ensureFx();
+  if (mapF && !mapF.paths) {
+    streakAnims = [];
+    streakPulses = [];
+    clearFx();
+  }
   pruneAnims();
   noteTraces();
   if (!layerStreaks || !map.hasLayer(layerStreaks)) {
