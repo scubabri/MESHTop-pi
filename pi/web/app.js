@@ -2149,19 +2149,231 @@ function visibleChat(channel, msgs) {
     return true;
   });
 }
+const MSG_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+let msgAct = null;
+let meshShown = [];
+let chatterCut = {};
+function msgWhen(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "";
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return p(d.getDate()) + "/" + MSG_MONTHS[d.getMonth()] + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+function senderBlocked(who) {
+  const w = (who || "").trim().toLowerCase();
+  if (!w) return false;
+  return ((S.settings && S.settings.blockedSenders) || "").split(",").some((s) => s.trim().toLowerCase() === w);
+}
+function msgHashBytes(m) {
+  const n = Number(m && m.hashBytes) || 0;
+  if (n) return n;
+  const p = m && m.paths && m.paths[0];
+  return p && Number(p.hashBytes) || 0;
+}
+function msgMeta(m) {
+  const when = msgWhen(m.sentTs || m.ts);
+  const hops = Number(m.hops);
+  const hopLabel = hops === 0 ? "Direct" : (hops > 0 ? hops + (hops === 1 ? " Hop" : " Hops") : "");
+  const bytes = msgHashBytes(m);
+  return [when, hopLabel, bytes ? bytes + "-byte" : ""].filter(Boolean).join(" · ");
+}
+function mergeMsgs(list) {
+  const out = [];
+  for (const m of list || []) {
+    if (!m || senderBlocked(m.who)) continue;
+    const key = (m.who || "") + "\n" + (m.text || "") + "\n" + (m.sentTs || "");
+    const prev = out[out.length - 1];
+    if (prev && (prev.who || "") + "\n" + (prev.text || "") + "\n" + (prev.sentTs || "") === key) {
+      prev.paths = (prev.paths || []).concat(m.paths || []);
+      prev.copies = (prev.copies || 1) + 1;
+      continue;
+    }
+    out.push(Object.assign({ copies: (m.paths && m.paths.length) || m.rep || 1, paths: (m.paths || []).slice() }, m));
+  }
+  return out;
+}
+function readMark(name) {
+  try { return Number(localStorage.getItem("meshtop-read-" + String(name || "").toLowerCase())) || 0; } catch (e) { return 0; }
+}
+function setReadMark(name, ts) {
+  try { localStorage.setItem("meshtop-read-" + String(name || "").toLowerCase(), String(ts || 0)); } catch (e) {}
+}
+function unreadCut(name, msgs) {
+  const key = String(name || "").toLowerCase();
+  if (chatterCut[key] == null) {
+    chatterCut[key] = readMark(name);
+    let max = chatterCut[key];
+    for (const m of msgs || []) if (Number(m.ts) > max) max = Number(m.ts);
+    setReadMark(name, max);
+  }
+  return chatterCut[key];
+}
+function unreadCount(name, msgs) {
+  const cut = readMark(name);
+  let n = 0;
+  for (const m of msgs || []) if (!m.mine && Number(m.ts) > cut) n++;
+  return n;
+}
+function hopName(prefix) {
+  const p = String(prefix || "").toLowerCase();
+  if (!p) return "";
+  const hits = [];
+  for (const c of (S.radio && S.radio.contacts) || []) {
+    if (String(c.key || "").toLowerCase().indexOf(p) === 0) hits.push(c.name || c.key.slice(0, 8));
+  }
+  if (hits.length === 1) return hits[0];
+  return "";
+}
+function pathLines(m) {
+  const paths = (m && m.paths) || [];
+  if (!paths.length) return "<p class='small'>No extra copies recorded.</p>";
+  return paths.map((p, i) => {
+    const hops = (p.hops || []).map((h) => {
+      const name = hopName(h);
+      return esc(name ? name + " (" + h + ")" : h);
+    }).join(" → ");
+    return "<div class='small'>Path " + (i + 1) + (p.direct ? " · direct" : "") +
+      (p.hashBytes ? " · " + p.hashBytes + "-byte" : "") +
+      "<div>" + (hops || "Direct") + "</div></div>";
+  }).join("");
+}
+function drawMsgPath(m) {
+  if (!map) { show("map"); }
+  const radio = (S.radio && S.radio.hasLoc) ? [Number(S.radio.lat), Number(S.radio.lon)] : (S.center || null);
+  if (!radio || !map) return;
+  const limit = 50 / 1.609344;
+  if (window.msgPathLayer) { map.removeLayer(window.msgPathLayer); window.msgPathLayer = null; }
+  const group = L.layerGroup();
+  const paths = (m.paths && m.paths.length) ? m.paths : [{ hops: [] }];
+  const nodes = [];
+  for (const c of (S.radio && S.radio.contacts) || []) {
+    if (c.hasLoc) nodes.push(c);
+  }
+  for (const p of paths) {
+    let at = radio.slice();
+    let gap = false;
+    for (const hop of p.hops || []) {
+      const pref = String(hop).toLowerCase();
+      const hits = nodes.filter((n) => String(n.key || "").toLowerCase().indexOf(pref) === 0 && miles(at, [n.lat, n.lon]) <= limit);
+      if (hits.length !== 1) { gap = true; continue; }
+      const ll = [hits[0].lat, hits[0].lon];
+      L.polyline([at, ll], { color: "#e0a04a", weight: 3, dashArray: gap ? "7 5" : null, pane: "paths", interactive: false }).addTo(group);
+      at = ll;
+      gap = false;
+    }
+  }
+  group.addTo(map);
+  window.msgPathLayer = group;
+  show("map");
+}
+function closeMsgAct() {
+  msgAct = null;
+  const box = document.getElementById("msgact");
+  if (box) box.hidden = true;
+}
+function openMsgAct(m) {
+  msgAct = m;
+  let box = document.getElementById("msgact");
+  if (!box) return;
+  box.hidden = false;
+  const bytes = msgHashBytes(m);
+  const hops = (m.paths && m.paths[0] && m.paths[0].hops) || [];
+  const via = hops.map((h) => hopName(h) || h).join(" → ");
+  box.innerHTML = "<div class='msg-act-bar'><button type='button' id='msgactx'>×</button><b>Message actions</b></div>" +
+    "<div class='msg-act-body'><div class='bubble'><div class='tx'><b>" + esc(m.who || "") + "</b><div>" + esc(m.text || "") + "</div></div></div>" +
+    "<div class='small'>Sent: " + (m.sentTs ? msgWhen(m.sentTs) : "—") + "<br>Received: " + msgWhen(m.ts) +
+    "<br>Path hash size: " + (bytes ? bytes + "-byte" : "—") +
+    "<br>SNR: " + (m.snr != null ? Number(m.snr).toFixed(1) + " dB" : "—") +
+    (m.rssi != null ? "<br>RSSI: " + m.rssi + " dBm" : "") +
+    "<br>Hops: " + (Number(m.hops) === 0 ? "Direct" : (m.hops > 0 ? m.hops : "—")) +
+    (via ? "<br>Heard via: " + esc(via) : "") +
+    (m.copies > 1 ? "<br>" + m.copies + " paths" : "") + "</div>" +
+    "<button type='button' class='btn act' data-act='copy'>Copy text</button>" +
+    "<button type='button' class='btn act' data-act='reply'>Reply</button>" +
+    "<button type='button' class='btn act' data-act='paths'>View message paths</button>" +
+    "<div id='msgpaths' hidden></div>" +
+    "<button type='button' class='btn act' data-act='block'>Block sender</button>" +
+    "<button type='button' class='btn act' data-act='delete'>Delete</button></div>";
+  box.querySelector("#msgactx").onclick = closeMsgAct;
+  box.querySelector("[data-act=copy]").onclick = () => {
+    const text = m.text || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
+    toast("Copied", text);
+  };
+  box.querySelector("[data-act=reply]").onclick = () => {
+    const input = document.querySelector("#chatsay input, #say input");
+    if (input) {
+      input.value = "@" + (m.who || "") + " ";
+      input.focus();
+    }
+    closeMsgAct();
+  };
+  box.querySelector("[data-act=paths]").onclick = () => {
+    const slot = document.getElementById("msgpaths");
+    if (!slot) return;
+    slot.hidden = false;
+    slot.innerHTML = pathLines(m) + "<button type='button' class='btn act' id='msgdraw'>Draw on the map</button>";
+    const draw = document.getElementById("msgdraw");
+    if (draw) draw.onclick = () => drawMsgPath(m);
+  };
+  box.querySelector("[data-act=block]").onclick = () => {
+    if (!m.who) return;
+    const cur = ((S.settings && S.settings.blockedSenders) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (!cur.some((s) => s.toLowerCase() === m.who.toLowerCase())) cur.push(m.who);
+    if (!S.settings) S.settings = {};
+    S.settings.blockedSenders = cur.join(", ");
+    send({ op: "block", name: m.who, on: true });
+    closeMsgAct();
+    if (screen === "chatter") renderChatter();
+    else if (screen === "mesh") renderMesh();
+  };
+  box.querySelector("[data-act=delete]").onclick = () => {
+    if (!confirm("Remove this message from MESHtop on this Pi? The radio keeps its own copy.")) return;
+    send({ op: "dropMsg", who: m.who || "", text: m.text || "", ts: m.ts || 0 });
+    closeMsgAct();
+  };
+}
+function wireMsgRows(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-msg]").forEach((el) => {
+    const open = () => {
+      const i = Number(el.dataset.msg);
+      const m = el._msg;
+      if (m) openMsgAct(m);
+    };
+    el.onclick = open;
+    let hold = 0;
+    el.onpointerdown = () => { hold = setTimeout(open, 450); };
+    el.onpointerup = () => clearTimeout(hold);
+    el.onpointerleave = () => clearTimeout(hold);
+  });
+}
 function renderChatter() {
   const followChan = listFollow("chanlist", sortPref("chatter-channels") === "asc", "chatter-channels");
   const followMsg = listFollow("chatlist", sortPref("chatter-msgs") === "asc", "chatter-msgs");
   const chans = timeSort(S.channels || [], (c) => c.ts, "chatter-channels");
   if (!openChan && chans[0]) openChan = chans[0].name;
-  const side = chans.map((c) => "<div class='chan" + (c.name === openChan ? " on" : "") + "' data-n='" + esc(c.name) + "' data-h='" + esc(c.hash) + "'><b>" +
-    esc(c.name) + "</b><div class='small'>" + esc(c.who) + ": " + esc(c.last) + "</div></div>").join("") || "<div class='pad muted'>No channels yet.</div>";
+  const side = chans.map((c) => {
+    const key = (c.name || "").replace(/^#/, "").toLowerCase();
+    const hist = (S.histories && (S.histories[key] || S.histories[c.name])) || [];
+    const n = unreadCount(c.name, hist);
+    return "<div class='chan" + (c.name === openChan ? " on" : "") + "' data-n='" + esc(c.name) + "' data-h='" + esc(c.hash) + "'><b>" +
+      esc(c.name) + "</b>" + (n ? " <span class='tag'>" + n + "</span>" : "") + "<div class='small'>" + esc(c.who) + ": " + esc(c.last) + "</div></div>";
+  }).join("") || "<div class='pad muted'>No channels yet.</div>";
   const key = (openChan || "").replace(/^#/, "").toLowerCase();
   const hist = (S.histories && (S.histories[key] || S.histories[openChan] || S.histories[(openChan || "").toLowerCase()])) || [];
-  const shown = timeSort(visibleChat(openChan, hist), (m) => m.ts, "chatter-msgs");
+  const shown = mergeMsgs(timeSort(visibleChat(openChan, hist), (m) => m.ts, "chatter-msgs"));
+  const cut = unreadCut(openChan, shown);
+  let divided = false;
   const scope = chatterScope();
-  const msgs = shown.map((m) => "<div class='feed-item'><b>" + esc(m.who) + "</b> " + esc(m.text) +
-    "<div class='small'>" + ago(m.ts) + (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + "</div></div>").join("") ||
+  const msgs = shown.map((m) => {
+    let div = "";
+    if (!divided && !m.mine && Number(m.ts) > cut) { divided = true; div = "<div class='new-msgs'>New Messages</div>"; }
+    const copies = m.copies > 1 ? " · " + m.copies + " paths" : "";
+    return div + "<div class='bubble' data-msg='1'><div class='tx'><b>" + esc(m.who) + "</b><div>" + esc(m.text) + "</div>" +
+      "<div class='small msg-meta'>" + esc(msgMeta(m) + copies) + "</div></div></div>";
+  }).join("") ||
     "<div class='pad muted'>" + (hist.length && !shown.length ? "Nothing in this view. Try All messages." : "Open a channel to load its recent messages.") + "</div>";
   const radioCh = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === key);
   const radioConv = radioCh && ((S.radio.convs) || []).find((c) => c.channel && c.id === "c:" + radioCh.idx);
@@ -2175,25 +2387,47 @@ function renderChatter() {
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
   const scopeSel = ["all", "radio", "area"].map((v) => "<option value='" + v + "'" + (scope === v ? " selected" : "") + ">" +
     (v === "all" ? "All messages" : v === "radio" ? "Heard by my radio" : "Senders in my area") + "</option>").join("");
+  const shell = document.getElementById("chatlist");
+  const act = document.getElementById("msgact");
+  if (shell && act && !act.hidden && document.getElementById("chanlist")) {
+    const sideEl = document.getElementById("chanlist");
+    const head = sideEl.querySelector(".pad");
+    sideEl.innerHTML = (head ? head.outerHTML : "") + side;
+    shell.innerHTML = msgs;
+    wireChatter(shown);
+    return;
+  }
   $("#view").innerHTML = "<div class='split'><div class='side' id='chanlist'><div class='pad row'>" + sortButton("chatter-channels") + "</div>" + side + "</div><div class='chat-pane'><div class='row pad chat-head'><h2 style='margin:0'>" +
-    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list chat-log' id='chatlist'>" + msgs + "</div>" + composer + "</div></div>";
+    esc(openChan || "Chatter") + "</h2><select id='chatterScope'>" + scopeSel + "</select><button class='btn' id='mute'>" + (muted ? "Unmute" : "Mute alerts") + "</button>" + sortButton("chatter-msgs") + "</div><div class='list chat-log' id='chatlist'>" + msgs + "</div>" + composer +
+    "<div class='msg-act' id='msgact' hidden></div></div></div>";
   followChan();
   followMsg();
   wireSort("chatter-channels", renderChatter);
   wireSort("chatter-msgs", renderChatter);
-  $("#view").querySelectorAll(".chan").forEach((el) => el.onclick = () => {
+  wireChatter(shown);
+}
+function wireChatter(shown) {
+  const list = document.getElementById("chatlist");
+  if (list) {
+    const rows = list.querySelectorAll("[data-msg]");
+    rows.forEach((el, i) => { el._msg = shown[i]; });
+    wireMsgRows(list);
+  }
+  document.querySelectorAll("#chanlist .chan").forEach((el) => el.onclick = () => {
     openChan = el.dataset.n;
+    delete chatterCut[String(openChan || "").toLowerCase()];
     send({ op: "history", channel: el.dataset.n, hash: el.dataset.h });
     renderChatter();
   });
   const mute = $("#mute");
   if (mute) mute.onclick = () => {
     const name = openChan || "";
+    const mutedNow = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes(name.toLowerCase());
     const cur = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const next = muted ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : cur.concat([name]);
+    const next = mutedNow ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : cur.concat([name]);
     if (!S.settings) S.settings = {};
     S.settings.mutedChannels = next.join(", ");
-    send({ op: "mute", channel: name, on: !muted });
+    send({ op: "mute", channel: name, on: !mutedNow });
     renderChatter();
   };
   const sel = $("#chatterScope");
@@ -2248,14 +2482,21 @@ function renderMesh() {
   const tabs = ["chats", "contacts", "repeaters", "radio"].map((t) =>
     "<button data-t='" + t + "' class='" + (meshTab === t ? "on" : "") + "'>" + t[0].toUpperCase() + t.slice(1) + "</button>").join("");
   let body = "";
-  if (meshTab === "chats") body = meshChats(r);
-  else if (meshTab === "contacts") body = meshContacts(r);
+  if (meshTab === "chats") {
+    body = meshChats(r);
+    if (body == null) { wireMesh(r); return; }
+  } else if (meshTab === "contacts") body = meshContacts(r);
   else if (meshTab === "repeaters") body = meshRepeaters(r);
   else {
     try { body = meshRadio(r); }
     catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
   }
   $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  if (meshTab === "chats") {
+    const rows = document.querySelectorAll("#msgs [data-msg]");
+    rows.forEach((el, i) => { el._msg = meshShown[i]; });
+    wireMsgRows(document.getElementById("msgs"));
+  }
   followMsgs();
   followSide();
   followContacts();
@@ -2274,11 +2515,29 @@ function meshChats(r) {
   const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
     "</b>" + (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
   const conv = (r.convs || []).find((c) => c.id === openConv);
-  const msgs = timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs").map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
-    "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
-    (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("");
+  const raw = meshShown = mergeMsgs(timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs"));
+  const cut = unreadCut(openConv || "", raw);
+  let divided = false;
+  const msgs = raw.map((m) => {
+    let div = "";
+    if (!divided && !m.mine && Number(m.ts) > cut) { divided = true; div = "<div class='new-msgs'>New Messages</div>"; }
+    const copies = m.copies > 1 ? " · " + m.copies + " paths" : "";
+    return div + "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1'><div class='tx'><b>" + esc(m.who) +
+      "</b><div>" + esc(m.text) + "</div><div class='small msg-meta'>" + esc(msgMeta(m) + copies) +
+      (m.mine ? " · " + (["", "sending", "sent", "delivered", "failed"][m.status] || "") : "") + "</div></div></div>";
+  }).join("");
+  const shell = document.getElementById("msgs");
+  const act = document.getElementById("msgact");
+  if (shell && act && msgAct && !act.hidden && meshTab === "chats") {
+    shell.innerHTML = msgs || "<div class='muted'>Pick a chat.</div>";
+    const rows = shell.querySelectorAll("[data-msg]");
+    rows.forEach((el, i) => { el._msg = raw[i]; });
+    wireMsgRows(shell);
+    return null;
+  }
   return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
-    "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form></div></div>";
+    "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
+    "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
 function meshContacts(r) {
   const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
@@ -2939,6 +3198,10 @@ function renderSettings() {
     field("wxEvery", "Every (minutes, min 5)", s.wxEvery || 15, "number") +
     saveRow + "</form>" +
     "<div class='row'><button type='button' class='btn act' id='wxnow'>Send weather now</button></div></section>" +
+    "<section class='card'><h2>Blocked senders</h2><p class='small'>Hidden in Chatter and Mesh on every browser. Unblock puts their messages back.</p><div id='blocked'>" +
+    (((S.settings && S.settings.blockedSenders) || "").split(",").map((s) => s.trim()).filter(Boolean).map((n) =>
+      "<div class='row'><span>" + esc(n) + "</span><button type='button' class='btn act' data-unblock='" + esc(n) + "'>Unblock</button></div>").join("") ||
+      "<p class='small'>No blocked senders.</p>") + "</div></section>" +
     "<section class='card set-sec' id='sec-maint' data-sec='maint'>" + head("maint", "This Pi") +
     "<p class='small'>Listen address and port apply the next time the service starts. The page is on " +
     esc(s.runningListen || "this Pi") + ".</p>" +
@@ -3089,6 +3352,14 @@ function renderSettings() {
     send({ op: "pin", pin: Number(p) });
     pin.reset();
   };
+  document.querySelectorAll("[data-unblock]").forEach((b) => b.onclick = () => {
+    const name = b.dataset.unblock || "";
+    const cur = ((S.settings && S.settings.blockedSenders) || "").split(",").map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== name.toLowerCase());
+    if (!S.settings) S.settings = {};
+    S.settings.blockedSenders = cur.join(", ");
+    send({ op: "block", name: name, on: false });
+    renderSettings();
+  });
   applyRequirements();
 }
 

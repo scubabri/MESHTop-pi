@@ -1206,6 +1206,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
 
   RxPath rp;
   rp.direct = !flood;
+  rp.hashBytes = hsz;
   if (flood)
     for (int h = 0; h < hops; h++) rp.hops.push_back(toHex(path + h * hsz, hsz));
   rp.snr = snr;
@@ -1275,6 +1276,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
         }
         std::string full = m.who.empty() ? m.text : m.who + ": " + m.text;
         if (full != text) continue;
+        if (m.hashBytes <= 0) m.hashBytes = rp.hashBytes;
         if (addPath(m, rp) && onChange) onChange();  // another copy of a message already shown
         return;
       }
@@ -1284,8 +1286,11 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
       m.ts = ts ? (int64_t)ts * 1000 : t;
       m.sentTs = ts;
       m.hops = flood ? hops : 0;
+      m.hashBytes = hsz;
       m.hasSnr = true;
       m.snr = snr;
+      m.hasRssi = true;
+      m.rssi = rssi;
       size_t colon = text.find(": ");
       if (colon != std::string::npos && colon < 40) {
         m.who = text.substr(0, colon);

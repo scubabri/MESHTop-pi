@@ -237,6 +237,7 @@ static Json settingsJson() {
   o["alertSound"] = Json::boolean(s.alertSound);
   o["demo"] = Json::boolean(s.demo);
   o["mutedChannels"] = Json::str(s.mutedChannels);
+  o["blockedSenders"] = Json::str(s.blockedSenders);
   o["tz"] = Json::str(cfg.tz);
   o["listen"] = Json::str(cfg.listen);
   o["port"] = Json::integer(cfg.port);
@@ -508,6 +509,37 @@ static Json latlon(double la, double lo) {
   return a;
 }
 
+static Json msgPaths(const st::RMsg &m) {
+  Json arr = Json::arr();
+  for (auto &p : m.paths) {
+    Json e = Json::obj();
+    e["direct"] = Json::boolean(p.direct);
+    e["snr"] = Json::num(p.snr);
+    e["rssi"] = Json::integer(p.rssi);
+    e["hashBytes"] = Json::integer(p.hashBytes);
+    e["at"] = Json::integer(p.at);
+    Json hops = Json::arr();
+    for (auto &h : p.hops) hops.push(Json::str(h));
+    e["hops"] = std::move(hops);
+    arr.push(std::move(e));
+  }
+  return arr;
+}
+static void fillRadioMsg(Json &e, const st::RMsg &m) {
+  e["who"] = Json::str(m.who);
+  e["text"] = Json::str(m.text);
+  e["ts"] = Json::integer(m.ts);
+  e["sentTs"] = Json::integer(m.sentTs ? (int64_t)m.sentTs * 1000 : 0);
+  e["mine"] = Json::boolean(m.mine);
+  e["status"] = Json::integer((int)m.status);
+  e["hops"] = Json::integer(m.hops);
+  e["hashBytes"] = Json::integer(m.hashBytes);
+  e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+  e["rssi"] = m.hasRssi ? Json::integer(m.rssi) : Json::nul();
+  e["heard"] = Json::integer((int)m.heard.size());
+  e["paths"] = msgPaths(m);
+}
+
 static Json radioJson() {
   Json o = Json::obj();
   o["state"] = Json::str(st::radioStateName(radio.state));
@@ -584,14 +616,7 @@ static Json radioJson() {
     Json msgs = Json::arr();
     for (auto &m : c.msgs) {
       Json mm = Json::obj();
-      mm["who"] = Json::str(m.who);
-      mm["text"] = Json::str(m.text);
-      mm["ts"] = Json::integer(m.ts);
-      mm["mine"] = Json::boolean(m.mine);
-      mm["status"] = Json::integer((int)m.status);
-      mm["hops"] = Json::integer(m.hops);
-      mm["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
-      mm["heard"] = Json::integer((int)m.heard.size());
+      fillRadioMsg(mm, m);
       msgs.push(std::move(mm));
     }
     e["msgs"] = std::move(msgs);
@@ -830,11 +855,7 @@ static Json buildState() {
       Json arr = Json::arr();
       for (auto &m : cv->msgs) {
         Json e = Json::obj();
-        e["who"] = Json::str(m.who);
-        e["text"] = Json::str(m.text);
-        e["ts"] = Json::integer(m.ts);
-        e["hops"] = Json::integer(m.hops);
-        e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+        fillRadioMsg(e, m);
         arr.push(std::move(e));
       }
       hist[st::lower(name)] = arr;
@@ -1212,6 +1233,7 @@ static void handleCmd(const Json &j) {
     boolean("alertSound", cfg.s.alertSound);
     boolean("demo", cfg.s.demo);
     str("mutedChannels", cfg.s.mutedChannels);
+    str("blockedSenders", cfg.s.blockedSenders);
     str("tz", cfg.tz);
     str("radioName", cfg.s.radioName);
     str("transport", cfg.transport);
@@ -1279,6 +1301,44 @@ static void handleCmd(const Json &j) {
     model.setMuted(j.strv("channel"), j.boolv("on", true));
     cfg.s.mutedChannels = model.cfg.mutedChannels;
     saveAll();
+    return;
+  }
+  if (op == "block") {
+    model.setBlocked(j.strv("name"), j.boolv("on", true));
+    cfg.s.blockedSenders = model.cfg.blockedSenders;
+    saveAll();
+    toast(true, j.boolv("on", true) ? "Blocked " + j.strv("name") : "Unblocked " + j.strv("name"));
+    return;
+  }
+  if (op == "dropMsg") {
+    std::string who = j.strv("who"), text = j.strv("text");
+    int64_t ts = j.intv("ts", 0);
+    auto dropMsg = [&](st::RMsg &m) {
+      return m.who == who && m.text == text && (ts == 0 || m.ts == ts || (m.sentTs && (int64_t)m.sentTs * 1000 == ts));
+    };
+    for (auto &cv : radio.convs) {
+      cv.msgs.erase(std::remove_if(cv.msgs.begin(), cv.msgs.end(), dropMsg), cv.msgs.end());
+    }
+    for (auto &kv : model.messages) {
+      kv.second.erase(std::remove_if(kv.second.begin(), kv.second.end(), [&](const st::ChatMsg &m) {
+        return m.who == who && m.text == text && (ts == 0 || m.ts == ts);
+      }), kv.second.end());
+    }
+    if (!radio.selfKey.empty()) {
+      std::string path = store::chatPath(radio.selfKey);
+      auto lines = st::chatParseAll(store::readFile(path));
+      std::string kept;
+      for (auto &l : lines) {
+        if (l.who == who && l.text == text && (ts == 0 || l.ts == ts)) continue;
+        kept += st::chatLineEncode(l);
+      }
+      FILE *f = std::fopen(path.c_str(), "wb");
+      if (f) {
+        if (!kept.empty()) std::fwrite(kept.data(), 1, kept.size(), f);
+        std::fclose(f);
+      }
+    }
+    toast(true, "Message removed from this Pi");
     return;
   }
   if (op == "chatterScope") {

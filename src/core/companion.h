@@ -58,6 +58,7 @@ struct RxPath {
   bool direct = false;            // came along a set route: repeaters remove themselves, so none are visible
   float snr = 0;                  // as heard by your radio, dB
   int rssi = 0;                   // dBm
+  int hashBytes = 1;              // path-length byte top 2 bits: 1, 2, or 3
   int64_t at = 0;
 };
 struct RMsg {
@@ -69,6 +70,9 @@ struct RMsg {
   int64_t ackDeadline = 0;
   bool hasSnr = false;
   float snr = 0;
+  bool hasRssi = false;
+  int rssi = 0;
+  int hashBytes = 0;            // 0 until a heard copy says; 1, 2, or 3 from the path-length byte
   int hops = -1;
   uint32_t sentTs = 0;          // the timestamp sent inside the packet (seconds), to recognise its repeats
   std::vector<Repeat> heard;    // repeaters your radio heard re-sending it (channel messages you sent)

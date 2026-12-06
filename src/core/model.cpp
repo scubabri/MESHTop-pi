@@ -1007,6 +1007,15 @@ bool Model::isMuted(const std::string &channel) const {
     if (chKey(m) == k) return true;
   return false;
 }
+void Model::setBlocked(const std::string &name, bool blocked) {
+  if (name.empty()) return;
+  std::string k = lower(name), out;
+  for (auto &m : splitList(cfg.blockedSenders))
+    if (lower(m) != k) out += (out.empty() ? "" : ", ") + m;
+  if (blocked) out += (out.empty() ? "" : ", ") + name;
+  cfg.blockedSenders = out;
+}
+
 void Model::setMuted(const std::string &channel, bool muted) {
   if (channel.empty()) return;
   std::string k = chKey(channel), out;

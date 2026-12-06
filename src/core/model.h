@@ -158,6 +158,7 @@ struct Settings {
   bool alertSound = true;
   bool demo = false;
   std::string mutedChannels;  // comma list of channel names that never alert (CoreScope chatter and your radio alike)
+  std::string blockedSenders; // comma list of sender names hidden in Chatter and Mesh on every browser
 };
 
 double milesBetween(const LatLon &a, const LatLon &b);
@@ -280,6 +281,7 @@ class Model {
   // CoreScope chatter and your radio's channels, matched by name ("Public", "#test")
   bool isMuted(const std::string &channel) const;
   void setMuted(const std::string &channel, bool muted);
+  void setBlocked(const std::string &name, bool blocked);
   void testAlert();
 
   // filters
