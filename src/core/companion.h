@@ -247,6 +247,7 @@ class Companion {
 
   void setState(RadioState s, const std::string &msg);
   void connected();     // transport is up: start the handshake
+  bool handshakeHeard() const { return selfInfoValid || !fwVersion.empty() || fwCode > 0; }
   void disconnected();  // transport lost
   void frame(const uint8_t *d, size_t n);
   void tick();  // timeouts, periodic battery
@@ -346,6 +347,9 @@ class Companion {
   void simple(std::vector<uint8_t> bytes, const std::string &ok, const std::string &err, std::function<void()> onOk = nullptr);
   void pump();
   void done();
+  // Device-info and self-info prove the companion answered. A link that is still
+  // marked Connecting has to move forward or the rest of the handshake stalls.
+  void promoteLink();
   int64_t now() { return nowMs ? nowMs() : 0; }
   Conv &channelConv(int idx, const std::string &name);
   Conv &dmConv(const std::string &keyPrefix12);

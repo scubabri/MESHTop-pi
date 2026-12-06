@@ -849,6 +849,38 @@ static void testFakeRadio() {
   CHECK(c && !c->msgs.empty());
 }
 
+static void testSerialHandshakeLeavesConnecting() {
+  st::Companion radio;
+  FakeRadio fake;
+  fake.fwCode = 10;
+  fake.fwVersion = "v1.19.0";
+  fake.pathHashMode = 1;
+  radio.nowMs = [] { return (int64_t)1700000000000LL; };
+  radio.clockValid = [] { return true; };
+  radio.write = [&](const std::vector<uint8_t> &f) { fake.write(f); };
+  auto drain = [&] {
+    std::vector<uint8_t> fr;
+    for (int pass = 0; pass < 16; pass++) {
+      int g = 0;
+      while (fake.take(fr) && g++ < 400) radio.frame(fr.data(), fr.size());
+    }
+  };
+  fake.arm([] { return (int64_t)1700000000000LL; });
+  // The port is announced up and the handshake is queued, then a later
+  // settings apply marks the radio Connecting again before the replies land.
+  radio.connected();
+  radio.setState(st::R_CONNECTING, "Opening /dev/serial/by-id/usb-Espressif_test-if00...");
+  drain();
+  CHECK(radio.state == st::R_READY);
+  CHECK(radio.fwVersion == "v1.19.0");
+  CHECK(radio.fwCode == 10);
+  CHECK(radio.pathHashKnown);
+  CHECK(radio.pathHashMode == 1);
+  CHECK(radio.selfName == "Heltec-V4");
+  CHECK(!radio.contacts.empty());
+  CHECK(!radio.channels.empty());
+}
+
 static void testPathHashMode() {
   st::Companion radio;
   FakeRadio fake;
@@ -1519,6 +1551,7 @@ int main() {
   testPortRank();
   testFraming();
   testFakeRadio();
+  testSerialHandshakeLeavesConnecting();
   testPathHashMode();
   testPrivacyGate();
   testSerialPty();

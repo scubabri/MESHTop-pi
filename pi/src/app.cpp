@@ -320,8 +320,33 @@ static void radioWrite(const std::vector<uint8_t> &f) {
   else if (usingBle) blelink::write(f);
 }
 
+static std::string serialPath, bleName;
+
+static std::string devLeaf(const std::string &path) {
+  std::string p = path;
+  char buf[512];
+  ssize_t n = ::readlink(path.c_str(), buf, sizeof buf - 1);
+  if (n > 0) {
+    buf[n] = 0;
+    p = buf;
+  }
+  auto slash = p.find_last_of('/');
+  if (slash != std::string::npos) p = p.substr(slash + 1);
+  return p;
+}
+
 static void onLink(bool up, const std::string &msg) {
   linkMsg = msg;
+  if (usingBle) {
+    auto to = msg.rfind(" to ");
+    if (to != std::string::npos) {
+      std::string name = msg.substr(to + 4);
+      auto cut = name.find(" (");
+      if (cut != std::string::npos) name = name.substr(0, cut);
+      while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+      if (!name.empty()) bleName = name;
+    }
+  }
   if (usingFake) return;
   if (up && !linkUp) {
     radio.connected();
@@ -330,7 +355,7 @@ static void onLink(bool up, const std::string &msg) {
     radio.disconnected();
     linkUp = false;
   } else if (!up && radio.state != st::R_OFF) {
-    radio.setState(up ? st::R_CONNECTING : (usingBle || usingSerial ? st::R_SCANNING : st::R_OFF), msg);
+    radio.setState(usingBle || usingSerial ? st::R_SCANNING : st::R_OFF, msg);
   }
   if (!msg.empty() && !up) radio.setState(radio.state == st::R_OFF ? st::R_OFF : st::R_SCANNING, msg);
 }
@@ -394,12 +419,20 @@ static void applyRadioLink() {
     std::string dev = !found.empty() ? found[0] : cfg.serialDevice;
     if (dev.empty()) dev = "/dev/ttyACM0";
     cfg.serialDevice = dev;
+    // Reapplying settings must not put a finished handshake back to Opening.
+    // The serial thread does not announce the port again when it is already open.
+    bool sameOpen = linkUp && serialPath == dev && (radio.state == st::R_READY || radio.state == st::R_SYNCING || radio.handshakeHeard());
+    serialPath = dev;
     seriallink::configure(true, dev);
-    radio.setState(st::R_CONNECTING, "Opening " + dev + "...");
+    if (!sameOpen) radio.setState(st::R_CONNECTING, "Opening " + dev + "...");
   } else if (usingBle) {
     seriallink::configure(false, "");
+    bool bleOpen = linkUp && (radio.state == st::R_READY || radio.state == st::R_SYNCING || radio.handshakeHeard());
     blelink::configure(true, (uint32_t)cfg.s.radioPin, cfg.s.radioName, cfg.radioAddr);
-    radio.setState(st::R_SCANNING, "Looking for your MeshCore radio...");
+    if (!bleOpen) radio.setState(st::R_SCANNING, "Looking for your MeshCore radio...");
+  } else {
+    serialPath.clear();
+    bleName.clear();
   }
 }
 
@@ -504,6 +537,16 @@ static Json radioJson() {
   o["pathHashBytes"] = Json::integer(radio.pathHashKnown ? radio.pathHashMode + 1 : 0);
   o["transport"] = Json::str(transportLabel);
   o["link"] = Json::str(linkMsg);
+  if (usingSerial) {
+    o["device"] = Json::str(serialPath);
+    o["deviceShort"] = Json::str(devLeaf(serialPath));
+  } else if (usingBle) {
+    o["device"] = Json::str(cfg.radioAddr);
+    o["deviceShort"] = Json::str(!bleName.empty() ? bleName : radio.devName);
+  } else {
+    o["device"] = Json::str("");
+    o["deviceShort"] = Json::str("");
+  }
   Json contacts = Json::arr();
   for (auto &c : radio.contacts) {
     Json e = Json::obj();

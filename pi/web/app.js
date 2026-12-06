@@ -2283,7 +2283,7 @@ function radioDesk(r) {
   const st = r.stats || {};
   return "<div class='grid' id='radiodesk'>" +
     "<div class='card'><h2>This radio</h2><b>" + esc(r.selfName || "No name yet") + "</b>" +
-    "<div class='small'>" + esc(r.status || "offline") + " · " + esc(r.transport || "") + (r.link ? " · " + esc(r.link) : "") + "</div>" +
+    "<div class='small' title='" + esc(radioLinkView(r).title) + "'>" + esc(radioLinkView(r).text) + "</div>" +
     "<div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + (r.fwCode ? " · firmware code " + r.fwCode : "") + "</div>" +
     "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "Battery not reported yet") + "</div>" +
     "<div class='small mono'>" + esc(r.selfKey || "") + "</div>" +
@@ -2324,7 +2324,7 @@ function radioDesk(r) {
 }
 function pathHashCard(r) {
   const src = (S && S.settings && S.settings.source) || "";
-  const linked = !!(r && (r.state === "Connected" || r.state === "Syncing"));
+  const linked = radioLinked(r);
   const corescopeOnly = src === "corescope";
   const supported = linked && !corescopeOnly && !!r.pathHashKnown && Number(r.fwCode) >= 10;
   const bytes = supported ? (Number(r.pathHashBytes) || 1) : 1;
@@ -2530,8 +2530,8 @@ function renderStatus() {
     ["Packets / min", S.ppm],
     ["Nodes known", S.nodesKnown],
     ["Area", (S.area || "") + " · " + (S.radiusMi || 0) + " mi"],
-    ["Radio", (r.selfName || "—") + " · " + (r.status || "")],
-    ["Transport", (r.transport || "—") + (r.link ? " · " + r.link : "")],
+    ["Radio", (r.selfName || "—") + " · " + radioLinkView(r).text],
+    ["Transport", radioLinkView(r).title || (r.transport || "—")],
     ["Battery", r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" : "—"],
     ["Listen", S.settings && S.settings.runningListen],
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
@@ -2559,9 +2559,36 @@ function field(name, label, value, type) {
   return "<label>" + esc(label) + "<input name='" + name + "' type='" + (type || "text") + "' value='" + esc(value ?? "") + "'></label>";
 }
 function blank(v) { return v == null || String(v).trim() === ""; }
+function radioHandshake(r) {
+  return !!(r && (r.fw || r.selfKey || Number(r.fwCode) > 0));
+}
 function radioLinked(r) {
   r = r || (S && S.radio) || {};
-  return r.state === "Connected" || r.state === "Syncing";
+  if (r.state === "Connected" || r.state === "Syncing") return true;
+  // Device info already arrived. A stale Connecting must not lock the controls.
+  return radioHandshake(r) && r.state !== "Off";
+}
+function radioLinkView(r) {
+  r = r || {};
+  const status = r.status || "";
+  const link = r.link || "";
+  const down = /^(Waiting for |Serial closed|Serial read failed|Serial radio off|Radio off|Radio disconnected|Bluetooth isn't|No Bluetooth|Couldn't |No MeshCore|No radio|Forgot )/;
+  let phase = "Offline";
+  if (r.state === "Off" || down.test(link) || (down.test(status) && r.state !== "Connected" && r.state !== "Syncing"))
+    phase = (down.test(link) ? link : status || "Offline").replace(/\.\.\.$/, "…");
+  else if (r.state === "Syncing") phase = "Syncing";
+  else if (r.state === "Connected" || radioHandshake(r)) phase = "Connected";
+  else if (/^Opening /.test(status) || r.state === "Connecting") phase = "Opening…";
+  else if (/^(Looking for |Connecting to |Pairing )/.test(status) || /^(Looking for |Connecting to |Pairing )/.test(link))
+    phase = (status || link).replace(/\.\.\.$/, "…");
+  else if (r.state) phase = r.state;
+  const transport = r.transport === "serial" ? "USB serial" : r.transport === "ble" ? "Bluetooth" : r.transport === "fake" ? "Demo" : (r.transport || "");
+  const shortName = r.deviceShort || "";
+  const parts = [phase];
+  if (transport) parts.push(transport);
+  if (shortName) parts.push(shortName);
+  const title = r.device || link || status;
+  return { text: parts.filter(Boolean).join(" · "), title: title };
 }
 function settingsDraft() {
   const s = Object.assign({}, (S && S.settings) || {});
@@ -2770,7 +2797,7 @@ function renderSettings() {
     "<label id='f-radioName' data-req='radioName'>Bluetooth name contains<input name='radioName' value='" + esc(s.radioName || "") + "'></label>" +
     saveRow + "</form></section>" +
     "<section class='card set-sec' id='sec-identity' data-sec='identity'>" + head("identity", "Radio identity") +
-    "<p class='small'>" + esc(r.status || "offline") + (r.model ? " · " + esc(r.model) : "") + (r.fw ? " " + esc(r.fw) : "") +
+    "<p class='small' title='" + esc(radioLinkView(r).title) + "'>" + esc(radioLinkView(r).text) + (r.model ? " · " + esc(r.model) : "") + (r.fw ? " " + esc(r.fw) : "") +
     (r.battMv > 0 ? " · " + (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " ~" + pct + "%" : "") : "") + "</p>" +
     "<form class='grid' id='form-identity' data-sec='identity'>" +
     "<label id='f-selfName' data-req='selfName'>Name other radios see<input name='selfName' maxlength='31' value='" + esc(r.selfName || "") + "'></label>" +

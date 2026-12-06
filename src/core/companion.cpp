@@ -175,6 +175,18 @@ void Companion::done() {
   inFlight_ = false;
   pump();
 }
+void Companion::promoteLink() {
+  if (state == R_OFF || state == R_ERROR) return;
+  if (!handshakeHeard()) return;
+  if (state == R_CONNECTING || state == R_SCANNING || state == R_PAIRING) {
+    if (!outbox_.empty() || inFlight_) {
+      setState(R_SYNCING, "Connected, syncing...");
+      if (!inFlight_) pump();
+    } else setState(R_READY, "Connected");
+    return;
+  }
+  if (state == R_SYNCING && outbox_.empty() && !inFlight_) setState(R_READY, "Connected");
+}
 
 void Companion::connected() {
   outbox_.clear();
@@ -1508,6 +1520,9 @@ void Companion::frame(const uint8_t *d, size_t n) {
         pathHashKnown = true;
         pathHashMode = d[81];
       }
+      // The port can still be marked Connecting when this reply arrives. Move
+      // to Syncing before done() so the rest of the queued handshake is sent.
+      promoteLink();
       done();
       if (onChange) onChange();
       break;
@@ -1531,6 +1546,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
         selfName = std::string((const char *)d + 58, n - 58);
         selfInfoValid = true;
       }
+      promoteLink();
       done();
       break;
     case RESP_CONTACTS_START:
@@ -1789,7 +1805,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       done();
       break;
   }
-  if (state == R_SYNCING && outbox_.empty() && !inFlight_) setState(R_READY, "Connected");
+  promoteLink();
 }
 
 }  // namespace st

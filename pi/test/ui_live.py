@@ -683,6 +683,34 @@ def main():
         })()""")
         check(ph and ph["disabled"] is True and "1.14" in (ph.get("note") or ""),
               f"path hash size stays off until the radio reports firmware 1.14 ({ph})")
+        held_hash = cdp.ev("""(() => {
+          var keep = {state: S.radio.state, status: S.radio.status, link: S.radio.link, transport: S.radio.transport,
+            fw: S.radio.fw, fwCode: S.radio.fwCode, pathHashKnown: S.radio.pathHashKnown, pathHashBytes: S.radio.pathHashBytes,
+            pathHashMode: S.radio.pathHashMode};
+          S.radio.state = 'Connecting';
+          S.radio.status = 'Opening /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_x-if00...';
+          S.radio.link = 'Serial open /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_x-if00';
+          S.radio.transport = 'serial';
+          S.radio.fw = 'v1.19.0';
+          S.radio.fwCode = 10;
+          S.radio.pathHashKnown = true;
+          S.radio.pathHashBytes = 2;
+          S.radio.pathHashMode = 1;
+          S.radio.device = '/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_x-if00';
+          S.radio.deviceShort = 'ttyACM0';
+          renderSettings();
+          var el = document.querySelector('#rdhash');
+          var line = radioLinkView(S.radio).text;
+          var out = {disabled: !!(el && el.disabled), value: el ? el.value : '', line: line};
+          Object.assign(S.radio, keep);
+          delete S.radio.device;
+          delete S.radio.deviceShort;
+          renderSettings();
+          return out;
+        })()""")
+        check(held_hash and held_hash["disabled"] is False and held_hash["value"] == "2"
+              and held_hash["line"] == "Connected · USB serial · ttyACM0",
+              f"a handshake enables path hash at 2 bytes even if state is still Connecting ({held_hash})")
         req = cdp.ev("""(() => {
           var area = document.querySelector('#form-map input[name=area]');
           var save = document.querySelector('#form-map button.save');
