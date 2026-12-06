@@ -177,7 +177,41 @@ form.row textarea,
 .login select {
   width: 100%;
 }
-#pathhash select { min-width: 16em; }
+#pathhash select, #rdhash { min-width: 16em; }
+.set-sec h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.set-sec .unsaved, .set-sec .need-tag { font-size: 12px; font-weight: 650; color: var(--amber); }
+.set-sec .set-actions { margin-top: 4px; }
+.set-sec .save:disabled { opacity: 0.38; cursor: default; }
+.set-sec.dirty .save:not(:disabled) {
+  background: #3a2c12; border-color: var(--amber); color: var(--amber);
+}
+.set-note.ok { color: var(--green); }
+.set-note.err { color: var(--red); }
+.set-sec label.missing input,
+.set-sec label.missing select,
+.set-sec label.missing textarea {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 1px var(--amber);
+}
+.need-hint { display: none; color: var(--amber); font-size: 11px; font-weight: 650; }
+label.missing .need-hint { display: inline; }
+.need-banner {
+  background: #2a220f; border: 1px solid #6b5424; color: var(--text);
+  border-radius: 10px; padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.need-banner button {
+  background: transparent; border: 0; color: var(--amber); padding: 0; text-decoration: underline;
+}
+nav button { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nav-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--amber); flex: 0 0 auto;
+}
+.raw-search { position: relative; flex: 1; min-width: 180px; max-width: 420px; }
+.raw-search input { width: 100%; padding-right: 28px; }
+.raw-search .raw-x {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  background: transparent; border: 0; color: var(--muted); padding: 2px 6px;
+}
 .tabs { display: flex; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .tabs button { background: #1b2633; border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; color: var(--muted); }
 .tabs button.on { color: var(--amber); border-color: var(--amber); }

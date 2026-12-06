@@ -126,7 +126,10 @@ def wait_until(cdp, expr, seconds, label):
     end = time.time() + seconds
     last = None
     while time.time() < end:
-        last = cdp.ev(expr)
+        try:
+            last = cdp.ev(expr)
+        except RuntimeError:
+            last = None
         if last:
             return last
         time.sleep(0.15)
@@ -395,7 +398,8 @@ def main():
         check(fresh and fresh["old"] == 0 and fresh["neu"] >= 1 and fresh["drawn"] >= 1,
               f"only lines newer than the clear are drawn ({fresh})")
         cdp.call("Page.reload", ignoreCache=True)
-        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1' && S && Number(S.traceClearAt) > 0", 8, "map reloads with the saved clear")
+        time.sleep(0.6)
+        wait_until(cdp, "typeof S !== 'undefined' && document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1' && S && Number(S.traceClearAt) > 0", 12, "map reloads with the saved clear")
         navs = cdp.ev("performance.getEntriesByType('navigation').length")
         back = cdp.ev("(() => { var cut = Number(S && S.traceClearAt); var old = (S.feed || []).filter(r => r.pts && r.pts.length >= 2 && r.ts <= cut).length; return {cut: cut, old: old, drawn: Number(document.querySelector('#map').dataset.traces || 0)}; })()")
         check(back and back["cut"] > 0 and back["old"] == 0 and back["drawn"] >= 1,
@@ -414,7 +418,8 @@ def main():
         check(widened and widened["cut"] > 0 and widened["stale"] == 0 and widened["stat"].startswith(str(widened["shown"]) + " nodes · "),
               f"heard window does not undo the clear ({widened})")
         cdp.call("Page.reload", ignoreCache=True)
-        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 12, "reload keeps the node clear")
+        time.sleep(0.6)
+        wait_until(cdp, "typeof S !== 'undefined' && document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo' && S && Number(S.nodeClearAt) > 0 && document.querySelector('#map') && document.querySelector('#map').dataset.mapAlive === '1'", 12, "reload keeps the node clear")
         reloaded_nodes = cdp.ev("(() => { var cut = Number(S && S.nodeClearAt) || 0; var stale = 0; nodeMarkers.forEach(function (m, key) { var n = (nodes || []).find(function (x) { return x[0] === key; }); var t = n ? Math.max(Number(n[5]) || 0, Number(n[7]) || 0) : 0; if (n && t <= cut) stale++; }); return {cut: cut, stale: stale}; })()")
         check(reloaded_nodes and reloaded_nodes["cut"] > 0 and reloaded_nodes["stale"] == 0, f"reload does not restore cleared nodes ({reloaded_nodes})")
 
@@ -560,7 +565,13 @@ def main():
         # Settings save feedback, including the trace lifetime.
         cdp.ev("document.querySelector('nav button[data-s=settings]').click()")
         check(cdp.ev("document.querySelector('input[name=traceMin]').value") == "10", "trace lifetime defaults to 10 minutes")
-        cdp.ev("(() => { var field=document.querySelector('input[name=traceMin]'); field.focus(); field.value='4'; document.querySelector('#cfg').requestSubmit(); return true; })()")
+        cdp.ev("""(() => {
+          var field=document.querySelector('input[name=traceMin]');
+          field.focus(); field.value='4';
+          field.dispatchEvent(new Event('input', {bubbles:true}));
+          document.querySelector('#form-map button.save').click();
+          return true;
+        })()""")
         wait_until(cdp, "document.querySelector('#toasts').innerText.includes('Saving settings')", 2, "save click shows feedback")
         saved = wait_until(cdp, "document.querySelector('#toasts').innerText.includes('Settings saved')", 4, "server confirms the save over the stream")
         if not saved:
@@ -588,6 +599,33 @@ def main():
         })()""")
         check(ph and ph["disabled"] is True and "1.14" in (ph.get("note") or ""),
               f"path hash size stays off until the radio reports firmware 1.14 ({ph})")
+        req = cdp.ev("""(() => {
+          var area = document.querySelector('#form-map input[name=area]');
+          var save = document.querySelector('#form-map button.save');
+          if (!area || !save) return null;
+          var was = area.value;
+          area.value = '';
+          area.dispatchEvent(new Event('input', {bubbles:true}));
+          var gap = {
+            dirty: document.querySelector('#sec-map').classList.contains('dirty'),
+            saveOn: !save.disabled,
+            missing: document.querySelector('#f-area').classList.contains('missing'),
+            banner: (document.querySelector('#needbanner') || {}).textContent || '',
+            dot: !document.querySelector('#setdot').hidden,
+            scopeOff: true
+          };
+          var src = document.querySelector('#form-source select[name=source]');
+          src.value = 'radio';
+          src.dispatchEvent(new Event('change', {bubbles:true}));
+          gap.serverFlagged = document.querySelector('#f-server').classList.contains('missing');
+          area.value = was;
+          area.dispatchEvent(new Event('input', {bubbles:true}));
+          src.value = 'both';
+          src.dispatchEvent(new Event('change', {bubbles:true}));
+          return gap;
+        })()""")
+        check(req and req["dirty"] and req["saveOn"] and req["missing"] and "Area" in req["banner"] and req["dot"] and req["serverFlagged"] is False,
+              f"empty area is required, and CoreScope is not flagged when the source is radio only ({req})")
         held = cdp.ev("""(() => {
           var sel = document.querySelector('select[name=source]');
           var btn = document.querySelector('#forget');

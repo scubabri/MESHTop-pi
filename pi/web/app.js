@@ -141,6 +141,10 @@ function showServerToasts() {
     if (!t.ts || t.ts <= toastedUpTo) continue;
     toastedUpTo = t.ts;
     toast(t.text, "");
+    if (sectionWait) {
+      noteSection(sectionWait, t.text || (t.ok === false ? "Not saved" : "Saved"), t.ok !== false);
+      sectionWait = null;
+    }
   }
 }
 function paintChrome() {
@@ -165,6 +169,7 @@ function paintChrome() {
   }
   ppm.dataset.now = String(S.now || 0);
   noteClock(S.clock);
+  paintNeedDot();
 }
 // A state frame used to rebuild the open page on every packet. That replaced a
 // <select> or a button between mousedown and click. Data ticks go through
@@ -197,6 +202,7 @@ function viewSig() {
   if (!S) return "";
   const r = S.radio || {};
   if (screen === "settings") {
+    if (document.querySelector(".set-sec.dirty")) return lastPaintSig || "settings";
     const s = S.settings || {};
     const ch = (r.channels || []).map((c) => c.idx + ":" + c.name).join(",");
     return ["settings", s.source, s.server, s.area, s.radiusMi, s.transport, s.serialDevice, s.demo ? 1 : 0,
@@ -2171,125 +2177,446 @@ function renderStatus() {
 function field(name, label, value, type) {
   return "<label>" + esc(label) + "<input name='" + name + "' type='" + (type || "text") + "' value='" + esc(value ?? "") + "'></label>";
 }
+function blank(v) { return v == null || String(v).trim() === ""; }
+function radioLinked(r) {
+  r = r || (S && S.radio) || {};
+  return r.state === "Connected" || r.state === "Syncing";
+}
+function settingsDraft() {
+  const s = Object.assign({}, (S && S.settings) || {});
+  const r = Object.assign({}, (S && S.radio) || {});
+  document.querySelectorAll(".set-sec [name]").forEach((el) => {
+    if (!el.name) return;
+    const v = el.type === "checkbox" ? (el.checked ? "1" : "") : el.value;
+    if (el.name === "selfName") r.selfName = v;
+    else if (el.name === "pathHash") r.pathHashBytes = Number(v);
+    else if (el.name === "lat") { r.lat = v; r.hasLoc = !blank(v) && !blank(r.lon); }
+    else if (el.name === "lon") { r.lon = v; r.hasLoc = !blank(r.lat) && !blank(v); }
+    else if (el.name === "share") r.locPolicy = v === "1" ? 1 : 0;
+    else if (el.name === "freq") r.freq = Number(v);
+    else if (el.name === "autoadd") r.manualAdd = v === "1" ? 0 : 1;
+    else s[el.name] = el.type === "checkbox" ? el.checked : v;
+  });
+  return { s, r };
+}
+function settingsGaps(draft) {
+  const s = (draft && draft.s) || (S && S.settings) || {};
+  const r = (draft && draft.r) || (S && S.radio) || {};
+  const source = s.source || "both";
+  const radioOn = source !== "corescope";
+  const scopeOn = source !== "radio";
+  const transport = s.transport || "auto";
+  const linked = radioLinked(r);
+  const gaps = [];
+  const add = (field, sec, label) => gaps.push({ field, sec, label });
+  if (radioOn && transport === "ble" && blank(s.radioName)) add("radioName", "link", "Bluetooth name");
+  if (radioOn && transport === "serial" && blank(s.serialDevice)) add("serialDevice", "link", "USB serial device");
+  if (radioOn && linked && blank(r.selfName)) add("selfName", "identity", "Radio name");
+  if (radioOn && linked && !(Number(r.freq) > 0)) add("freq", "lora", "LoRa frequency");
+  if (blank(s.area)) add("area", "map", "Area");
+  if (!(Number(s.radiusMi) > 0)) add("radiusMi", "map", "Radius");
+  if (radioOn && linked && !r.hasLoc && (blank(r.lat) || blank(r.lon))) add("lat", "identity", "Radio position");
+  if (scopeOn && blank(s.server)) add("server", "scope", "CoreScope server");
+  if (s.wxOn) {
+    const src = s.wxSource || "http";
+    if ((src === "http" || src === "file") && blank(s.wxLocation)) add("wxLocation", "weather", "Weather location");
+    if (src === "mqtt" && blank(s.wxMqtt)) add("wxMqtt", "weather", "MQTT URL");
+    if (src === "sqlite" && blank(s.wxDb)) add("wxDb", "weather", "Weather database");
+    if (blank(s.wxCall)) add("wxCall", "weather", "Callsign");
+    if (blank(s.wxChannel)) add("wxChannel", "weather", "Weather channel");
+  }
+  return gaps;
+}
+function paintNeedDot() {
+  const dot = document.getElementById("setdot");
+  if (!dot) return;
+  dot.hidden = settingsGaps(document.querySelector(".set-sec") ? settingsDraft() : null).length === 0;
+}
+function applyRequirements() {
+  const gaps = settingsGaps(settingsDraft());
+  const byField = {};
+  gaps.forEach((g) => { byField[g.field] = g; });
+  document.querySelectorAll(".set-sec [data-req]").forEach((el) => {
+    const on = !!byField[el.dataset.req];
+    el.classList.toggle("missing", on);
+    const hint = el.querySelector(".need-hint");
+    if (hint) hint.hidden = !on;
+  });
+  document.querySelectorAll(".set-sec").forEach((sec) => {
+    const id = sec.dataset.sec;
+    const tag = sec.querySelector(".need-tag");
+    if (tag) tag.hidden = !gaps.some((g) => g.sec === id);
+  });
+  const banner = document.getElementById("needbanner");
+  if (banner) {
+    if (!gaps.length) banner.hidden = true;
+    else {
+      banner.hidden = false;
+      banner.innerHTML = "<b>Still needs setting</b>" + gaps.map((g) =>
+        "<button type='button' data-goto='f-" + g.field + "'>" + esc(g.label) + "</button>").join("");
+      banner.querySelectorAll("[data-goto]").forEach((b) => b.onclick = () => {
+        const el = document.getElementById(b.dataset.goto);
+        if (!el) return;
+        el.scrollIntoView({ block: "center" });
+        const focus = el.querySelector("input, select, textarea") || el;
+        if (focus.focus) focus.focus();
+      });
+    }
+  }
+  paintNeedDot();
+}
+function formValues(form) {
+  const o = {};
+  form.querySelectorAll("input, select, textarea").forEach((el) => {
+    if (!el.name || el.disabled) return;
+    o[el.name] = el.type === "checkbox" ? (el.checked ? "1" : "") : String(el.value ?? "");
+  });
+  return o;
+}
+let sectionWait = null;
+function noteSection(id, text, ok) {
+  const sec = document.getElementById("sec-" + id);
+  if (!sec) return;
+  const n = sec.querySelector(".set-note");
+  if (!n) return;
+  n.textContent = text || "";
+  n.className = "set-note small " + (ok ? "ok" : text ? "err" : "");
+}
+function refreshSection(form) {
+  if (!form) return;
+  const id = form.dataset.sec;
+  const dirty = JSON.stringify(formValues(form)) !== form.dataset.base;
+  form.classList.toggle("dirty", dirty);
+  const sec = form.closest(".set-sec");
+  if (sec) sec.classList.toggle("dirty", dirty);
+  const unsaved = sec && sec.querySelector(".unsaved");
+  if (unsaved) unsaved.hidden = !dirty;
+  const btn = form.querySelector("button.save");
+  if (btn) btn.disabled = !dirty;
+  applyRequirements();
+}
+function bindSection(form, onSave) {
+  if (!form) return;
+  form.dataset.base = JSON.stringify(formValues(form));
+  const poke = () => refreshSection(form);
+  form.addEventListener("input", poke);
+  form.addEventListener("change", poke);
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    const btn = form.querySelector("button.save");
+    if (btn && btn.disabled) return;
+    sectionWait = form.dataset.sec;
+    noteSection(form.dataset.sec, "Saving…", true);
+    const ok = onSave(formValues(form));
+    if (ok === false) {
+      sectionWait = null;
+      noteSection(form.dataset.sec, "Not sent", false);
+      return;
+    }
+    form.dataset.base = JSON.stringify(formValues(form));
+    refreshSection(form);
+  };
+  refreshSection(form);
+}
+function savePi(fields) {
+  const body = Object.assign({ op: "settings" }, fields);
+  send(body);
+  if (!S.settings) S.settings = {};
+  Object.keys(fields).forEach((k) => {
+    if (k === "op") return;
+    if (k === "wxOn" || k === "demo" || k === "phoneMode" || k === "chatsToSd" || k === "alertSound" ||
+        k === "alertMyNodes" || k === "alertNewNodes" || k === "showControl" || k === "clearPassword") return;
+    S.settings[k] = fields[k];
+  });
+  if (fields.traceMin != null) S.settings.traceMin = fields.traceMin;
+  if (fields.mapStyle) S.settings.mapStyle = fields.mapStyle;
+  if (fields.source) S.settings.source = fields.source;
+  toast("Saving settings", "");
+}
+function chk(name, label, on) {
+  return "<label class='row' id='f-" + name + "' data-req='" + name + "'><input type='checkbox' name='" + name + "'" +
+    (on ? " checked" : "") + "> " + esc(label) + "</label>";
+}
+function reqField(name, label, inner) {
+  return "<label id='f-" + name + "' data-req='" + name + "'>" + esc(label) +
+    "<span class='need-hint'>Required</span>" + inner + "</label>";
+}
 function renderSettings() {
   const s = S.settings || {};
-  $("#view").innerHTML = "<div class='pad'><h2>Settings</h2><form id='cfg' class='grid form pad'>" +
-    "<label>Live data<select name='source'>" +
+  const r = S.radio || {};
+  const pct = r.battMv > 3000 ? Math.round(Math.max(0, Math.min(100, (r.battMv - 3300) / 9))) : null;
+  const linked = radioLinked(r);
+  const corescopeOnly = s.source === "corescope";
+  const hashOk = linked && !corescopeOnly && !!r.pathHashKnown && Number(r.fwCode) >= 10;
+  const hashBytes = hashOk ? (Number(r.pathHashBytes) || 1) : 1;
+  const hashOpts = [1, 2, 3].map((n) => "<option value='" + n + "'" + (hashBytes === n ? " selected" : "") + ">" +
+    n + " byte" + (n === 1 ? " (recommended)" : "s") + "</option>").join("");
+  let hashNote = "This is the size just read from the radio. 1-byte is the default, and the size to keep unless every repeater you use is on firmware 1.14 or newer. Older repeaters drop 2-byte and 3-byte messages.";
+  if (corescopeOnly) hashNote = "CoreScope only: no companion radio is in use, so path hash size stays unset here.";
+  else if (!linked) hashNote = "Connect the companion radio to read path hash size.";
+  else if (!hashOk) hashNote = "This radio's firmware is older than 1.14, or it did not report path hash size. The control stays off, and 1-byte hashes stay in use.";
+  const ports = s.serialPorts || [];
+  const portOpts = "<option value=''>Auto (USB by-id)</option>" +
+    (s.serialDevice && ports.indexOf(s.serialDevice) < 0 ? "<option selected>" + esc(s.serialDevice) + "</option>" : "") +
+    ports.map((p) => "<option" + (s.serialDevice === p ? " selected" : "") + ">" + esc(p) + "</option>").join("");
+  const kinds = ["public", "hashtag", "private"];
+  const chans = timeSort(r.channels || [], (c) => c.idx, "radio-channels").map((c) =>
+    "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " + esc(kinds[c.kind] || "channel") + "</span>" +
+    (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
+    "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
+    "<input name='secret' placeholder='new secret hex, optional'><button type='submit' class='btn act'>Rename</button></form>" +
+    "<button type='button' class='btn act' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
+    "<div class='muted'>No channels on the radio yet.</div>";
+  const saveRow = "<div class='row set-actions'><button type='submit' class='btn save' disabled>Save</button><span class='set-note small'></span></div>";
+  const head = (id, title) => "<h2>" + title + " <span class='unsaved' hidden>unsaved changes</span><span class='need-tag' hidden>needs setup</span></h2>";
+  $("#view").innerHTML = "<div class='pad grid' id='settings-root'><h2>Settings</h2>" +
+    "<p class='muted'>Each card saves on its own. Save stays quiet until you change something in that card. Actions such as Add channel or Reboot are not saves.</p>" +
+    "<div class='need-banner' id='needbanner' hidden></div>" +
+    "<section class='card set-sec' id='sec-source' data-sec='source'>" + head("source", "Data source") +
+    "<form class='grid' id='form-source' data-sec='source'>" +
+    "<label id='f-source' data-req='source'>Live data<select name='source'>" +
     ["both", "corescope", "radio"].map((m) => "<option value='" + m + "'" + (s.source === m ? " selected" : "") + ">" +
       (m === "both" ? "CoreScope and my radio" : m === "corescope" ? "CoreScope only (no radio)" : "My radio only (CoreScope off)") + "</option>").join("") +
+    "</select></label>" + saveRow + "</form></section>" +
+    "<section class='card set-sec' id='sec-link' data-sec='link'>" + head("link", "Radio link") +
+    "<p class='small'>How this Pi reaches the companion. Auto uses a USB radio when one is plugged in.</p>" +
+    "<form class='grid' id='form-link' data-sec='link'>" +
+    "<label id='f-transport' data-req='transport'>Link<select name='transport'>" +
+    ["auto", "serial", "ble"].map((m) => "<option value='" + m + "'" + ((s.transport || "auto") === m ? " selected" : "") + ">" +
+      (m === "auto" ? "Auto (USB, then Bluetooth)" : m === "serial" ? "USB serial" : "Bluetooth") + "</option>").join("") +
     "</select></label>" +
-    field("server", "CoreScope server", s.server) +
-    field("area", "Area (city, postcode, or lat, lon)", s.area) +
-    field("radiusMi", "Radius (miles)", s.radiusMi, "number") +
-    "<label>Radio link<select name='transport'>" +
-    ["auto", "serial", "ble"].map((m) => "<option" + (s.transport === m ? " selected" : "") + ">" + m + "</option>").join("") +
-    "</select></label>" +
-    "<label>USB serial device<select name='serialDevice'><option value=''>Auto (USB by-id)</option>" +
-    (s.serialDevice && (s.serialPorts || []).indexOf(s.serialDevice) < 0 ? "<option selected>" + esc(s.serialDevice) + "</option>" : "") +
-    (s.serialPorts || []).map((p) => "<option" + (s.serialDevice === p ? " selected" : "") + ">" + esc(p) + "</option>").join("") +
-    "</select></label>" +
-    field("radioName", "Bluetooth name contains", s.radioName) +
-    field("radioPin", "Bluetooth PIN", s.radioPin, "number") +
+    "<label id='f-serialDevice' data-req='serialDevice'>USB serial device<select name='serialDevice'>" + portOpts + "</select></label>" +
+    "<label id='f-radioName' data-req='radioName'>Bluetooth name contains<input name='radioName' value='" + esc(s.radioName || "") + "'></label>" +
+    saveRow + "</form></section>" +
+    "<section class='card set-sec' id='sec-identity' data-sec='identity'>" + head("identity", "Radio identity") +
+    "<p class='small'>" + esc(r.status || "offline") + (r.model ? " · " + esc(r.model) : "") + (r.fw ? " " + esc(r.fw) : "") +
+    (r.battMv > 0 ? " · " + (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " ~" + pct + "%" : "") : "") + "</p>" +
+    "<form class='grid' id='form-identity' data-sec='identity'>" +
+    "<label id='f-selfName' data-req='selfName'>Name other radios see<input name='selfName' maxlength='31' value='" + esc(r.selfName || "") + "'></label>" +
+    "<div id='pathhash'><p class='small'>" + hashNote + "</p>" +
+    "<label id='f-pathHash'>Bytes per hop<select id='rdhash' name='pathHash'" + (hashOk ? "" : " disabled") + ">" + hashOpts + "</select></label></div>" +
+    "<div class='row'><label id='f-lat' data-req='lat'>Latitude<input name='lat' type='number' step='0.000001' value='" + (r.hasLoc ? r.lat : "") + "'></label>" +
+    "<label id='f-lon' data-req='lon'>Longitude<input name='lon' type='number' step='0.000001' value='" + (r.hasLoc ? r.lon : "") + "'></label></div>" +
+    chk("share", "Include this position when you say hello", !!r.locPolicy) +
+    "<div class='row'><button type='button' class='btn act' id='rdarea'>Use area location</button></div>" +
+    chk("autoadd", "Add radios you hear to contacts automatically", !r.manualAdd) +
+    saveRow + "</form>" +
+    "<div class='row'><button type='button' class='btn act' id='rdnear'>Hello nearby (zero hop)</button>" +
+    "<button type='button' class='btn act' id='rdflood'>Hello everywhere (flood)</button></div></section>" +
+    "<section class='card set-sec' id='sec-lora' data-sec='lora'>" + head("lora", "LoRa") +
+    "<p class='small'>Everyone nearby has to use the same region, or you will not hear each other. A preset fills the numbers. Save is what sends them to the radio.</p>" +
+    "<form class='grid' id='form-lora' data-sec='lora'>" +
+    "<div class='row' id='rdpresets'>" + RADIO_PRESETS.map((p, i) => "<button type='button' class='btn act' data-preset='" + i + "'>" + esc(p[0]) + "</button>").join("") + "</div>" +
+    "<label id='f-freq' data-req='freq'>Frequency (MHz)<input name='freq' type='number' step='0.001' value='" + (r.freq || "") + "'></label>" +
+    "<div class='row'><label>Bandwidth (kHz)<input name='bw' type='number' step='0.1' value='" + (r.bw || "") + "'></label>" +
+    "<label>SF<input name='sf' type='number' value='" + (r.sf || "") + "'></label>" +
+    "<label>CR<input name='cr' type='number' value='" + (r.cr || "") + "'></label>" +
+    "<label>Power (dBm)<input name='txPower' type='number' value='" + (r.txPower || 0) + "'></label></div>" +
+    saveRow + "</form></section>" +
+    "<section class='card set-sec' id='sec-channels' data-sec='channels'>" + head("channels", "Channels") +
+    "<p class='small'>Adding, renaming, and removing a channel happen right away. They are actions, not a section save.</p>" +
+    "<form id='rdjoin' class='row'><input name='link' placeholder='#hashtag or meshcore://channel/add?…'><button type='submit' class='btn act'>Add</button></form>" +
+    "<div class='row'><form id='rdpriv' class='row'><input name='name' placeholder='New private channel'><button type='submit' class='btn act'>Create</button></form>" +
+    "<button type='button' class='btn act' id='rdpub'>Add Public</button></div>" + chans + "</section>" +
+    "<section class='card set-sec' id='sec-map' data-sec='map'>" + head("map", "Map and display") +
+    "<form class='grid' id='form-map' data-sec='map'>" +
+    reqField("area", "Area (city, postcode, or lat, lon)", "<input name='area' value='" + esc(s.area || "") + "'>") +
+    reqField("radiusMi", "Radius (miles)", "<input name='radiusMi' type='number' value='" + esc(s.radiusMi ?? "") + "'>") +
+    "<label>Map<select name='mapStyle'><option value='dark'" + (s.mapStyle === "dark" ? " selected" : "") + ">dark</option><option value='light'" +
+    (s.mapStyle === "light" ? " selected" : "") + ">light</option><option value='none'" + (s.mapStyle === "none" ? " selected" : "") + ">none</option></select></label>" +
+    field("traceMin", "Map traces fade after (minutes, 0 keeps them)", s.traceMin != null ? s.traceMin : 10, "number") +
+    field("tz", "Time zone (POSIX)", s.tz) +
     field("keywords", "Keyword alerts", s.keywords) +
     field("mentionNames", "Mention names", s.mentionNames) +
     field("myNodesText", "My Nodes names", s.myNodesText) +
     field("mutedChannels", "Muted channels", s.mutedChannels) +
-    "<label>Map<select name='mapStyle'><option" + (s.mapStyle === "dark" ? " selected" : "") + ">dark</option><option" +
-    (s.mapStyle === "light" ? " selected" : "") + ">light</option><option" + (s.mapStyle === "none" ? " selected" : "") + ">none</option></select></label>" +
-    field("traceMin", "Map traces fade after (minutes, 0 keeps them)", s.traceMin != null ? s.traceMin : 10, "number") +
-    field("tz", "Time zone (POSIX)", s.tz) +
-    field("listen", "Listen address (applies on restart)", s.listen) +
-    field("port", "Port (applies on restart)", s.port, "number") +
-    "<label>Password (blank leaves it, type one to set)<input name='password' type='password' placeholder='" + (s.passwordSet ? "password is set" : "no password") + "'></label>" +
-    "<label class='row'><input type='checkbox' name='clearPassword'> Clear the password</label>" +
-    "<label class='row'><input type='checkbox' name='demo'" + (s.demo ? " checked" : "") + "> Demo mode</label>" +
-    "<label class='row'><input type='checkbox' name='phoneMode'" + (s.phoneMode ? " checked" : "") + "> Leave messages for my phone</label>" +
-    "<label class='row'><input type='checkbox' name='chatsToSd'" + (s.chatsToSd ? " checked" : "") + "> Keep chats on disk</label>" +
-    "<label class='row'><input type='checkbox' name='alertSound'" + (s.alertSound ? " checked" : "") + "> Sound on alerts</label>" +
-    "<label class='row'><input type='checkbox' name='alertMyNodes'" + (s.alertMyNodes ? " checked" : "") + "> Alert when My Nodes go quiet</label>" +
-    "<label class='row'><input type='checkbox' name='alertNewNodes'" + (s.alertNewNodes ? " checked" : "") + "> Alert on new nodes</label>" +
-    "<label class='row'><input type='checkbox' name='showControl'" + (s.showControl ? " checked" : "") + "> Show control packets</label>" +
+    chk("showControl", "Show control packets", !!s.showControl) +
+    chk("alertSound", "Sound on alerts", !!s.alertSound) +
+    chk("alertMyNodes", "Alert when My Nodes go quiet", !!s.alertMyNodes) +
+    chk("alertNewNodes", "Alert on new nodes", !!s.alertNewNodes) +
     field("quietMin", "Quiet after (minutes)", s.quietMin, "number") +
     field("silentHours", "Silent after (hours)", s.silentHours, "number") +
-    "<h3>Weather beacon</h3>" +
-    "<label class='row'><input type='checkbox' name='wxOn'" + (s.wxOn ? " checked" : "") + "> Send a weather line on the radio</label>" +
+    saveRow + "</form></section>" +
+    "<section class='card set-sec' id='sec-scope' data-sec='scope'>" + head("scope", "CoreScope") +
+    "<p class='small'>Used only when Live data includes CoreScope. Radio only never contacts this server.</p>" +
+    "<form class='grid' id='form-scope' data-sec='scope'>" +
+    reqField("server", "CoreScope server", "<input name='server' value='" + esc(s.server || "") + "'>") +
+    saveRow + "</form></section>" +
+    "<section class='card set-sec' id='sec-weather' data-sec='weather'>" + head("weather", "Weather beacon") +
+    "<form class='grid' id='form-weather' data-sec='weather'>" +
+    chk("wxOn", "Send a weather line on the radio", !!s.wxOn) +
     "<label>Source<select name='wxSource'>" +
-    ["http", "file", "mqtt", "sqlite"].map((m) => "<option value='" + m + "'" + (s.wxSource === m ? " selected" : "") + ">" +
+    ["http", "file", "mqtt", "sqlite"].map((m) => "<option value='" + m + "'" + ((s.wxSource || "http") === m ? " selected" : "") + ">" +
       (m === "http" ? "weewx HTTP JSON" : m === "file" ? "JSON file" : m === "mqtt" ? "MQTT topic" : "weewx SQLite archive") + "</option>").join("") +
     "</select></label>" +
-    field("wxLocation", "HTTP URL or JSON file", s.wxLocation) +
-    field("wxMqtt", "MQTT URL (mqtt://host:1883/topic)", s.wxMqtt) +
-    field("wxDb", "weewx archive.sdb", s.wxDb) +
-    field("wxCall", "Callsign", s.wxCall || "KA7KDX") +
+    reqField("wxLocation", "HTTP URL or JSON file", "<input name='wxLocation' value='" + esc(s.wxLocation || "") + "'>") +
+    reqField("wxMqtt", "MQTT URL", "<input name='wxMqtt' value='" + esc(s.wxMqtt || "") + "'>") +
+    reqField("wxDb", "weewx archive.sdb", "<input name='wxDb' value='" + esc(s.wxDb || "") + "'>") +
+    reqField("wxCall", "Callsign", "<input name='wxCall' value='" + esc(s.wxCall || "") + "'>") +
     field("wxTemplate", "Line template", s.wxTemplate || "{call} WX {temp} {rh} {baro} {wind} R{rain}") +
-    "<label>Units<select name='wxUnits'><option value='us'" + (s.wxUnits !== "metric" ? " selected" : "") + ">US (F, inHg, mph, in)</option><option value='metric'" +
-    (s.wxUnits === "metric" ? " selected" : "") + ">Metric (C, hPa, km/h, mm)</option></select></label>" +
-    field("wxChannel", "Channel", s.wxChannel || "#weather") +
+    "<label>Units<select name='wxUnits'><option value='us'" + (s.wxUnits !== "metric" ? " selected" : "") + ">US</option><option value='metric'" +
+    (s.wxUnits === "metric" ? " selected" : "") + ">Metric</option></select></label>" +
+    reqField("wxChannel", "Channel", "<input name='wxChannel' value='" + esc(s.wxChannel || "") + "'>") +
     field("wxEvery", "Every (minutes, min 5)", s.wxEvery || 15, "number") +
-    "<div class='row'><button type='submit'>Save</button><button type='button' id='forget' class='btn'>Forget Bluetooth radio</button><button type='button' id='wxnow' class='btn'>Send weather now</button></div>" +
-    "<p class='small'>Nothing from your radio is sent to CoreScope. Radio only never contacts it. The page listens on your LAN" +
-    (s.runningListen ? " (" + esc(s.runningListen) + ")" : "") + ". Set a password if other people share the network.</p></form>" +
-    "<h2 style='margin-top:18px'>Radio</h2><p class='muted'>The companion on USB or Bluetooth. Same commands the MeshCore phone app sends. Nothing here is forwarded to CoreScope.</p>" +
-    radioDesk(S.radio) + "</div>";
-  $("#cfg").onsubmit = (ev) => {
-    ev.preventDefault();
-    const fd = new FormData(ev.target);
-    const bool = (n) => fd.get(n) === "on";
+    saveRow + "</form>" +
+    "<div class='row'><button type='button' class='btn act' id='wxnow'>Send weather now</button></div></section>" +
+    "<section class='card set-sec' id='sec-maint' data-sec='maint'>" + head("maint", "This Pi") +
+    "<p class='small'>Listen address and port apply the next time the service starts. The page is on " +
+    esc(s.runningListen || "this Pi") + ".</p>" +
+    "<form class='grid' id='form-maint' data-sec='maint'>" +
+    field("listen", "Listen address", s.listen) +
+    field("port", "Port", s.port, "number") +
+    "<label>Password (blank leaves it)<input name='password' type='password' placeholder='" + (s.passwordSet ? "password is set" : "no password") + "'></label>" +
+    chk("clearPassword", "Clear the password", false) +
+    chk("demo", "Demo mode", !!s.demo) +
+    chk("phoneMode", "Leave messages for my phone", !!s.phoneMode) +
+    chk("chatsToSd", "Keep chats on disk", !!s.chatsToSd) +
+    saveRow + "</form>" +
+    "<div class='row'><button type='button' class='btn act' id='rdstats'>Refresh stats</button>" +
+    "<button type='button' class='btn act' id='rdclock'>Set clock from the Pi</button>" +
+    "<button type='button' class='btn act' id='rdreboot'>Reboot radio</button>" +
+    "<button type='button' class='btn act' id='forget'>Forget Bluetooth radio</button></div>" +
+    "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='New radio PIN (6 digits)'><button type='submit' class='btn act'>Change radio PIN</button></form>" +
+    "</section></div>";
+  document.querySelectorAll(".need-hint").forEach((el) => { el.hidden = true; });
+  bindSection(document.getElementById("form-source"), (v) => { savePi({ source: v.source }); });
+  bindSection(document.getElementById("form-link"), (v) => {
+    savePi({ transport: v.transport, serialDevice: v.serialDevice, radioName: v.radioName });
+  });
+  bindSection(document.getElementById("form-identity"), (v) => {
+    if (blank(v.selfName)) { noteSection("identity", "The radio needs a name", false); return false; }
+    const cur = S.radio || {};
+    if (v.selfName !== (cur.selfName || "")) send({ op: "setname", name: v.selfName });
+    const hash = document.getElementById("rdhash");
+    if (hash && !hash.disabled && Number(v.pathHash) !== Number(cur.pathHashBytes)) {
+      if (S.radio) { S.radio.pathHashBytes = Number(v.pathHash); S.radio.pathHashMode = Number(v.pathHash) - 1; S.radio.pathHashKnown = true; }
+      send({ op: "pathhash", bytes: Number(v.pathHash) });
+    }
+    send({ op: "location", share: v.share === "1", lat: Number(v.lat), lon: Number(v.lon) });
+    send({ op: "autoadd", on: v.autoadd === "1" });
+    if (S.radio) {
+      S.radio.selfName = v.selfName;
+      S.radio.locPolicy = v.share === "1" ? 1 : 0;
+      S.radio.manualAdd = v.autoadd === "1" ? 0 : 1;
+      if (v.lat !== "" && v.lon !== "") { S.radio.lat = Number(v.lat); S.radio.lon = Number(v.lon); S.radio.hasLoc = true; }
+    }
+    toast("Saving radio identity", "");
+  });
+  bindSection(document.getElementById("form-lora"), (v) => {
+    const freq = Number(v.freq), bw = Number(v.bw), sf = Number(v.sf), cr = Number(v.cr), dbm = Number(v.txPower);
+    if (!(freq > 0)) { noteSection("lora", "Frequency is required", false); return false; }
+    if (!confirm("Send these LoRa settings to the radio (" + freq + " MHz, BW " + bw + ", SF" + sf + ", CR" + cr + ", " + dbm + " dBm)?\n\nA mismatch with the rest of your area means you will stop hearing them.")) return false;
+    send({ op: "setradio", freq, bw, sf, cr });
+    send({ op: "txpower", dbm });
+    if (S.radio) { S.radio.freq = freq; S.radio.bw = bw; S.radio.sf = sf; S.radio.cr = cr; S.radio.txPower = dbm; }
+    toast("Saving LoRa settings", "");
+  });
+  bindSection(document.getElementById("form-map"), (v) => {
+    savePi({
+      area: v.area, radiusMi: Number(v.radiusMi), mapStyle: v.mapStyle, traceMin: Number(v.traceMin), tz: v.tz,
+      keywords: v.keywords, mentionNames: v.mentionNames, myNodesText: v.myNodesText, mutedChannels: v.mutedChannels,
+      showControl: v.showControl === "1", alertSound: v.alertSound === "1", alertMyNodes: v.alertMyNodes === "1",
+      alertNewNodes: v.alertNewNodes === "1", quietMin: Number(v.quietMin), silentHours: Number(v.silentHours)
+    });
+  });
+  bindSection(document.getElementById("form-scope"), (v) => { savePi({ server: v.server }); });
+  bindSection(document.getElementById("form-weather"), (v) => {
+    savePi({
+      wxOn: v.wxOn === "1", wxSource: v.wxSource, wxLocation: v.wxLocation, wxMqtt: v.wxMqtt, wxDb: v.wxDb,
+      wxCall: v.wxCall, wxTemplate: v.wxTemplate, wxUnits: v.wxUnits, wxChannel: v.wxChannel, wxEvery: Number(v.wxEvery)
+    });
+    if (S.settings) {
+      S.settings.wxOn = v.wxOn === "1";
+      S.settings.wxSource = v.wxSource;
+    }
+  });
+  bindSection(document.getElementById("form-maint"), (v) => {
     const body = {
-      op: "settings",
-      source: fd.get("source"),
-      server: fd.get("server"),
-      area: fd.get("area"),
-      radiusMi: Number(fd.get("radiusMi")),
-      transport: fd.get("transport"),
-      serialDevice: fd.get("serialDevice"),
-      radioName: fd.get("radioName"),
-      radioPin: Number(fd.get("radioPin")),
-      keywords: fd.get("keywords"),
-      mentionNames: fd.get("mentionNames"),
-      myNodesText: fd.get("myNodesText"),
-      mutedChannels: fd.get("mutedChannels"),
-      mapStyle: fd.get("mapStyle"),
-      traceMin: Number(fd.get("traceMin")),
-      tz: fd.get("tz"),
-      listen: fd.get("listen"),
-      port: Number(fd.get("port")),
-      demo: bool("demo"),
-      phoneMode: bool("phoneMode"),
-      chatsToSd: bool("chatsToSd"),
-      alertSound: bool("alertSound"),
-      alertMyNodes: bool("alertMyNodes"),
-      alertNewNodes: bool("alertNewNodes"),
-      showControl: bool("showControl"),
-      wxOn: bool("wxOn"),
-      wxSource: fd.get("wxSource"),
-      wxLocation: fd.get("wxLocation"),
-      wxMqtt: fd.get("wxMqtt"),
-      wxDb: fd.get("wxDb"),
-      wxCall: fd.get("wxCall"),
-      wxTemplate: fd.get("wxTemplate"),
-      wxUnits: fd.get("wxUnits"),
-      wxChannel: fd.get("wxChannel"),
-      wxEvery: Number(fd.get("wxEvery")),
-      quietMin: Number(fd.get("quietMin")),
-      silentHours: Number(fd.get("silentHours")),
-      clearPassword: bool("clearPassword")
+      listen: v.listen, port: Number(v.port), demo: v.demo === "1", phoneMode: v.phoneMode === "1", chatsToSd: v.chatsToSd === "1",
+      clearPassword: v.clearPassword === "1"
     };
-    const pw = fd.get("password");
-    if (pw) body.password = pw;
-    send(body);
-    if (!S.settings) S.settings = {};
-    S.settings.traceMin = body.traceMin;
-    S.settings.mapStyle = body.mapStyle;
-    toast("Saving settings", "");
+    if (v.password) body.password = v.password;
+    savePi(body);
+  });
+  const click = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  click("rdarea", () => {
+    const c = (S && S.center) || [0, 0];
+    const lat = document.querySelector("#form-identity input[name=lat]");
+    const lon = document.querySelector("#form-identity input[name=lon]");
+    if (lat) lat.value = (Math.round(c[0] * 100) / 100).toFixed(2);
+    if (lon) lon.value = (Math.round(c[1] * 100) / 100).toFixed(2);
+    const share = document.querySelector("#form-identity input[name=share]");
+    if (share) share.checked = true;
+    refreshSection(document.getElementById("form-identity"));
+  });
+  click("rdnear", () => { send({ op: "advert", flood: false }); toast("Hello sent nearby", ""); });
+  click("rdflood", () => { send({ op: "advert", flood: true }); toast("Hello sent across the mesh", ""); });
+  click("rdstats", () => { send({ op: "stats" }); toast("Asked the radio for stats", ""); });
+  click("rdclock", () => { send({ op: "clock" }); toast("Setting the radio clock", ""); });
+  click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
+  click("forget", () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); });
+  click("wxnow", () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); });
+  click("rdpub", () => send({ op: "channel", action: "public" }));
+  document.querySelectorAll("#rdpresets button").forEach((b) => b.onclick = () => {
+    const p = RADIO_PRESETS[Number(b.dataset.preset)];
+    const form = document.getElementById("form-lora");
+    if (!p || !form) return;
+    form.querySelector("[name=freq]").value = p[1];
+    form.querySelector("[name=bw]").value = p[2];
+    form.querySelector("[name=sf]").value = p[3];
+    form.querySelector("[name=cr]").value = p[4];
+    refreshSection(form);
+  });
+  const join = document.getElementById("rdjoin");
+  if (join) join.onsubmit = (ev) => {
+    ev.preventDefault();
+    const raw = String(new FormData(join).get("link") || "").trim();
+    if (!raw) return;
+    if (raw.startsWith("meshcore://")) {
+      let name = "", secret = "";
+      try {
+        const u = new URL(raw);
+        name = u.searchParams.get("name") || "";
+        secret = u.searchParams.get("secret") || "";
+      } catch (e) { toast("That link could not be read", ""); return; }
+      if (secret) send({ op: "channel", action: "private", name, secret });
+      else send({ op: "channel", action: "hashtag", name });
+    } else send({ op: "channel", action: "hashtag", name: raw });
+    join.reset();
   };
-  $("#forget").onclick = () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); };
-  const wxnow = document.getElementById("wxnow");
-  if (wxnow) wxnow.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
-  wireRadioDesk();
+  const priv = document.getElementById("rdpriv");
+  if (priv) priv.onsubmit = (ev) => {
+    ev.preventDefault();
+    send({ op: "channel", action: "private", name: new FormData(priv).get("name") });
+    priv.reset();
+  };
+  document.querySelectorAll(".rdrename").forEach((form) => form.onsubmit = (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const secret = String(fd.get("secret") || "").trim();
+    if (secret) send({ op: "channel", action: "update", idx: Number(form.dataset.idx), name: fd.get("name"), secret });
+    else send({ op: "channel", action: "rename", idx: Number(form.dataset.idx), name: fd.get("name") });
+  });
+  document.querySelectorAll("[data-act=chremove]").forEach((b) => b.onclick = () => {
+    if (!confirm("Remove " + (b.dataset.name || "this channel") + " from the radio?")) return;
+    send({ op: "channel", action: "remove", idx: Number(b.dataset.idx) });
+  });
+  const pin = document.getElementById("rdpin");
+  if (pin) pin.onsubmit = (ev) => {
+    ev.preventDefault();
+    const p = String(new FormData(pin).get("pin") || "");
+    if (!/^\d{6}$/.test(p)) { toast("The PIN must be 6 digits", ""); return; }
+    if (!confirm("Change the Bluetooth PIN stored on the radio? USB keeps working. The next Bluetooth connection needs this PIN.")) return;
+    send({ op: "pin", pin: Number(p) });
+    pin.reset();
+  };
+  applyRequirements();
 }
 
 function show(name) {
+  if (screen === "settings" && name !== "settings" && document.querySelector(".set-sec.dirty")) {
+    if (!confirm("Settings has unsaved changes. Leave without saving?")) return;
+  }
   screen = name;
   history.replaceState(null, "", "#" + name);
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.s === name));
@@ -2307,6 +2634,11 @@ function show(name) {
   }
 }
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
+window.addEventListener("beforeunload", (ev) => {
+  if (!document.querySelector(".set-sec.dirty")) return;
+  ev.preventDefault();
+  ev.returnValue = "";
+});
 
 function stopPoll() {
   if (!pollTimer) return;
