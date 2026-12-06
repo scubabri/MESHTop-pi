@@ -128,7 +128,19 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
 .map-feed.collapsed .map-feed-body { display: none; }
 .feed-toggle {
   background: transparent; border: 0; color: var(--text); padding: 6px 10px; text-align: left;
+  width: 100%;
 }
+.map-feed.collapsed .feed-toggle { width: auto; }
+.live-filter {
+  display: grid; gap: 6px; padding: 0 8px 8px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.live-filter .chips { gap: 4px; }
+.live-filter .chips button { padding: 3px 8px; font-size: 12px; }
+.live-filter label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.live-filter select { min-width: 9em; }
+.live-chans { display: grid; gap: 3px; max-height: 9em; overflow: auto; }
+.live-chans .chk { color: var(--text); font-size: 12px; }
 .leaflet-container { background: #0e1620; font: inherit; }
 .leaflet-fx-pane, canvas.map-fx, .leaflet-paths-pane { pointer-events: none; }
 .leaflet-marker-icon.node-pin { font-size: var(--pin-font, 13px); }

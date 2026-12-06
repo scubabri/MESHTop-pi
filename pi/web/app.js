@@ -26,6 +26,8 @@ let nodeClearAt = 0;
 let nodeClearWant = null; // null: follow the server. A number: the clear we asked for, until the server agrees.
 let feedOpen = false;
 try { feedOpen = localStorage.getItem("meshtop-feed-open") === "1"; } catch (e) {}
+const LIVE_NAMED = ["advert", "channel", "direct", "data", "path", "ack"];
+const LIVE_LABEL = { advert: "Advert", channel: "Channel", direct: "Direct", data: "Data", path: "Path/Trace", ack: "Ack" };
 let rawLog = [];
 let rawFrozen = null;
 let rawSeq = 0;
@@ -611,31 +613,318 @@ function wakeMap() {
   setTimeout(fix, 250);
 }
 window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
+function defaultLiveFilter() {
+  const types = {};
+  for (const k of LIVE_NAMED) types[k] = true;
+  return { types: types, extra: {}, source: "both", radius: false, channels: [], typeSnap: null };
+}
+function normChannel(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  if (s.charAt(0) === "#") {
+    const bare = s.slice(1).trim();
+    if (!bare) return "";
+    if (bare.toLowerCase() === "public") return "Public";
+    return "#" + bare;
+  }
+  if (s.toLowerCase() === "public") return "Public";
+  return s;
+}
+function loadLiveFilter() {
+  const base = defaultLiveFilter();
+  try {
+    const j = JSON.parse(localStorage.getItem("meshtop-live-filter") || "null");
+    if (!j) return base;
+    if (j.types) for (const k of LIVE_NAMED) if (j.types[k] === false) base.types[k] = false;
+    if (j.extra && typeof j.extra === "object") {
+      for (const k of Object.keys(j.extra)) if (j.extra[k] === false) base.extra[k] = false;
+    }
+    if (j.source === "radio" || j.source === "corescope") base.source = j.source;
+    base.radius = !!j.radius;
+    if (Array.isArray(j.channels)) {
+      const seen = {};
+      for (const c of j.channels) {
+        const name = normChannel(c);
+        if (!name || seen[name.toLowerCase()]) continue;
+        seen[name.toLowerCase()] = 1;
+        base.channels.push(name);
+      }
+    }
+    if (j.typeSnap && j.typeSnap.types) base.typeSnap = j.typeSnap;
+  } catch (e) {}
+  return base;
+}
+function saveLiveFilter() {
+  try { localStorage.setItem("meshtop-live-filter", JSON.stringify(liveF)); } catch (e) {}
+}
+let liveF = loadLiveFilter();
+function feedTypeKey(r) {
+  const g = String((r && r.group) || "").toUpperCase();
+  const lab = String((r && r.label) || "").toUpperCase();
+  if (g === "ADVERT" || lab === "ADVERT") return "advert";
+  if (g === "CHANNEL" || lab === "CHANNEL") return "channel";
+  if (g === "DM" || lab === "DM" || lab === "TXT_MSG") return "direct";
+  if (lab === "DATA" || lab === "GRP_DATA") return "data";
+  if (g === "TRACE" || g === "PATH" || lab === "TRACE" || lab === "PATH") return "path";
+  if (lab === "ACK") return "ack";
+  return "other:" + (lab || g || "OTHER").toLowerCase();
+}
+function feedChannelName(r) {
+  if (feedTypeKey(r) !== "channel") return "";
+  const txt = String((r && r.txt) || "");
+  const head = txt.split(": ")[0];
+  return normChannel(head);
+}
+function liveExtraKeys() {
+  const seen = {};
+  const keys = [];
+  const add = (name) => {
+    if (!name || seen[name]) return;
+    seen[name] = 1;
+    keys.push(name);
+  };
+  for (const r of (S && S.feed) || []) {
+    const k = feedTypeKey(r);
+    if (k.indexOf("other:") === 0) add(k.slice(6));
+  }
+  for (const name of Object.keys(liveF.extra || {})) add(name);
+  keys.sort();
+  return keys;
+}
+function liveTypeOn(key) {
+  if (key.indexOf("other:") === 0) {
+    const name = key.slice(6);
+    if (liveF.extra[name] === false) return false;
+    if (liveF.extra[name] === true) return true;
+    // A type that shows up during a channel preset stays off until it is turned on.
+    if (liveF.channels.length && liveAutoNarrow()) return false;
+    return true;
+  }
+  return liveF.types[key] !== false;
+}
+function liveChannelNames() {
+  const set = new Map();
+  const add = (n) => {
+    const name = normChannel(n);
+    if (!name) return;
+    const k = name.toLowerCase();
+    if (!set.has(k)) set.set(k, name);
+  };
+  add("Public");
+  for (const c of (S && S.radio && S.radio.channels) || []) add(c && c.name);
+  for (const c of (S && S.channels) || []) add(c && c.name);
+  for (const r of (S && S.feed) || []) add(feedChannelName(r));
+  for (const c of liveF.channels) add(c);
+  const names = Array.from(set.values());
+  names.sort((a, b) => {
+    if (a === "Public") return -1;
+    if (b === "Public") return 1;
+    return a.localeCompare(b);
+  });
+  return names;
+}
+function selectedChannels() {
+  const want = {};
+  for (const c of liveF.channels) want[c.toLowerCase()] = 1;
+  return liveChannelNames().filter((n) => want[n.toLowerCase()]);
+}
+function liveAutoNarrow() {
+  if (liveF.types.channel === false) return false;
+  for (const k of LIVE_NAMED) if (k !== "channel" && liveF.types[k] !== false) return false;
+  for (const k of Object.keys(liveF.extra)) if (liveF.extra[k] !== false) return false;
+  return true;
+}
+function liveSummary() {
+  const parts = ["Live"];
+  const chans = selectedChannels();
+  if (chans.length && liveAutoNarrow()) parts.push(chans.join(", "));
+  else {
+    let on = 0;
+    let total = LIVE_NAMED.length + liveExtraKeys().length;
+    for (const k of LIVE_NAMED) if (liveF.types[k] !== false) on++;
+    for (const name of liveExtraKeys()) if (liveF.extra[name] !== false) on++;
+    if (on < total) parts.push(on + (on === 1 ? " type" : " types"));
+    if (chans.length) parts.push(chans.join(", "));
+  }
+  if (liveF.source === "radio") parts.push("radio");
+  else if (liveF.source === "corescope") parts.push("scope");
+  if (liveF.radius) parts.push("radius");
+  return parts.join(" · ");
+}
+function liveSourceOk(r) {
+  const src = liveF.source || "both";
+  if (src === "both") return true;
+  if (src === "radio") return radioRoute(r);
+  if (src === "corescope") return !!(r && r.src === "corescope");
+  return true;
+}
+function liveTouchesRadius(r) {
+  const pts = [];
+  for (const p of (r && r.pts) || []) if (Array.isArray(p)) pts.push(p);
+  for (const lg of (r && r.legs) || []) {
+    if (lg && Number.isFinite(Number(lg.lat)) && Number.isFinite(Number(lg.lon))) pts.push([Number(lg.lat), Number(lg.lon)]);
+  }
+  return packetTouchesRadius(pts, S && S.center, S && S.radiusMi);
+}
+function liveRowOk(r) {
+  if (!liveTypeOn(feedTypeKey(r))) return false;
+  if (!liveSourceOk(r)) return false;
+  if (liveF.radius && !liveTouchesRadius(r)) return false;
+  if (liveF.channels.length && feedTypeKey(r) === "channel") {
+    const ch = feedChannelName(r);
+    return !!ch && liveF.channels.some((c) => c.toLowerCase() === ch.toLowerCase());
+  }
+  return true;
+}
+function setLiveChannel(name, on) {
+  name = normChannel(name);
+  if (!name) return;
+  const had = liveF.channels.length > 0;
+  if (on) {
+    if (!had) {
+      liveF.typeSnap = { types: Object.assign({}, liveF.types), extra: Object.assign({}, liveF.extra) };
+      for (const k of LIVE_NAMED) liveF.types[k] = k === "channel";
+      for (const name of liveExtraKeys()) liveF.extra[name] = false;
+    }
+    if (!liveF.channels.some((c) => c.toLowerCase() === name.toLowerCase())) liveF.channels.push(name);
+  } else {
+    liveF.channels = liveF.channels.filter((c) => c.toLowerCase() !== name.toLowerCase());
+    if (!liveF.channels.length && liveF.typeSnap && liveAutoNarrow()) {
+      liveF.types = Object.assign({}, liveF.typeSnap.types);
+      liveF.extra = Object.assign({}, liveF.typeSnap.extra);
+      liveF.typeSnap = null;
+    }
+  }
+  saveLiveFilter();
+}
+function setLiveType(key, on) {
+  if (key.indexOf("other:") === 0) liveF.extra[key.slice(6)] = on;
+  else if (LIVE_NAMED.indexOf(key) >= 0) liveF.types[key] = on;
+  saveLiveFilter();
+}
+function paintLiveTypes() {
+  const box = document.getElementById("livetypes");
+  if (!box) return;
+  const items = LIVE_NAMED.map((k) => [k, LIVE_LABEL[k]]).concat(liveExtraKeys().map((n) => ["other:" + n, n.toUpperCase()]));
+  const keep = {};
+  for (const [key, label] of items) {
+    keep[key] = 1;
+    let b = null;
+    for (const el of box.querySelectorAll("button")) if (el.dataset.lt === key) b = el;
+    if (!b) {
+      b = document.createElement("button");
+      b.type = "button";
+      b.dataset.lt = key;
+      b.textContent = label;
+      box.appendChild(b);
+    }
+    b.classList.toggle("on", liveTypeOn(key));
+  }
+  if (!feedOpen) {
+    for (const el of Array.from(box.querySelectorAll("button"))) {
+      if (!keep[el.dataset.lt]) el.remove();
+    }
+  }
+}
+function paintLiveChannels() {
+  const box = document.getElementById("livechans");
+  if (!box) return;
+  const names = liveChannelNames();
+  const want = {};
+  for (const c of liveF.channels) want[c.toLowerCase()] = 1;
+  for (const name of names) {
+    let row = null;
+    for (const el of box.children) if ((el.dataset.ch || "").toLowerCase() === name.toLowerCase()) row = el;
+    if (!row) {
+      row = document.createElement("label");
+      row.className = "chk";
+      row.dataset.ch = name;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      const span = document.createElement("span");
+      span.textContent = name;
+      row.appendChild(input);
+      row.appendChild(span);
+      box.appendChild(row);
+    }
+    const input = row.querySelector("input");
+    if (input && document.activeElement !== input) input.checked = !!want[name.toLowerCase()];
+  }
+}
+function paintLiveRows() {
+  const list = document.getElementById("liverows");
+  if (!list) return;
+  const matched = ((S && S.feed) || []).filter(liveRowOk).slice(0, 6);
+  const empty = (S.feed || []).length ? "Nothing matches this filter." : "Waiting for packets…";
+  list.innerHTML = matched.map(feedRow).join("") || "<div class='small'>" + empty + "</div>";
+}
+function wireLiveFilter() {
+  const root = document.getElementById("livefilter");
+  if (!root || root.dataset.wired) return;
+  root.dataset.wired = "1";
+  const types = document.getElementById("livetypes");
+  if (types) types.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button");
+    if (!b || !b.dataset.lt) return;
+    setLiveType(b.dataset.lt, !liveTypeOn(b.dataset.lt));
+    refreshMapLive();
+  });
+  const src = document.getElementById("livesrc");
+  if (src) src.addEventListener("change", () => {
+    liveF.source = src.value === "radio" || src.value === "corescope" ? src.value : "both";
+    saveLiveFilter();
+    refreshMapLive();
+  });
+  const rad = document.getElementById("liveradius");
+  if (rad) rad.addEventListener("change", () => {
+    liveF.radius = !!rad.checked;
+    saveLiveFilter();
+    refreshMapLive();
+  });
+  const chans = document.getElementById("livechans");
+  if (chans) chans.addEventListener("change", (ev) => {
+    const row = ev.target.closest("[data-ch]");
+    if (!row) return;
+    setLiveChannel(row.dataset.ch, !!ev.target.checked);
+    refreshMapLive();
+  });
+}
 function refreshMapLive() {
   if (!S || !mapReady || screen !== "map") return;
   drawNodes();
   drawStreaks();
   const feed = document.getElementById("mapfeed");
   if (feed) {
-    const rows = (S.feed || []).slice(0, 6).map(feedRow).join("") || "<div class='small'>Waiting for packets…</div>";
     feed.classList.toggle("collapsed", !feedOpen);
     const wrap = document.getElementById("mapwrap");
     if (wrap) wrap.classList.toggle("feed-open", feedOpen);
-    // Keep the Live button. Replacing it on a packet tick ate the click.
+    // Keep the Live button and the filter controls. Replacing them on a packet tick ate the click.
     let body = feed.querySelector(".map-feed-body");
     let toggle = document.getElementById("feedtoggle");
-    if (!body || !toggle) {
-      feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'>" + (feedOpen ? "Live ▾" : "Live ▸") + "</button><div class='map-feed-body'>" + rows + "</div>";
+    if (!body || !toggle || !document.getElementById("livefilter")) {
+      feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'></button><div class='map-feed-body'>" +
+        "<div class='live-filter' id='livefilter'>" +
+        "<div class='chips' id='livetypes'></div>" +
+        "<label>Source<select id='livesrc'><option value='both'>Both</option><option value='radio'>Radio-heard</option><option value='corescope'>CoreScope</option></select></label>" +
+        "<label class='chk'><input id='liveradius' type='checkbox'> In radius</label>" +
+        "<div class='live-chans'><div class='small'>Channels — tick one or more to show only those</div><div id='livechans'></div></div>" +
+        "</div><div id='liverows'></div></div>";
       toggle = document.getElementById("feedtoggle");
       if (toggle) toggle.onclick = () => {
         feedOpen = !feedOpen;
         try { localStorage.setItem("meshtop-feed-open", feedOpen ? "1" : "0"); } catch (e) {}
         refreshMapLive();
       };
-    } else {
-      body.innerHTML = rows;
-      toggle.textContent = feedOpen ? "Live ▾" : "Live ▸";
+      wireLiveFilter();
     }
+    if (toggle) toggle.textContent = liveSummary() + (feedOpen ? " ▾" : " ▸");
+    const src = document.getElementById("livesrc");
+    if (src && document.activeElement !== src && !selectOpen) src.value = liveF.source || "both";
+    const rad = document.getElementById("liveradius");
+    if (rad && document.activeElement !== rad) rad.checked = !!liveF.radius;
+    paintLiveTypes();
+    paintLiveChannels();
+    paintLiveRows();
   }
   const stat = document.getElementById("mapstat");
   if (stat) {
