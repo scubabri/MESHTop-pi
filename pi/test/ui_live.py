@@ -588,6 +588,34 @@ def main():
         })()""")
         check(ph and ph["disabled"] is True and "1.14" in (ph.get("note") or ""),
               f"path hash size stays off until the radio reports firmware 1.14 ({ph})")
+        held = cdp.ev("""(() => {
+          var sel = document.querySelector('select[name=source]');
+          var btn = document.querySelector('#forget');
+          if (!sel || !btn || !S || !S.radio) return {ok: false};
+          sel.focus();
+          sel.dataset.keep = 'stay';
+          var name = S.radio.selfName;
+          S.radio.selfName = String(name || '') + ' x';
+          requestPaint();
+          var focusHeld = document.activeElement === sel && document.body.contains(sel) && sel.dataset.keep === 'stay';
+          S.radio.selfName = name;
+          btn.dataset.keep = 'btn';
+          var saved = {known: S.radio.pathHashKnown, bytes: S.radio.pathHashBytes, fw: S.radio.fwCode};
+          S.radio.pathHashKnown = true;
+          S.radio.pathHashBytes = 2;
+          S.radio.fwCode = 10;
+          btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+          requestPaint();
+          var downHeld = document.body.contains(btn) && btn.dataset.keep === 'btn';
+          btn.dispatchEvent(new PointerEvent('pointerup', {bubbles: true}));
+          S.radio.pathHashKnown = saved.known;
+          S.radio.pathHashBytes = saved.bytes;
+          S.radio.fwCode = saved.fw;
+          pointerDown = false;
+          return {ok: true, focusHeld: focusHeld, downHeld: downHeld};
+        })()""")
+        check(held and held.get("focusHeld") is True and held.get("downHeld") is True,
+              f"a data tick does not replace a focused control or a button being pressed ({held})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
     finally:
         server.terminate()

@@ -121,8 +121,14 @@ function apply(msg) {
       if (S.settings && S.settings.alertSound) beep();
     }
   }
-  render();
-  refreshMapLive();
+  // Markers keep up with the stream. The feed button and the other screens do not
+  // rebuild on this tick; requestPaint coalesces those.
+  if (screen === "map" && mapReady) {
+    drawNodes();
+    drawStreaks();
+    paintMapStat();
+  }
+  requestPaint();
 }
 function showServerToasts() {
   const list = (S && S.toasts) || [];
@@ -160,13 +166,100 @@ function paintChrome() {
   ppm.dataset.now = String(S.now || 0);
   noteClock(S.clock);
 }
-function viewBusy() {
+// A state frame used to rebuild the open page on every packet. That replaced a
+// <select> or a button between mousedown and click. Data ticks go through
+// requestPaint: they wait out a press, a focused field, and a one-second gap,
+// and they skip the paint when this screen's data is unchanged.
+let pointerDown = false;
+let renderDue = false;
+let renderTimer = 0;
+let lastPaintAt = 0;
+let lastPaintSig = "";
+function uiHeld() {
+  if (pointerDown) return true;
   const a = document.activeElement;
-  const view = document.getElementById("view");
-  if (!a || !view || !view.contains(a)) return false;
-  const t = a.tagName;
-  return t === "INPUT" || t === "TEXTAREA" || t === "SELECT";
+  if (!a || a === document.body || a === document.documentElement) return false;
+  const tag = a.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!a.isContentEditable;
 }
+document.addEventListener("pointerdown", () => { pointerDown = true; }, true);
+document.addEventListener("pointerup", () => {
+  if (!pointerDown) return;
+  pointerDown = false;
+  setTimeout(flushRender, 0);
+}, true);
+document.addEventListener("pointercancel", () => {
+  pointerDown = false;
+  setTimeout(flushRender, 0);
+}, true);
+document.addEventListener("focusout", () => { setTimeout(flushRender, 0); }, true);
+function viewSig() {
+  if (!S) return "";
+  const r = S.radio || {};
+  if (screen === "settings") {
+    const s = S.settings || {};
+    const ch = (r.channels || []).map((c) => c.idx + ":" + c.name).join(",");
+    return ["settings", s.source, s.server, s.area, s.radiusMi, s.transport, s.serialDevice, s.demo ? 1 : 0,
+      s.phoneMode ? 1 : 0, s.mapStyle, s.traceMin, r.state, r.fw, r.fwCode, r.pathHashKnown ? 1 : 0, r.pathHashBytes,
+      r.selfName, r.manualAdd, r.locPolicy, r.freq, r.sf, r.txPower, ch, (r.contacts || []).length].join("|");
+  }
+  if (screen === "packets") {
+    const last = rawLog.length ? rawLog[rawLog.length - 1].seq : 0;
+    return ["packets", rawLog.length, last, rawSrc, rawType, rawInRadius ? 1 : 0, rawPaused ? 1 : 0, rawOpen].join("|");
+  }
+  if (screen === "feed") {
+    const f = S.feed || [];
+    return ["feed", f.length, f[0] ? f[0].ts : 0, (S.groups || []).join("")].join("|");
+  }
+  if (screen === "chatter") {
+    const key = (openChan || "").replace(/^#/, "").toLowerCase();
+    const hist = (S.histories && (S.histories[key] || S.histories[openChan])) || [];
+    const last = hist.length ? hist[hist.length - 1] : null;
+    return ["chatter", openChan, chatterScope(), (S.channels || []).map((c) => c.name + ":" + c.last).join(","),
+      hist.length, last ? String(last.ts) + (last.text || "") : ""].join("|");
+  }
+  if (screen === "nodes") {
+    return ["nodes", (S.myNodes || []).map((n) => n.key + ":" + n.status + ":" + n.last).join(",")].join("|");
+  }
+  if (screen === "mesh") {
+    const conv = ((r.convs) || []).find((c) => c.id === openConv);
+    const nmsg = conv && conv.msgs ? conv.msgs.length : 0;
+    return ["mesh", meshTab, openConv, r.state, nmsg, (r.contacts || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
+  }
+  if (screen === "status") {
+    const w = S.weather || {};
+    return ["status", S.conn, S.ppm, S.v, w.temp || "", w.status || ""].join("|");
+  }
+  if (screen === "map") {
+    const f = S.feed || [];
+    return ["map", feedOpen ? 1 : 0, f.length, f[0] ? f[0].ts : 0].join("|");
+  }
+  return screen;
+}
+function flushRender() {
+  if (!renderDue || uiHeld()) return;
+  lastPaintAt = 0;
+  requestPaint();
+}
+function requestPaint() {
+  if (!S) return;
+  if (uiHeld()) { renderDue = true; return; }
+  const now = Date.now();
+  if (lastPaintAt && now - lastPaintAt < 1000) {
+    renderDue = true;
+    if (!renderTimer) {
+      renderTimer = setTimeout(() => {
+        renderTimer = 0;
+        requestPaint();
+      }, Math.max(40, 1000 - (now - lastPaintAt)));
+    }
+    return;
+  }
+  const sig = viewSig();
+  if (sig === lastPaintSig) { renderDue = false; return; }
+  render();
+}
+window.requestPaint = requestPaint;
 // The header clock follows the Pi's configured time zone (the server stamps HH:MM:SS).
 // Tick it here so it moves every second even when no new packets arrive, and across tab switches.
 let clockAnchor = null;
@@ -226,7 +319,7 @@ function mergePackets(list) {
   }
   trimRawLog();
   if (!added || rawPaused) return;
-  if (screen === "packets") renderPackets();
+  if (screen === "packets") requestPaint();
 }
 function trimRawLog() {
   const radio = [];
@@ -327,31 +420,14 @@ function render() {
   else if (screen === "feed") renderFeed();
   else if (screen === "packets") {
     if (!rawPaused) renderPackets();
-  }
-  else if (screen === "chatter") {
-    if (viewBusy()) return;
-    renderChatter();
-  } else if (screen === "nodes") {
-    if (viewBusy()) return;
-    renderNodes();
-  } else if (screen === "mesh") {
-    if (viewBusy()) {
-      const box = document.getElementById("msgs");
-      if (box && meshTab === "chats") {
-        const hold = box.scrollTop;
-        const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-        const conv = ((S.radio && S.radio.convs) || []).find((c) => c.id === openConv);
-        box.innerHTML = ((conv && conv.msgs) || []).map((m) => "<div class='bubble" + (m.mine ? " mine" : "") + "'><div class='tx'><b>" + esc(m.who) +
-          "</b><div>" + esc(m.text) + "</div><div class='small'>" + ago(m.ts) + (m.mine ? " · " + ["", "sending", "sent", "delivered", "failed"][m.status] || "" : "") +
-          (m.snr != null ? " · " + Number(m.snr).toFixed(1) + " dB" : "") + (m.heard ? " · heard by " + m.heard : "") + "</div></div></div>").join("") ||
-          "<div class='muted'>Pick a chat.</div>";
-        box.scrollTop = atEnd ? box.scrollHeight : hold;
-      }
-      return;
-    }
-    renderMesh();
-  } else if (screen === "status") renderStatus();
+  } else if (screen === "chatter") renderChatter();
+  else if (screen === "nodes") renderNodes();
+  else if (screen === "mesh") renderMesh();
+  else if (screen === "status") renderStatus();
   else if (screen === "settings") renderSettings();
+  lastPaintAt = Date.now();
+  lastPaintSig = viewSig();
+  renderDue = false;
 }
 
 function ensureMap() {
@@ -438,7 +514,7 @@ function wakeMap() {
 }
 window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
 function refreshMapLive() {
-  if (!S || !mapReady) return;
+  if (!S || !mapReady || screen !== "map") return;
   drawNodes();
   drawStreaks();
   const feed = document.getElementById("mapfeed");
@@ -447,13 +523,21 @@ function refreshMapLive() {
     feed.classList.toggle("collapsed", !feedOpen);
     const wrap = document.getElementById("mapwrap");
     if (wrap) wrap.classList.toggle("feed-open", feedOpen);
-    feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'>" + (feedOpen ? "Live ▾" : "Live ▸") + "</button><div class='map-feed-body'>" + rows + "</div>";
-    const toggle = document.getElementById("feedtoggle");
-    if (toggle) toggle.onclick = () => {
-      feedOpen = !feedOpen;
-      try { localStorage.setItem("meshtop-feed-open", feedOpen ? "1" : "0"); } catch (e) {}
-      refreshMapLive();
-    };
+    // Keep the Live button. Replacing it on a packet tick ate the click.
+    let body = feed.querySelector(".map-feed-body");
+    let toggle = document.getElementById("feedtoggle");
+    if (!body || !toggle) {
+      feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'>" + (feedOpen ? "Live ▾" : "Live ▸") + "</button><div class='map-feed-body'>" + rows + "</div>";
+      toggle = document.getElementById("feedtoggle");
+      if (toggle) toggle.onclick = () => {
+        feedOpen = !feedOpen;
+        try { localStorage.setItem("meshtop-feed-open", feedOpen ? "1" : "0"); } catch (e) {}
+        refreshMapLive();
+      };
+    } else {
+      body.innerHTML = rows;
+      toggle.textContent = feedOpen ? "Live ▾" : "Live ▸";
+    }
   }
   const stat = document.getElementById("mapstat");
   if (stat) {
@@ -1889,6 +1973,11 @@ function wireRadioDesk() {
   const hash = document.getElementById("rdhash");
   if (hash && !hash.disabled) hash.onchange = () => {
     const bytes = Number(hash.value);
+    if (S && S.radio) {
+      S.radio.pathHashBytes = bytes;
+      S.radio.pathHashMode = bytes - 1;
+      S.radio.pathHashKnown = true;
+    }
     hash.blur();
     send({ op: "pathhash", bytes: bytes });
     toast("Saving path hash size", "The radio is read back to confirm.");
@@ -2084,7 +2173,6 @@ function field(name, label, value, type) {
 }
 function renderSettings() {
   const s = S.settings || {};
-  if (document.activeElement && $("#view").contains(document.activeElement) && document.activeElement.form) return;
   $("#view").innerHTML = "<div class='pad'><h2>Settings</h2><form id='cfg' class='grid form pad'>" +
     "<label>Live data<select name='source'>" +
     ["both", "corescope", "radio"].map((m) => "<option value='" + m + "'" + (s.source === m ? " selected" : "") + ">" +
