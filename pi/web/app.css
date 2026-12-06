@@ -13,7 +13,7 @@
   font-family: "Noto Sans", "DejaVu Sans", "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); color-scheme: dark; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 .app { display: grid; grid-template-columns: 168px 1fr; grid-template-rows: 56px 1fr; height: 100%; }
@@ -148,9 +148,36 @@ main .tabs + .split { height: calc(100vh - 108px); }
 }
 .bubble.mine .tx { background: #3a2c12; }
 .composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
-.composer input, .composer textarea, form input, form select, form textarea {
-  width: 100%; background: #0e1620; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+/* Same dark field as the map filter. A select outside a form (path hash, chatter, repeaters) was the browser's white control. */
+select,
+textarea,
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]) {
+  background: #0c1218;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  max-width: 100%;
 }
+select {
+  width: max-content;
+  min-width: 11em;
+}
+select:disabled { opacity: 0.72; }
+select option, select optgroup { background: #0c1218; color: var(--text); }
+form.grid select,
+form.grid textarea,
+form.grid input:not([type="checkbox"]):not([type="radio"]),
+.composer input,
+.composer textarea,
+form.row input,
+form.row select,
+form.row textarea,
+.login input,
+.login select {
+  width: 100%;
+}
+#pathhash select { min-width: 16em; }
 .tabs { display: flex; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .tabs button { background: #1b2633; border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; color: var(--muted); }
 .tabs button.on { color: var(--amber); border-color: var(--amber); }
