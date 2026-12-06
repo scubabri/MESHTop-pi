@@ -268,7 +268,7 @@ function viewSig() {
   }
   if (screen === "packets") {
     const last = rawLog.length ? rawLog[rawLog.length - 1].seq : 0;
-    return ["packets", rawLog.length, last, rawSrc, rawType, rawInRadius ? 1 : 0, rawPaused ? 1 : 0, rawOpen].join("|");
+    return ["packets", rawLog.length, last, rawSrc, rawType, rawInRadius ? 1 : 0, rawPaused ? 1 : 0, rawOpen, rawQuery].join("|");
   }
   if (screen === "feed") {
     const f = S.feed || [];
@@ -409,6 +409,8 @@ function packetRows() {
   return rawPaused && rawFrozen ? rawFrozen : rawLog;
 }
 let rawInRadius = false;
+let rawQuery = "";
+let rawQueryTimer = 0;
 // Same center and radius the map uses for Inside radius. A packet stays when
 // any located hop is inside, including a path that started outside.
 function packetTouchesRadius(path, center, radiusMi) {
@@ -422,6 +424,12 @@ function packetInRadius(r) {
   if (!rawInRadius) return true;
   return packetTouchesRadius(r && r.path, S && S.center, S && S.radiusMi);
 }
+function packetQueryHit(r) {
+  const q = (rawQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  const hay = [r && r.from, r && r.to, r && r.hops, r && r.detail, r && r.hex, r && r.type, r && r.src].join("\n").toLowerCase();
+  return hay.indexOf(q) >= 0;
+}
 function renderPackets() {
   const srcs = ["all", "radio", "corescope", "demo"];
   const types = ["all"];
@@ -433,7 +441,7 @@ function renderPackets() {
     "<button data-radius='1' class='" + (rawInRadius ? "on" : "") + "'>In Radius</button>" +
     types.map((t) => "<button data-ty='" + t + "' class='" + (rawType === t ? "on" : "") + "'>" + (t === "all" ? "All types" : t) + "</button>").join("");
   const follow = listFollow("rawlist", sortPref("packets") === "asc", "packets");
-  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType) && packetInRadius(r));
+  const matched = viewRows.filter((r) => (rawSrc === "all" || r.src === rawSrc) && (rawType === "all" || r.type === rawType) && packetInRadius(r) && packetQueryHit(r));
   const seen = Number(S && S.linesSeen) || 0;
   const radioHeard = Number(S && S.pktFromRadio) || 0;
   const coreHeard = Number(S && S.pktFromCore) || 0;
@@ -448,9 +456,12 @@ function renderPackets() {
   const empty = rows ? "" : (viewRows.length
     ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
     : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");
+  const qnote = (rawQuery || "").trim() ? (matched.length + (matched.length === 1 ? " match" : " matches") + " · ") : "";
   const countLabel = rawPaused
-    ? (matched.length + " shown · " + viewRows.length + " paused · " + rawLog.length + " buffered")
-    : ((rawInRadius ? matched.length + " in radius · " : "") + rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
+    ? (qnote + matched.length + " shown · " + viewRows.length + " paused · " + rawLog.length + " buffered")
+    : (qnote + (rawInRadius ? matched.length + " in radius · " : "") + rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
+  const searchBox = "<label class='raw-search'>Search<input id='rawq' type='search' value='" + esc(rawQuery) + "' placeholder='Name, key, hop, channel, text, type' autocomplete='off'>" +
+    "<button type='button' class='raw-x' id='rawx' title='Clear search'" + ((rawQuery || "").trim() ? "" : " hidden") + ">×</button></label>";
   const list = document.getElementById("rawlist");
   const countEl = document.getElementById("rawcount");
   if (list && countEl && document.getElementById("rawchips") && document.getElementById("rawpause")) {
@@ -464,7 +475,10 @@ function renderPackets() {
       if (b.dataset.radius) b.classList.toggle("on", rawInRadius);
     });
     const reset = document.getElementById("rawreset");
-    if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; renderPackets(); };
+    if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; rawQuery = ""; renderPackets(); };
+    const x = document.getElementById("rawx");
+    if (x) x.hidden = !(rawQuery || "").trim();
+    wirePacketSearch();
     document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
       const seq = Number(row.dataset.seq);
       rawOpen = rawOpen === seq ? 0 : seq;
@@ -473,13 +487,14 @@ function renderPackets() {
     follow();
     return;
   }
-  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
+  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
-    sortButton("packets") + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
+    sortButton("packets") + searchBox + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
     "<div class='list' id='rawlist'>" + (rows || empty) + "</div>";
   follow();
   wireSort("packets", renderPackets);
+  wirePacketSearch();
   document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
     if (b.dataset.src) rawSrc = b.dataset.src;
     if (b.dataset.ty) rawType = b.dataset.ty;
@@ -502,7 +517,40 @@ function renderPackets() {
     renderPackets();
   };
   const reset = document.getElementById("rawreset");
-  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; renderPackets(); };
+  if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; rawQuery = ""; renderPackets(); };
+  wirePacketSearch();
+}
+function wirePacketSearch() {
+  const input = document.getElementById("rawq");
+  const clear = document.getElementById("rawx");
+  if (input && !input.dataset.wired) {
+    input.dataset.wired = "1";
+    input.oninput = () => {
+      clearTimeout(rawQueryTimer);
+      rawQueryTimer = setTimeout(() => {
+        rawQuery = input.value;
+        renderPackets();
+      }, 200);
+    };
+    input.onkeydown = (ev) => {
+      if (ev.key !== "Escape") return;
+      rawQuery = "";
+      input.value = "";
+      clearTimeout(rawQueryTimer);
+      renderPackets();
+    };
+  }
+  if (clear && !clear.dataset.wired) {
+    clear.dataset.wired = "1";
+    clear.onclick = () => {
+      rawQuery = "";
+      clearTimeout(rawQueryTimer);
+      const box = document.getElementById("rawq");
+      if (box) box.value = "";
+      renderPackets();
+      if (box) box.focus();
+    };
+  }
   document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
     const seq = Number(row.dataset.seq);
     rawOpen = rawOpen === seq ? 0 : seq;

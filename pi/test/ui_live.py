@@ -551,6 +551,24 @@ def main():
         held2 = cdp.ev("document.querySelectorAll('.raw-row').length")
         check(held2 == held and held > 0, f"pause keeps the rows on screen ({held} -> {held2})")
         cdp.ev("document.querySelector('#rawpause').click()")
+        cdp.ev("""(() => {
+          var q = document.getElementById('rawq');
+          q.focus();
+          q.value = 'zzzz-no-such-packet';
+          q.dispatchEvent(new Event('input', {bubbles:true}));
+          return true;
+        })()""")
+        time.sleep(0.35)
+        search = cdp.ev("""(() => {
+          var q = document.getElementById('rawq');
+          var count = (document.getElementById('rawcount') || {}).textContent || '';
+          var rows = document.querySelectorAll('.raw-row').length;
+          var note = (document.querySelector('#view .muted') || {}).textContent || '';
+          q.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+          return {focused: document.activeElement === q, count: count, rows: rows, note: note.indexOf('120 radio') >= 0, cleared: q.value === '' && rawQuery === ''};
+        })()""")
+        check(search and search["rows"] == 0 and "0 matches" in search["count"] and search["note"] and search["cleared"] and search["focused"],
+              f"packet search filters this list and escape clears it ({search})")
         cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
         check(cdp.ev("document.querySelector('#feedlist .sort-toggle, .sort-toggle[data-sort=feed]').textContent") == "Newest first", "feed starts newest first")
         cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")
