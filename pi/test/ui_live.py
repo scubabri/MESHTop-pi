@@ -629,14 +629,41 @@ def main():
         held = cdp.ev("""(() => {
           var sel = document.querySelector('select[name=source]');
           var btn = document.querySelector('#forget');
-          if (!sel || !btn || !S || !S.radio) return {ok: false};
-          sel.focus();
-          sel.dataset.keep = 'stay';
-          var name = S.radio.selfName;
-          S.radio.selfName = String(name || '') + ' x';
+          var nameBox = document.querySelector('#form-identity input[name=selfName]');
+          var check = document.querySelector('#form-identity input[name=autoadd]');
+          if (!sel || !btn || !nameBox || !check || !S || !S.radio) return {ok: false};
+          pointerDown = false;
+          selectOpen = false;
+          lastTypeAt = 0;
+          if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+          check.focus();
+          var checkHolds = uiHeld();
+          sel.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+          sel.dispatchEvent(new PointerEvent('pointerup', {bubbles: true}));
+          var openHolds = selectOpen === true && uiHeld() === true;
+          sel.dispatchEvent(new Event('change', {bubbles: true}));
+          var closedHolds = selectOpen === false && uiHeld() === false;
+          nameBox.focus();
+          nameBox.value = 'KeepMe';
+          nameBox.setSelectionRange(2, 4);
+          nameBox.dispatchEvent(new Event('input', {bubbles: true}));
+          var typingHolds = uiHeld();
+          lastTypeAt = Date.now() - 4000;
+          document.querySelectorAll('.set-sec.dirty').forEach(function (n) { n.classList.remove('dirty'); });
+          var fw = S.radio.fw;
+          S.radio.fw = String(fw || '') + 'z';
+          lastPaintAt = 0;
           requestPaint();
-          var focusHeld = document.activeElement === sel && document.body.contains(sel) && sel.dataset.keep === 'stay';
-          S.radio.selfName = name;
+          var box = document.querySelector('#form-identity input[name=selfName]');
+          var kept = !!(box && document.activeElement === box && box.value === 'KeepMe' && box.selectionStart === 2 && box.selectionEnd === 4);
+          S.radio.fw = fw;
+          nameBox = document.querySelector('#form-identity input[name=selfName]');
+          if (nameBox) {
+            nameBox.value = S.radio.selfName || '';
+            nameBox.dispatchEvent(new Event('input', {bubbles: true}));
+          }
+          document.querySelectorAll('.set-sec.dirty').forEach(function (n) { n.classList.remove('dirty'); });
+          btn = document.querySelector('#forget');
           btn.dataset.keep = 'btn';
           var saved = {known: S.radio.pathHashKnown, bytes: S.radio.pathHashBytes, fw: S.radio.fwCode};
           S.radio.pathHashKnown = true;
@@ -650,10 +677,46 @@ def main():
           S.radio.pathHashBytes = saved.bytes;
           S.radio.fwCode = saved.fw;
           pointerDown = false;
-          return {ok: true, focusHeld: focusHeld, downHeld: downHeld};
+          selectOpen = false;
+          holdSince = Date.now() - 6000;
+          renderDue = true;
+          var valveOff = holdTooLong() === false;
+          show('packets');
+          holdSince = Date.now() - 6000;
+          renderDue = true;
+          var valveOn = holdTooLong() === true;
+          holdSince = 0;
+          renderDue = false;
+          var pause = document.getElementById('rawpause');
+          if (pause) pause.focus();
+          lastTypeAt = 0;
+          rawLog.push({seq: 999001, ts: S.now || 1, type: 'test', from: 'HoldCheck', to: 'all', src: 'radio', hops: 'aa', detail: 'ping', hex: ''});
+          lastPaintAt = 0;
+          requestPaint();
+          var streamed = (document.getElementById('rawlist') || {}).textContent.indexOf('HoldCheck') >= 0 && renderDue === false;
+          var search = document.createElement('input');
+          search.id = 'rawq';
+          search.type = 'search';
+          search.value = 'stay';
+          var row = pause && pause.parentNode;
+          if (row) row.appendChild(search);
+          search.focus();
+          search.setSelectionRange(1, 1);
+          lastTypeAt = Date.now() - 4000;
+          rawLog.push({seq: 999002, ts: S.now || 1, type: 'test', from: 'StillLive', to: 'all', src: 'radio', hops: 'bb', detail: 'pong', hex: ''});
+          lastPaintAt = 0;
+          requestPaint();
+          var box2 = document.getElementById('rawq');
+          var searchKept = !!(box2 && box2.value === 'stay' && document.activeElement === box2 && box2.selectionStart === 1);
+          var still = (document.getElementById('rawlist') || {}).textContent.indexOf('StillLive') >= 0;
+          show('settings');
+          return {ok: true, checkHolds: checkHolds, openHolds: openHolds, closedHolds: closedHolds, typingHolds: typingHolds, kept: kept, downHeld: downHeld, streamed: streamed, searchKept: searchKept, still: still, valveOn: valveOn, valveOff: valveOff};
         })()""")
-        check(held and held.get("focusHeld") is True and held.get("downHeld") is True,
-              f"a data tick does not replace a focused control or a button being pressed ({held})")
+        check(held and held.get("checkHolds") is False and held.get("openHolds") is True and held.get("closedHolds") is True
+              and held.get("typingHolds") is True and held.get("kept") is True and held.get("downHeld") is True
+              and held.get("streamed") is True and held.get("searchKept") is True and held.get("still") is True
+              and held.get("valveOn") is True and held.get("valveOff") is True,
+              f"packets keep streaming unless the pointer is down, a select is open, or text was just typed ({held})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
     finally:
         server.terminate()

@@ -172,22 +172,63 @@ function paintChrome() {
   paintNeedDot();
 }
 // A state frame used to rebuild the open page on every packet. That replaced a
-// <select> or a button between mousedown and click. Data ticks go through
-// requestPaint: they wait out a press, a focused field, and a one-second gap,
-// and they skip the paint when this screen's data is unchanged.
-let pointerDown = false;
-let renderDue = false;
-let renderTimer = 0;
-let lastPaintAt = 0;
-let lastPaintSig = "";
+// control between mousedown and click. Data ticks wait only for a press, a
+// select that is actually open, or a text field the user just typed in.
+var pointerDown = false;
+var selectOpen = false;
+var lastTypeAt = 0;
+var holdSince = 0;
+var renderDue = false;
+var renderTimer = 0;
+var lastPaintAt = 0;
+var lastPaintSig = "";
+const TEXT_ENTRY = { text: 1, search: 1, number: 1, email: 1, url: 1, password: 1, tel: 1 };
+function isTextEntry(el) {
+  if (!el || el === document.body || el === document.documentElement) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === "TEXTAREA") return true;
+  if (el.tagName !== "INPUT") return false;
+  return !!TEXT_ENTRY[(el.type || "text").toLowerCase()];
+}
 function uiHeld() {
   if (pointerDown) return true;
+  if (selectOpen) return true;
   const a = document.activeElement;
-  if (!a || a === document.body || a === document.documentElement) return false;
-  const tag = a.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!a.isContentEditable;
+  return isTextEntry(a) && Date.now() - lastTypeAt < 2500;
 }
-document.addEventListener("pointerdown", () => { pointerDown = true; }, true);
+function holdTooLong() {
+  if (screen === "settings") return false;
+  return !!(renderDue && holdSince && Date.now() - holdSince > 5000);
+}
+function captureFocus() {
+  const a = document.activeElement;
+  if (!isTextEntry(a) && !(a && a.tagName === "SELECT")) return null;
+  return {
+    id: a.id || "",
+    name: a.name || "",
+    value: a.value,
+    start: typeof a.selectionStart === "number" ? a.selectionStart : null,
+    end: typeof a.selectionEnd === "number" ? a.selectionEnd : null
+  };
+}
+function restoreFocus(saved) {
+  if (!saved) return;
+  let el = saved.id ? document.getElementById(saved.id) : null;
+  if (!el && saved.name) {
+    const all = document.getElementsByName(saved.name);
+    el = all && all.length ? all[0] : null;
+  }
+  if (!el || !el.focus) return;
+  if (isTextEntry(el) && saved.value != null && el.value !== saved.value) el.value = saved.value;
+  if (document.activeElement !== el) el.focus();
+  if (saved.start != null && el.setSelectionRange) {
+    try { el.setSelectionRange(saved.start, saved.end); } catch (e) {}
+  }
+}
+document.addEventListener("pointerdown", (ev) => {
+  pointerDown = true;
+  if (ev.target && ev.target.tagName === "SELECT") selectOpen = true;
+}, true);
 document.addEventListener("pointerup", () => {
   if (!pointerDown) return;
   pointerDown = false;
@@ -197,7 +238,21 @@ document.addEventListener("pointercancel", () => {
   pointerDown = false;
   setTimeout(flushRender, 0);
 }, true);
-document.addEventListener("focusout", () => { setTimeout(flushRender, 0); }, true);
+document.addEventListener("focusin", (ev) => {
+  if (ev.target && ev.target.tagName === "SELECT") selectOpen = true;
+}, true);
+document.addEventListener("change", (ev) => {
+  if (!ev.target || ev.target.tagName !== "SELECT") return;
+  selectOpen = false;
+  setTimeout(flushRender, 0);
+}, true);
+document.addEventListener("focusout", (ev) => {
+  if (ev.target && ev.target.tagName === "SELECT") selectOpen = false;
+  setTimeout(flushRender, 0);
+}, true);
+document.addEventListener("input", (ev) => {
+  if (isTextEntry(ev.target)) lastTypeAt = Date.now();
+}, true);
 function viewSig() {
   if (!S) return "";
   const r = S.radio || {};
@@ -243,15 +298,27 @@ function viewSig() {
   return screen;
 }
 function flushRender() {
-  if (!renderDue || uiHeld()) return;
+  if (!renderDue || (uiHeld() && !holdTooLong())) return;
   lastPaintAt = 0;
   requestPaint();
 }
 function requestPaint() {
   if (!S) return;
-  if (uiHeld()) { renderDue = true; return; }
+  const forced = holdTooLong();
+  if (uiHeld() && !forced) {
+    renderDue = true;
+    if (!holdSince) holdSince = Date.now();
+    if (!renderTimer) {
+      renderTimer = setTimeout(() => {
+        renderTimer = 0;
+        requestPaint();
+      }, 400);
+    }
+    return;
+  }
+  holdSince = 0;
   const now = Date.now();
-  if (lastPaintAt && now - lastPaintAt < 1000) {
+  if (!forced && lastPaintAt && now - lastPaintAt < 1000) {
     renderDue = true;
     if (!renderTimer) {
       renderTimer = setTimeout(() => {
@@ -382,10 +449,32 @@ function renderPackets() {
   const countLabel = rawPaused
     ? (matched.length + " shown · " + viewRows.length + " paused · " + rawLog.length + " buffered")
     : ((rawInRadius ? matched.length + " in radius · " : "") + rawLog.length + " in this log · " + seen + " seen by the map · radio " + radioHeard + " · corescope " + coreHeard);
+  const list = document.getElementById("rawlist");
+  const countEl = document.getElementById("rawcount");
+  if (list && countEl && document.getElementById("rawchips") && document.getElementById("rawpause")) {
+    countEl.textContent = countLabel;
+    list.innerHTML = rows || empty;
+    const pauseBtn = document.getElementById("rawpause");
+    if (pauseBtn) pauseBtn.textContent = rawPaused ? "Resume" : "Pause";
+    document.querySelectorAll("#rawchips button").forEach((b) => {
+      if (b.dataset.src) b.classList.toggle("on", rawSrc === b.dataset.src);
+      if (b.dataset.ty) b.classList.toggle("on", rawType === b.dataset.ty);
+      if (b.dataset.radius) b.classList.toggle("on", rawInRadius);
+    });
+    const reset = document.getElementById("rawreset");
+    if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; renderPackets(); };
+    document.querySelectorAll("#rawlist .raw-row").forEach((row) => row.onclick = () => {
+      const seq = Number(row.dataset.seq);
+      rawOpen = rawOpen === seq ? 0 : seq;
+      renderPackets();
+    });
+    follow();
+    return;
+  }
   $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
-    sortButton("packets") + "<span class='small'>" + countLabel + "</span></div></div>" +
+    sortButton("packets") + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
     "<div class='list' id='rawlist'>" + (rows || empty) + "</div>";
   follow();
   wireSort("packets", renderPackets);
@@ -420,6 +509,7 @@ function renderPackets() {
 }
 function render() {
   if (!S) return;
+  const kept = captureFocus();
   const view = document.getElementById("view");
   if (view) view.classList.toggle("chat-screen", screen === "chatter");
   if (screen === "map") renderMap();
@@ -431,9 +521,11 @@ function render() {
   else if (screen === "mesh") renderMesh();
   else if (screen === "status") renderStatus();
   else if (screen === "settings") renderSettings();
+  restoreFocus(kept);
   lastPaintAt = Date.now();
   lastPaintSig = viewSig();
   renderDue = false;
+  holdSince = 0;
 }
 
 function ensureMap() {
