@@ -680,6 +680,56 @@ def main():
             check(got is True, f"mesh {tab} renders")
             if got is not True:
                 print("detail", got)
+        cdp.ev("document.querySelector('#view .tabs button[data-t=chats]').click()")
+        live = cdp.ev("""(() => {
+          var r = S.radio || {};
+          var convs = r.convs || [];
+          if (!convs.length) return {ok: false};
+          var open = convs.find(function (c) { return c.id === openConv; }) || convs[0];
+          var other = convs.find(function (c) { return c.id !== open.id; });
+          var added = false;
+          if (!other) {
+            other = {id: 'd:newdm', title: 'NewDM', unread: 0, msgs: []};
+            convs.push(other);
+            added = true;
+          }
+          other.unread = (other.unread || 0) + 3;
+          lastPaintAt = 0;
+          requestPaint();
+          var side = (document.querySelector('#meshside') || {}).innerText || '';
+          var listed = side.indexOf('NewDM') >= 0 || side.indexOf(String(other.unread)) >= 0;
+          var msg = (open.msgs || [])[(open.msgs || []).length - 1];
+          var delivered = false, paths = false;
+          if (msg) {
+            msg.mine = true;
+            msg.status = 3;
+            msg.paths = [{hops: ['aa']}, {hops: ['bb']}];
+            lastPaintAt = 0;
+            requestPaint();
+            var body = (document.querySelector('#msgs') || {}).innerText || '';
+            delivered = body.indexOf('delivered') >= 0;
+            paths = body.indexOf('2 paths') >= 0;
+          }
+          var chatBefore = '';
+          show('chatter');
+          var key = (openChan || 'public').replace(/^#/, '').toLowerCase();
+          if (!S.histories) S.histories = {};
+          var hist = S.histories[key] || S.histories[openChan] || [];
+          if (!hist.length) {
+            hist = [{who: 'Ada', text: 'hello', ts: 1, hops: 1, hashBytes: 2, paths: []}];
+            S.histories[key] = hist;
+          }
+          chatBefore = viewSig();
+          var last = hist[hist.length - 1];
+          last.paths = [{hops: ['aa']}, {hops: ['bb']}];
+          var chatAfter = viewSig();
+          if (S.channels && S.channels[0]) S.channels[0].unread = (S.channels[0].unread || 0) + 1;
+          var chatUnread = viewSig();
+          show('mesh');
+          return {ok: true, listed: listed, delivered: delivered, paths: paths, chatMoved: chatBefore !== chatAfter, unreadMoved: chatAfter !== chatUnread, added: added};
+        })()""")
+        check(live and live.get("listed") and live.get("delivered") and live.get("paths") and live.get("chatMoved") and live.get("unreadMoved"),
+              f"mesh chats and chatter repaint when a message, ack, path, or unread count changes ({live})")
         cdp.ev("document.querySelector('#view .tabs button[data-t=contacts]').click()")
         toggled = cdp.ev("(() => { var bs = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')]; var before = bs.filter(b => b.textContent === 'Unfavourite').length; var b = bs.find(x => x.textContent === 'Favourite'); if (!b) return false; b.click(); var after = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')].filter(x => x.textContent === 'Unfavourite').length; return after > before; })()")
         check(toggled is True, "favourite toggles immediately")

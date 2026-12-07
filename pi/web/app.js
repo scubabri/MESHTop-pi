@@ -278,16 +278,31 @@ function viewSig() {
     const key = (openChan || "").replace(/^#/, "").toLowerCase();
     const hist = (S.histories && (S.histories[key] || S.histories[openChan])) || [];
     const last = hist.length ? hist[hist.length - 1] : null;
-    return ["chatter", openChan, chatterScope(), (S.channels || []).map((c) => c.name + ":" + c.last).join(","),
-      hist.length, last ? String(last.ts) + (last.text || "") : ""].join("|");
+    const paths = hist.reduce((n, m) => n + ((m.paths && m.paths.length) || Number(m.rep) || 0), 0);
+    const chans = (S.channels || []).map((c) => {
+      const ck = (c.name || "").replace(/^#/, "").toLowerCase();
+      const h = (S.histories && (S.histories[ck] || S.histories[c.name])) || [];
+      return [c.name, c.last || "", c.unread || 0, unreadCount(c.name, h)].join(":");
+    }).join(",");
+    const lastPaths = (last && last.paths && last.paths.length) || (last && Number(last.rep)) || 0;
+    return ["chatter", openChan, chatterScope(), chans, hist.length,
+      last ? last.ts || 0 : 0, last ? (last.text || "") : "", lastPaths, paths].join("|");
   }
   if (screen === "nodes") {
     return ["nodes", (S.myNodes || []).map((n) => n.key + ":" + n.status + ":" + n.last).join(",")].join("|");
   }
   if (screen === "mesh") {
-    const conv = ((r.convs) || []).find((c) => c.id === openConv);
-    const nmsg = conv && conv.msgs ? conv.msgs.length : 0;
-    return ["mesh", meshTab, openConv, r.state, nmsg, (r.contacts || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
+    const convs = (r.convs || []).map((c) => {
+      const msgs = c.msgs || [];
+      const last = msgs.length ? msgs[msgs.length - 1] : null;
+      return [c.id, msgs.length, c.unread || 0, last ? last.ts || 0 : 0, last ? last.status || 0 : 0, last ? (last.text || "") : ""].join(":");
+    }).join(",");
+    const open = (r.convs || []).find((c) => c.id === openConv);
+    const omsgs = (open && open.msgs) || [];
+    const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
+    const opaths = olast && olast.paths ? olast.paths.length : 0;
+    return ["mesh", meshTab, openConv, r.state, convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
+      (r.contacts || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
     const w = S.weather || {};
