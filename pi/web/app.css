@@ -120,27 +120,45 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
   background: #141c26ee; border: 1px solid var(--line); border-radius: 8px;
   padding: 6px 10px; font-size: 12px; color: var(--muted); pointer-events: none;
 }
+#mapwrap { position: relative; }
 .map-feed {
-  position: absolute; left: 12px; bottom: 8px; width: min(420px, calc(100% - 240px));
-  max-height: 32vh; overflow: auto; z-index: 500; box-shadow: var(--shadow);
+  position: absolute; left: 12px; bottom: 8px; width: min(380px, calc(100% - 24px));
+  max-height: calc(100% - 16px); overflow: auto; z-index: 500; box-shadow: var(--shadow);
+  text-align: left;
 }
 .map-feed.collapsed { width: auto; max-height: none; overflow: hidden; padding: 0; }
 .map-feed.collapsed .map-feed-body { display: none; }
 .feed-toggle {
   background: transparent; border: 0; color: var(--text); padding: 6px 10px; text-align: left;
-  width: 100%;
+  width: 100%; position: sticky; top: 0; z-index: 1; background: var(--panel);
 }
-.map-feed.collapsed .feed-toggle { width: auto; }
-.live-filter {
-  display: grid; gap: 6px; padding: 0 8px 8px; margin-bottom: 4px;
+.map-feed.collapsed .feed-toggle { width: auto; background: transparent; }
+/* The Live menu is not a settings form. Global label { flex-direction: column } must not apply. */
+.live-pop {
+  display: grid; gap: 8px; padding: 2px 10px 10px; text-align: left;
   border-bottom: 1px solid var(--line);
 }
-.live-filter .chips { gap: 4px; }
-.live-filter .chips button { padding: 3px 8px; font-size: 12px; }
-.live-filter label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
-.live-filter select { min-width: 9em; }
-.live-chans { display: grid; gap: 3px; max-height: 9em; overflow: auto; }
-.live-chans .chk { color: var(--text); font-size: 12px; }
+.live-pop label {
+  display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
+  gap: 8px; width: auto; margin: 0; text-align: left; color: var(--text); font-size: 13px;
+}
+.live-pop input[type="checkbox"] { width: auto; height: auto; margin: 0; flex: 0 0 auto; }
+.live-pop .live-k { color: var(--muted); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; }
+.live-pop .live-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-start; }
+.live-pop .live-tools button {
+  background: transparent; border: 0; color: var(--amber); padding: 0; font-size: 12px;
+}
+.live-chips, .live-seg { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-start; }
+.live-chips button, .live-seg button {
+  width: auto; white-space: nowrap; background: transparent; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 12px;
+}
+.live-seg { flex-wrap: nowrap; }
+.live-seg button { flex: 1 1 0; border-radius: 8px; text-align: center; }
+.live-chips button.on, .live-seg button.on {
+  background: #3a2c12; color: var(--amber); border-color: var(--amber);
+}
+.live-channels { display: grid; gap: 2px; overflow: visible; }
 .leaflet-container { background: #0e1620; font: inherit; }
 .leaflet-fx-pane, canvas.map-fx, .leaflet-paths-pane { pointer-events: none; }
 .leaflet-marker-icon.node-pin { font-size: var(--pin-font, 13px); }
@@ -229,7 +247,10 @@ nav button { display: flex; align-items: center; justify-content: space-between;
 .msg-act-bar button { background: transparent; border: 0; color: var(--text); font-size: 18px; }
 .msg-act-body { display: grid; gap: 8px; padding: 12px; }
 .chat-pane, .thread { position: relative; }
-.raw-search { position: relative; flex: 1; min-width: 180px; max-width: 420px; }
+.raw-search {
+  position: relative; flex: 1 1 180px; min-width: 180px; max-width: 420px;
+  flex-direction: row; align-items: center; gap: 8px;
+}
 .raw-search input { width: 100%; padding-right: 28px; }
 .raw-search .raw-x {
   position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
@@ -297,7 +318,7 @@ dd { margin: 0; }
 .map-legend .leg-row { display: flex; align-items: center; gap: 8px; border: 0; padding: 0; color: inherit; width: 100%; text-align: left; }
 .map-legend .leg-row.off { opacity: 0.35; }
 .map-filter label { display: grid; gap: 2px; color: var(--muted); }
-.map-filter label.chk { display: flex; align-items: center; gap: 6px; }
+.map-filter label.chk { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 6px; text-align: left; }
 .map-filter select, .map-filter input {
   background: #0c1218; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px;
 }

@@ -307,7 +307,7 @@ Group Model::groupOfType(const std::string &t, std::string &label) {
   if (t == "RESPONSE") { label = "RESP"; return G_CONTROL; }
   if (t == "REQ" || t == "ANON_REQ") { label = "REQ"; return G_CONTROL; }
   if (t == "GRP_DATA") { label = "DATA"; return G_CONTROL; }
-  label = t.substr(0, 7);
+  label = t.empty() ? "OTHER" : t;
   return G_CONTROL;
 }
 

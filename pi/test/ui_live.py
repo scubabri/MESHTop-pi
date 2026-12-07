@@ -304,9 +304,7 @@ def main():
           var withAdv = document.getElementById('liverows').textContent.indexOf('Dan') >= 0;
           var hdr2 = document.getElementById('feedtoggle').textContent;
           document.querySelector('#livetypes button[data-lt="advert"]').click();
-          var src = document.getElementById('livesrc');
-          src.value = 'radio';
-          src.dispatchEvent(new Event('change', {bubbles:true}));
+          document.querySelector('#livesrc button[data-src="radio"]').click();
           var radioOnly = document.getElementById('liverows').textContent;
           var rad = document.getElementById('liveradius');
           rad.checked = true;
@@ -314,7 +312,13 @@ def main():
           var inRad = document.getElementById('liverows').textContent;
           liveF = loadLiveFilter();
           var roundTrip = selectedChannels().join('|');
-          var tone = getComputedStyle(document.getElementById('livesrc'));
+          var row = document.querySelector('#livechans [data-ch="Public"]');
+          var ib = row.querySelector('input').getBoundingClientRect();
+          var sb = row.querySelector('span').getBoundingClientRect();
+          var sameLine = Math.abs(ib.top - sb.top) < 8 && ib.right <= sb.left + 4;
+          var pop = document.getElementById('livefilter').getBoundingClientRect();
+          var map = document.getElementById('mapwrap').getBoundingClientRect();
+          var inside = pop.bottom <= map.bottom + 1 && pop.left >= map.left - 1;
           S.feed = saved;
           S.radio.channels = savedCh;
           liveF = defaultLiveFilter();
@@ -328,7 +332,7 @@ def main():
             channels: stored.channels, withAdv: withAdv, hdr2: hdr2,
             radioHidesScope: radioOnly.indexOf('from scope') < 0 && radioOnly.indexOf('hello pub') >= 0,
             radiusHidesFar: inRad.indexOf('far out') < 0 && inRad.indexOf('cq') >= 0,
-            roundTrip: roundTrip, bg: tone.backgroundColor, fg: tone.color
+            roundTrip: roundTrip, sameLine: sameLine, inside: inside
           };
         })()""")
         check(live and live["hasPub"] and live["hasHam"] and live["noUtah"] and live["noDan"] and live["noAck"] and live["noReq"]
@@ -337,7 +341,7 @@ def main():
               and "Public" in (live.get("names") or []) and "#hamradio" in (live.get("names") or []) and "#utah" in (live.get("names") or [])
               and "2 types" in (live.get("hdr2") or "") and live.get("radioHidesScope") and live.get("radiusHidesFar")
               and live.get("roundTrip") == "Public|#hamradio"
-              and "12, 18, 24" in (live.get("bg") or "") and "231, 238, 246" in (live.get("fg") or ""),
+              and live.get("sameLine") and live.get("inside"),
               f"ticking Public and #hamradio shows only those channel rows ({live})")
         above = cdp.ev("""(() => {
           var paths = map.getPane('paths');
