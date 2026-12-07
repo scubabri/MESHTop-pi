@@ -30,7 +30,11 @@ struct Node {
   Role role = ROLE_UNKNOWN;
   bool hasLoc = false;
   double lat = 0, lon = 0;
-  int64_t last = 0;  // epoch ms, 0 = unknown
+  int64_t last = 0;       // radio hear time, epoch ms. 0 = this radio has not heard it
+  int64_t scopeLast = 0;  // CoreScope packet or advert time on the Pi clock. Directory last_seen is not this
+  bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
+  bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
+  bool fromScope = false;
 };
 
 struct Observer {
@@ -44,10 +48,14 @@ struct Observer {
 // One decoded packet from CoreScope's live feed (already parsed from JSON)
 struct PacketIn {
   std::string hash, typeName, observerId, observerName;
-  std::vector<std::string> hops;      // hop prefixes (hex)
+  std::vector<std::string> hops;      // hop prefixes (hex), 1-3 bytes, sender's side first
   std::vector<std::string> resolved;  // full keys per hop, "" when unknown
   bool hasSnr = false;
   float snr = 0;
+  bool hasRssi = false;
+  int rssi = 0;
+  std::string origin;   // "radio", "corescope", or ""
+  std::string rawHex;   // payload hex, capped by the producer
   // decoded payload
   std::string pubKey, name, channel, sender, text;
   bool hasLoc = false;
@@ -65,6 +73,14 @@ struct Route {
   bool mine = false;
   bool feed = true;  // first copy of this transmission (others only draw streaks)
   int64_t ts = 0;
+  std::string src;  // "radio", "corescope", "demo", or ""
+  struct PathLeg {
+    double lat = 0, lon = 0;
+    bool dash = false;  // the segment arriving here is an unplaced hop
+    std::string name;
+    std::string key;  // directory key, so the map can require a marker for this vertex
+  };
+  std::vector<PathLeg> legs;
 };
 
 struct ChannelInfo {
@@ -142,6 +158,7 @@ struct Settings {
   bool alertSound = true;
   bool demo = false;
   std::string mutedChannels;  // comma list of channel names that never alert (CoreScope chatter and your radio alike)
+  std::string blockedSenders; // comma list of sender names hidden in Chatter and Mesh on every browser
 };
 
 double milesBetween(const LatLon &a, const LatLon &b);
@@ -174,18 +191,52 @@ class Model {
   // stats
   std::vector<int64_t> pktTimes;
   int pktPerMin(int64_t now);
+  uint32_t linesSeen = 0;         // packets offered to the map
+  uint32_t linesDrawn = 0;        // paths with at least two positions, kept
+  uint32_t linesUnresolved = 0;   // not enough located hops to draw a line
+  uint32_t linesOutside = 0;      // a line existed but nothing on it was inside the area
+
+  // Filled in handlePacket next to linesSeen, so the raw log cannot drift from the map counter.
+  // The panel leaves pktLogOn off and the vector stays empty.
+  struct PktLog {
+    int64_t seq = 0;
+    int64_t ts = 0;
+    std::string src, type, from, to, hops, detail, hex;
+    bool hasSnr = false;
+    bool hasRssi = false;
+    float snr = 0;
+    int rssi = 0;
+    std::vector<LatLon> path;  // located hops, sender first. Used by the Packets In Radius filter.
+  };
+  bool pktLogOn = false;
+  std::vector<PktLog> pktLog;
+  int64_t pktSeq = 0;  // only increases; a clear or a reconnect does not start it over
+  uint32_t pktFromCore = 0, pktFromRadio = 0, pktFromOther = 0;
+  void clearPktLog() { pktLog.clear(); }
 
   // callbacks to the UI / platform
   std::function<void(const Route &)> onRoute;
+  std::function<void(const PacketIn &)> onPacket;
+  std::function<void()> onNodes;  // a node's hear-time or identity changed
   std::function<void(const Alert &)> onAlert;
   std::function<void(const std::string &channel, const ChatMsg &)> onChatMsg;
   std::function<void()> onSaveLists;  // persist savedMyNodes / savedMentions
   std::function<int64_t()> nowMs;
+  // Pi "Clear nodes": hear-times at or before this stay hidden. 0 shows everything.
+  // A contact timestamp from a radio clock ahead of us is not a hear after this.
+  int64_t nodeHideAt = 0;
 
   // directory
   Node *findKey(const std::string &key);
   Node *upsertNode(const std::string &key, const std::string &name, const std::string &role, bool hasLoc, double lat,
-                   double lon, int64_t last);
+                   double lon, int64_t last, int heard = 0);  // heard: 1 radio, 2 CoreScope
+  // Contact-list / directory time onto this machine's clock. The same raw value always
+  // returns the same stamp, so a fast radio clock cannot look newly heard on every sync.
+  // 0 means "no timestamp" (do not advance last). Unix seconds are scaled to milliseconds.
+  int64_t heardStamp(const std::string &key, int64_t raw);
+  void forgetHeardStamps();
+  // CoreScope packet or advert activity. Does not set last or heardRadio.
+  void noteScope(const std::string &key, int64_t now);
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);
@@ -210,7 +261,11 @@ class Model {
     myLastHeard_.clear();
     silentAlerted_.clear();
     pktTimes.clear();
+    linesSeen = linesDrawn = linesUnresolved = linesOutside = 0;
+    // The raw packet ring is the Packets tab. Switching source or the radio reconnecting
+    // must not throw those rows away; only the user's Clear does that.
   }
+  std::string nameForPrefix(const std::string &prefix, const LatLon *near);
   int64_t lastHeardMine(const std::string &key) const {  // when one of My Nodes was last heard on any path (0 = not yet)
     auto it = myLastHeard_.find(key);
     return it == myLastHeard_.end() ? 0 : it->second;
@@ -226,6 +281,7 @@ class Model {
   // CoreScope chatter and your radio's channels, matched by name ("Public", "#test")
   bool isMuted(const std::string &channel) const;
   void setMuted(const std::string &channel, bool muted);
+  void setBlocked(const std::string &name, bool blocked);
   void testAlert();
 
   // filters
@@ -237,10 +293,17 @@ class Model {
   std::unordered_map<std::string, int64_t> alertCooldown_;
   std::unordered_map<std::string, int64_t> myLastHeard_;
   std::unordered_map<std::string, bool> silentAlerted_;
+  struct HeardMark {
+    int64_t raw = 0;
+    int64_t used = 0;
+  };
+  std::unordered_map<std::string, HeardMark> heardRaw_;
   int routeBudget_ = 12;
   int64_t budgetAt_ = 0;
 
   Node *nodeByPrefix(const std::string &prefix, const LatLon *near);
+  Node *nodeOnPath(const std::string &prefix, const LatLon *prev, const LatLon *next);
+  void rememberPacket(const PacketIn &p, int64_t now);
   void noteHeard(const std::string &key);
   void checkKeywords(const PacketIn &p);
   void checkMentions(const PacketIn &p);

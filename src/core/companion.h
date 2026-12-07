@@ -24,7 +24,8 @@ struct RContact {
   uint8_t type = 0;
   uint8_t flags = 0;  // bit0 favourite
   int pathLen = -1;   // -1 = no known route yet (messages flood)
-  int64_t lastAdvert = 0;
+  int64_t lastAdvert = 0;  // ms; 0 = the radio did not say
+  int64_t lastMod = 0;     // ms; contact-record time, used when last_advert is missing or absurd
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::vector<uint8_t, ExtAlloc<uint8_t>> raw;  // the contact frame as the radio sent it (needed to update flags)
@@ -57,6 +58,7 @@ struct RxPath {
   bool direct = false;            // came along a set route: repeaters remove themselves, so none are visible
   float snr = 0;                  // as heard by your radio, dB
   int rssi = 0;                   // dBm
+  int hashBytes = 1;              // path-length byte top 2 bits: 1, 2, or 3
   int64_t at = 0;
 };
 struct RMsg {
@@ -68,6 +70,9 @@ struct RMsg {
   int64_t ackDeadline = 0;
   bool hasSnr = false;
   float snr = 0;
+  bool hasRssi = false;
+  int rssi = 0;
+  int hashBytes = 0;            // 0 until a heard copy says; 1, 2, or 3 from the path-length byte
   int hops = -1;
   uint32_t sentTs = 0;          // the timestamp sent inside the packet (seconds), to recognise its repeats
   std::vector<Repeat> heard;    // repeaters your radio heard re-sending it (channel messages you sent)
@@ -132,7 +137,9 @@ struct HeardPkt {
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::string channel, sender, text;  // channel messages your radio can read
+  int chanPrefix = -1;            // group text we can't decrypt: first byte of the channel MAC, or -1
   int srcHash = -1;               // direct messages: the sender's 1-byte hash
+  std::string raw;                // payload hex, capped
 };
 
 // Your radio's own counters (CMD_GET_STATS, companion firmware code 8+; MeshCore companion_radio/MyMesh.cpp)
@@ -203,17 +210,38 @@ class Companion {
   std::string devName;  // BLE name, e.g. MeshCore-DudeXIAO
   std::string selfName, selfKey, fwVersion, model;
   double freqMHz = 0, bwKHz = 0;
-  int sf = 0, cr = 0, txPower = 0, maxTxPower = 22, maxChannels = 8;
+  int sf = 0, cr = 0, txPower = 0, maxTxPower = 22, maxChannels = 8, maxContacts = 0;
   int battMv = -1;
   bool hasSelfLoc = false;
   double selfLat = 0, selfLon = 0;
   uint8_t multiAcks = 0, locPolicy = 0, telemetry = 0, manualAdd = 0;
+  // CMD_GET_AUTOADD_CONFIG (59), companion firmware that supports it (app 1.38+).
+  // Bit 0 overwrite oldest, bits 1-4 chat/repeater/room/sensor. 0 max hops = no limit.
+  bool autoaddKnown = false;
+  bool autoaddUnsupported = false;
+  bool autoaddHopsKnown = false;
+  uint8_t autoaddConfig = 0;
+  uint8_t autoaddMaxHops = 0;
   int fwCode = 0;  // FIRMWARE_VER_CODE from the device query (stats and discovery need 8+)
+  // Path hash mode from RESP_CODE_DEVICE_INFO (FIRMWARE_VER_CODE 10+, companion 1.14).
+  // 0/1/2 means 1/2/3 bytes. Unknown until the radio reports it.
+  int pathHashMode = -1;
+  bool pathHashKnown = false;
   RadioStats stats;
   bool statsUnsupported = false;
   DiscoverRun discovery;
   bool selfInfoValid = false;
   std::vector<RContact> contacts;
+  // Adverts this radio heard that are not in the contact table yet. Newest first.
+  struct HeardAdvert {
+    std::string key, name;
+    uint8_t type = 1;
+    int64_t at = 0;
+    bool hasLoc = false;
+    double lat = 0, lon = 0;
+    std::vector<uint8_t> raw;
+  };
+  std::vector<HeardAdvert> discovered;
   std::vector<RChannel> channels;  // configured slots only
   std::vector<Conv> convs;         // channels first (by index), then DMs (most recent first)
   std::map<std::string, RemoteStatus> remote;  // by 12-hex key prefix
@@ -240,6 +268,7 @@ class Companion {
 
   void setState(RadioState s, const std::string &msg);
   void connected();     // transport is up: start the handshake
+  bool handshakeHeard() const { return selfInfoValid || !fwVersion.empty() || fwCode > 0; }
   void disconnected();  // transport lost
   void frame(const uint8_t *d, size_t n);
   void tick();  // timeouts, periodic battery
@@ -264,6 +293,7 @@ class Companion {
   bool createPrivateChannel(const std::string &name);
   void removeChannel(int idx);
   void renameChannel(int idx, const std::string &name);
+  void updateChannel(int idx, const std::string &name, const uint8_t secret[16]);
   RChannel *channelByIdx(int idx);
   static ChanKind classify(const std::string &name, const uint8_t secret[16]);
 
@@ -296,20 +326,33 @@ class Companion {
   }
   TraceRun trace;
   void refreshContacts();
+  // CMD_GET_CHANNEL for each slot 0..maxChannels-1. Empty slots and errors are not channels.
+  void requestChannels();
 
   // my radio
   void setName(const std::string &name);
   void setRadio(double freqMHz, double bwKHz, int sf, int cr);
   void setTxPower(int dbm);
   void setLocation(bool share, double lat, double lon);
+  void setClock();
   void setAutoAdd(bool autoAdd);
+  // manual_add via SET_OTHER_PARAMS, plus CMD_SET_AUTOADD_CONFIG when the radio supports it.
+  // types bits match the firmware: 0x02 chat, 0x04 repeater, 0x08 room, 0x10 sensor.
+  void setContactPolicy(bool on, uint8_t typeBits, bool overwrite, int maxHops);
+  void requestAutoAdd();
+  void noteAdvert(const std::string &key, const std::string &name, uint8_t type, bool hasLoc, double lat, double lon, const uint8_t *raw, size_t rawLen);
+  void addDiscovered(const std::string &key);
   void setPin(uint32_t pin);
   void reboot();
+  // Bytes per hop on flood packets this companion sends: 1, 2, or 3.
+  // Writes CMD_SET_PATH_HASH_MODE, then reads RESP_CODE_DEVICE_INFO again.
+  void setPathHashBytes(int bytes);
+  void requestDeviceInfo();
 
  private:
   enum Kind : uint8_t {
     K_QUERY, K_APPSTART, K_TIME, K_CONTACTS, K_CHANNEL, K_SYNC, K_SEND_CH, K_SEND_DM, K_ADVERT, K_BATT,
-    K_SIMPLE, K_SET_CHANNEL, K_LOGIN, K_STATUS, K_TRACE, K_STATS, K_DISCOVER, K_NEIGH, K_CLI, K_PATHDISC
+    K_SIMPLE, K_SET_CHANNEL, K_LOGIN, K_STATUS, K_TRACE, K_STATS, K_DISCOVER, K_NEIGH, K_CLI, K_PATHDISC, K_AUTOADD
   };
   struct Cmd {
     std::vector<uint8_t> bytes;
@@ -331,6 +374,9 @@ class Companion {
   void simple(std::vector<uint8_t> bytes, const std::string &ok, const std::string &err, std::function<void()> onOk = nullptr);
   void pump();
   void done();
+  // Device-info and self-info prove the companion answered. A link that is still
+  // marked Connecting has to move forward or the rest of the handshake stalls.
+  void promoteLink();
   int64_t now() { return nowMs ? nowMs() : 0; }
   Conv &channelConv(int idx, const std::string &name);
   Conv &dmConv(const std::string &keyPrefix12);

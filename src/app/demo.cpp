@@ -26,12 +26,14 @@ void Demo::seed(Model &m, int64_t now) {
   auto r = [&](double s) { return (frand() * 2 - 1) * s; };
   for (int i = 0; i < 12; i++)
     m.upsertNode(key("d0de", i), std::string(NAMES[i]) + "-RPT", "repeater", true, m.center.lat + r(spread * 0.8),
-                 m.center.lon + r(spread * 0.8 * lonScale), now - (int64_t)(frand() * 3600000));
-  for (int i = 0; i < 26; i++)
-    m.upsertNode(key("c0de", i), "Demo-" + std::to_string(i + 1), i % 9 == 4 ? "room" : "companion", true,
-                 m.center.lat + r(spread), m.center.lon + r(spread * lonScale), now - (int64_t)(frand() * 7200000));
+                 m.center.lon + r(spread * 0.8 * lonScale), now - (int64_t)(frand() * 3600000), 1);
+  for (int i = 0; i < 26; i++) {
+    Node *n = m.upsertNode(key("c0de", i), "Demo-" + std::to_string(i + 1), i % 9 == 4 ? "room" : "companion", true,
+                           m.center.lat + r(spread), m.center.lon + r(spread * lonScale), now - (int64_t)(frand() * 7200000), 2);
+    if (n) n->scopeLast = n->last;
+  }
   std::string ok = key("0b5e", 0);
-  m.upsertNode(ok, "Observer", "observer", true, m.center.lat, m.center.lon, now);
+  if (Node *n = m.upsertNode(ok, "Observer", "observer", true, m.center.lat, m.center.lon, now, 2)) n->scopeLast = n->last;
   Observer o;
   o.id = ok;
   o.name = "Demo Observer";
@@ -62,22 +64,25 @@ int Demo::tick(Model &m, int64_t now) {
   std::string t = types[rnd() % 8];
   Node *src = (t == "ADVERT" && (rnd() & 1)) ? rpts[rnd() % rpts.size()] : comps[rnd() % comps.size()];
   const Observer &obs = m.observers[rnd() % m.observers.size()];
-  int hopsN = 1 + rnd() % 4;
+  int hopsN = 1 + rnd() % 3;
   PacketIn p;
-  LatLon cur{src->lat, src->lon};
+  // Walk outward from the observer in short legs so each hop is one RF hop apart.
+  LatLon cur{obs.lat, obs.lon};
   std::vector<Node *> used;
   for (int i = 0; i < hopsN; i++) {
     std::vector<Node *> c;
     for (auto *r : rpts)
-      if (std::find(used.begin(), used.end(), r) == used.end()) c.push_back(r);
+      if (std::find(used.begin(), used.end(), r) == used.end() && milesBetween(cur, {r->lat, r->lon}) <= 25) c.push_back(r);
     std::sort(c.begin(), c.end(), [&](Node *a, Node *b) { return milesBetween(cur, {a->lat, a->lon}) < milesBetween(cur, {b->lat, b->lon}); });
     if (c.empty()) break;
-    Node *pick = c[rnd() % std::min<size_t>(3, c.size())];
+    Node *pick = c[0];
     used.push_back(pick);
     p.hops.push_back(pick->key.substr(0, 4));
     p.resolved.push_back(pick->key);
     cur = {pick->lat, pick->lon};
   }
+  std::reverse(p.hops.begin(), p.hops.end());
+  std::reverse(p.resolved.begin(), p.resolved.end());
   char h[20];
   snprintf(h, sizeof h, "%08x%04x", rnd(), rnd() & 0xFFFF);
   p.hash = h;

@@ -41,6 +41,11 @@ enum : uint8_t {
   CMD_SEND_PATH_DISCOVERY_REQ = 52,
   CMD_SEND_CONTROL_DATA = 55,  // v8+
   CMD_GET_STATS = 56,          // v8+, second byte = stats type
+  CMD_SET_PATH_HASH_MODE = 61, // [61, 0, mode]; mode 0/1/2 = 1/2/3-byte path hashes. MyMesh.cpp (companion 1.14+, FIRMWARE_VER_CODE 10)
+  // MyMesh.cpp: bitmask then optional max hops. Response RESP_CODE_AUTOADD_CONFIG (25) is config, max hops.
+  CMD_SET_AUTOADD_CONFIG = 58,
+  CMD_GET_AUTOADD_CONFIG = 59,
+  RESP_AUTOADD_CONFIG = 25,
 
   RESP_OK = 0,
   RESP_ERR = 1,
@@ -174,6 +179,18 @@ void Companion::done() {
   inFlight_ = false;
   pump();
 }
+void Companion::promoteLink() {
+  if (state == R_OFF || state == R_ERROR) return;
+  if (!handshakeHeard()) return;
+  if (state == R_CONNECTING || state == R_SCANNING || state == R_PAIRING) {
+    if (!outbox_.empty() || inFlight_) {
+      setState(R_SYNCING, "Connected, syncing...");
+      if (!inFlight_) pump();
+    } else setState(R_READY, "Connected");
+    return;
+  }
+  if (state == R_SYNCING && outbox_.empty() && !inFlight_) setState(R_READY, "Connected");
+}
 
 void Companion::connected() {
   outbox_.clear();
@@ -181,6 +198,11 @@ void Companion::connected() {
   contacts.clear();
   channels.clear();
   selfInfoValid = false;
+  pathHashKnown = false;
+  autoaddKnown = false;
+  autoaddUnsupported = false;
+  autoaddHopsKnown = false;
+  pathHashMode = -1;
   setState(R_SYNCING, "Connected, syncing...");
   queue({{CMD_DEVICE_QUERY, 3}, K_QUERY});
   std::vector<uint8_t> app = {CMD_APP_START, 1, 0, 0, 0, 0, 0, 0};
@@ -196,6 +218,8 @@ void Companion::connected() {
 void Companion::disconnected() {
   outbox_.clear();
   inFlight_ = false;
+  pathHashKnown = false;
+  pathHashMode = -1;
   heardBuf_.clear();
   for (auto &c : convs)
     for (auto &m : c.msgs)
@@ -227,6 +251,7 @@ void Companion::tick() {
     if (c.kind == K_SEND_CH || c.kind == K_SEND_DM)
       if (Conv *cv = conv(c.convId))
         if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = MS_FAILED;
+    if (c.kind == K_AUTOADD) autoaddUnsupported = true;
     if (!c.errMsg.empty()) toast(false, c.errMsg + " (radio didn't answer)");
     done();
   }
@@ -293,6 +318,39 @@ void Companion::refreshContacts() {
   for (auto &c : outbox_)
     if (c.kind == K_CONTACTS) return;
   queue({{CMD_GET_CONTACTS}, K_CONTACTS});
+}
+void Companion::requestDeviceInfo() {
+  if (state != R_READY && state != R_SYNCING) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_QUERY) return;
+  queue({{CMD_DEVICE_QUERY, 3}, K_QUERY});
+}
+void Companion::setPathHashBytes(int bytes) {
+  if (state != R_READY && state != R_SYNCING) {
+    toast(false, "The radio isn't connected");
+    return;
+  }
+  if (!pathHashKnown || fwCode < 10) {
+    toast(false, "This radio is older than firmware 1.14, or it did not report path hash size");
+    return;
+  }
+  if (bytes < 1 || bytes > 3) {
+    toast(false, "Path hash size is 1, 2, or 3 bytes");
+    return;
+  }
+  // MyMesh.cpp handleCmdFrame: CMD_SET_PATH_HASH_MODE requires byte 1 == 0 and mode < 3.
+  // The stored mode is bytes-1. The value shown comes from the following device query, not from this request.
+  uint8_t mode = (uint8_t)(bytes - 1);
+  simple({CMD_SET_PATH_HASH_MODE, 0, mode}, "Path hash size sent. Reading it back from the radio.",
+         "The radio rejected that path hash size", [this]() { requestDeviceInfo(); });
+}
+void Companion::requestChannels() {
+  if (state != R_READY && state != R_SYNCING) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_CHANNEL) return;
+  int n = maxChannels > 0 ? maxChannels : 8;
+  if (n > 40) n = 40;
+  for (int i = 0; i < n; i++) queue({{CMD_GET_CHANNEL, (uint8_t)i}, K_CHANNEL, i});
 }
 
 // ---------------------------------------------------------------- conversations
@@ -532,6 +590,10 @@ void Companion::renameChannel(int idx, const std::string &name) {
   memcpy(sec, c->secret, 16);
   setChannelSlot(idx, name.substr(0, 31), sec, "Renamed to " + name);
 }
+void Companion::updateChannel(int idx, const std::string &name, const uint8_t secret[16]) {
+  if (name.empty() || idx < 0) return;
+  setChannelSlot(idx, name.substr(0, 31), secret, "Updated " + name);
+}
 
 // ---------------------------------------------------------------- contacts
 void Companion::removeContact(const std::string &key) {
@@ -560,7 +622,11 @@ void Companion::shareContact(const std::string &key) {
 }
 void Companion::setFavorite(const std::string &key, bool fav) {
   RContact *c = contactByPrefix(key);
-  if (!c || c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
+  if (!c) return;
+  // Remember it now so a desk that renders from the next push agrees with the click.
+  c->flags = fav ? (c->flags | 1) : (c->flags & ~1);
+  if (c->raw.size() > 1 + PUB_KEY + 1) c->raw[1 + PUB_KEY + 1] = (uint8_t)c->flags;
+  if (c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 4) return;
   std::vector<uint8_t> f(c->raw.begin(), c->raw.end());
   f[0] = CMD_ADD_UPDATE_CONTACT;
   f[1 + PUB_KEY + 1] = fav ? (f[1 + PUB_KEY + 1] | 1) : (f[1 + PUB_KEY + 1] & ~1);
@@ -908,6 +974,15 @@ void Companion::setLocation(bool share, double lat, double lon) {
            if (onChange) onChange();
          });
 }
+void Companion::setClock() {
+  if (!clockValid || !clockValid()) {
+    toast(false, "The Pi's clock isn't set yet");
+    return;
+  }
+  std::vector<uint8_t> t = {CMD_SET_DEVICE_TIME};
+  put32(t, (uint32_t)(now() / 1000));
+  simple(t, "Radio clock set from the Pi", "Couldn't set the radio clock");
+}
 void Companion::setAutoAdd(bool autoAdd) {
   uint8_t m = autoAdd ? 0 : 1;
   std::vector<uint8_t> o = {CMD_SET_OTHER_PARAMS, m, telemetry, locPolicy, multiAcks};
@@ -916,6 +991,113 @@ void Companion::setAutoAdd(bool autoAdd) {
            manualAdd = m;
            if (onChange) onChange();
          });
+}
+void Companion::requestAutoAdd() {
+  if (fwCode < 10 || (state != R_READY && state != R_SYNCING)) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_AUTOADD) return;
+  Cmd c;
+  c.kind = K_AUTOADD;
+  c.bytes = {CMD_GET_AUTOADD_CONFIG};
+  queue(std::move(c));
+}
+void Companion::setContactPolicy(bool on, uint8_t typeBits, bool overwrite, int maxHops) {
+  typeBits = (uint8_t)(typeBits & (0x02 | 0x04 | 0x08 | 0x10));
+  // manual_add bit 0 clear means add every type. Bit 0 set means only the types in autoadd_config.
+  uint8_t manual = 1;
+  if (on && !autoaddKnown) manual = 0;
+  else if (on) manual = 1;
+  uint8_t cfg = (uint8_t)((overwrite ? 0x01 : 0) | (on ? typeBits : 0));
+  if (maxHops < 0) maxHops = 0;
+  if (maxHops > 64) maxHops = 64;
+  std::vector<uint8_t> o = {CMD_SET_OTHER_PARAMS, manual, telemetry, locPolicy, multiAcks};
+  simple(o, "", "Couldn't change auto-add", [this, manual]() { manualAdd = manual; });
+  if (!autoaddKnown) return;
+  Cmd c;
+  c.kind = K_SIMPLE;
+  c.bytes = {CMD_SET_AUTOADD_CONFIG, cfg};
+  if (autoaddHopsKnown) c.bytes.push_back((uint8_t)maxHops);
+  c.okMsg = on ? "Contact auto-add saved" : "Auto-add turned off";
+  c.errMsg = "The radio rejected the auto-add settings";
+  uint8_t hops = (uint8_t)maxHops;
+  c.onOk = [this, cfg, hops]() {
+    autoaddConfig = cfg;
+    if (autoaddHopsKnown) autoaddMaxHops = hops;
+    if (onChange) onChange();
+  };
+  queue(std::move(c));
+}
+void Companion::noteAdvert(const std::string &key, const std::string &name, uint8_t type, bool hasLoc, double lat, double lon, const uint8_t *raw, size_t rawLen) {
+  if (key.size() < 8) return;
+  if (contactByPrefix(key)) {
+    discovered.erase(std::remove_if(discovered.begin(), discovered.end(), [&](const HeardAdvert &d) { return d.key == key; }), discovered.end());
+    return;
+  }
+  for (auto it = discovered.begin(); it != discovered.end(); ++it) {
+    if (it->key != key) continue;
+    if (!name.empty()) it->name = name;
+    if (type) it->type = type;
+    it->at = now();
+    if (hasLoc) { it->hasLoc = true; it->lat = lat; it->lon = lon; }
+    if (raw && rawLen) it->raw.assign(raw, raw + rawLen);
+    if (it != discovered.begin()) {
+      HeardAdvert d = std::move(*it);
+      discovered.erase(it);
+      discovered.insert(discovered.begin(), std::move(d));
+    }
+    return;
+  }
+  HeardAdvert d;
+  d.key = key;
+  d.name = name;
+  d.type = type ? type : 1;
+  d.at = now();
+  d.hasLoc = hasLoc;
+  d.lat = lat;
+  d.lon = lon;
+  if (raw && rawLen) d.raw.assign(raw, raw + rawLen);
+  discovered.insert(discovered.begin(), std::move(d));
+  if (discovered.size() > 40) discovered.pop_back();
+}
+void Companion::addDiscovered(const std::string &key) {
+  HeardAdvert *h = nullptr;
+  for (auto &d : discovered)
+    if (d.key == key) h = &d;
+  if (!h) {
+    toast(false, "That advert is no longer in the heard list");
+    return;
+  }
+  std::vector<uint8_t> f;
+  if (h->raw.size() >= 1 + 32 + 3 + 64 + 32 + 16) {
+    f.assign(h->raw.begin(), h->raw.end());
+    f[0] = CMD_ADD_UPDATE_CONTACT;
+  } else {
+    f.assign(1 + 32 + 3 + 64 + 32 + 16, 0);
+    f[0] = CMD_ADD_UPDATE_CONTACT;
+    putKey(f, h->key);
+    // putKey appends; rebuild properly
+    f.clear();
+    f.push_back(CMD_ADD_UPDATE_CONTACT);
+    for (size_t i = 0; i + 1 < h->key.size() && f.size() < 1 + 32; i += 2)
+      f.push_back((uint8_t)strtol(h->key.substr(i, 2).c_str(), nullptr, 16));
+    while (f.size() < 1 + 32) f.push_back(0);
+    f.push_back(h->type ? h->type : 1);
+    f.push_back(0);
+    f.push_back(0xFF);
+    f.resize(1 + 32 + 3 + 64, 0);
+    for (size_t i = 0; i < h->name.size() && i < 32; i++) f.push_back((uint8_t)h->name[i]);
+    while (f.size() < 1 + 32 + 3 + 64 + 32) f.push_back(0);
+    put32(f, (uint32_t)(now() / 1000));
+    put32(f, h->hasLoc ? (uint32_t)(int32_t)(h->lat * 1e6) : 0);
+    put32(f, h->hasLoc ? (uint32_t)(int32_t)(h->lon * 1e6) : 0);
+    put32(f, (uint32_t)(now() / 1000));
+  }
+  std::string nm = h->name.empty() ? h->key.substr(0, 8) : h->name;
+  std::string k = h->key;
+  simple(f, "Added " + nm, "Couldn't add " + nm, [this, k]() {
+    discovered.erase(std::remove_if(discovered.begin(), discovered.end(), [&](const HeardAdvert &d) { return d.key == k; }), discovered.end());
+    refreshContacts();
+  });
 }
 void Companion::setPin(uint32_t pin) {
   std::vector<uint8_t> v = {CMD_SET_DEVICE_PIN};
@@ -950,6 +1132,9 @@ void Companion::parseContact(const uint8_t *d, size_t n, RContact &c) {
   c.hasLoc = lat != 0 || lon != 0;
   c.lat = lat / 1e6;
   c.lon = lon / 1e6;
+  p += 8;
+  // Later firmware appends lastmod. Some radios leave last_advert at 0 and only fill this.
+  if ((size_t)(p - d) + 4 <= n) c.lastMod = (int64_t)u32(p) * 1000;
 }
 
 // ---------------------------------------------------------------- "heard by" and routes
@@ -987,6 +1172,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
   if (flood)
     for (int k = 0; k < hops; k++) h.hops.push_back(toHex(path + k * hsz, hsz));
   h.id = packetId(ptype, pay, payLen);
+  h.raw = toHex(pay, payLen > 240 ? 240 : payLen);
   if (ptype == 0x04 && payLen > 100) {
     h.key = toHex(pay, 32);
     const uint8_t *ad = pay + 100;
@@ -1026,6 +1212,7 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
       } else h.text = all;
       break;
     }
+    if (h.channel.empty() && payLen > 0) h.chanPrefix = pay[0];
   } else if (ptype == 0x02 && payLen >= 2) {
     h.srcHash = pay[1];
   }
@@ -1073,18 +1260,43 @@ void Companion::claimDmCopies(uint8_t src, RMsg &m) {
 }
 
 void Companion::rxLog(const uint8_t *d, size_t n) {
-  if (n < 3 + 2) return;
+  if (n < 3) return;
   float snr = (int8_t)d[1] / 4.0f;
-  int rssi = (int8_t)d[2];
+  int rssi = n >= 3 ? (int8_t)d[2] : 0;
   const uint8_t *p = d + 3;
   size_t len = n - 3, i = 0;
+  // A frame the parser does not fully understand is still a packet this radio
+  // received. Dropping it here left the radio filter empty while CoreScope,
+  // on its own socket, kept filling the log.
+  auto emitRaw = [&] {
+    if (!onHeard || len == 0) return;
+    HeardPkt h;
+    h.snr = snr;
+    h.rssi = rssi;
+    h.raw = toHex(p, len > 240 ? 240 : len);
+    h.id = packetId(0, p, len > 240 ? 240 : len);
+    static int badRx = 0;
+    if (badRx < 6) std::fprintf(stderr, "[radio] rx log kept unparsed len=%zu\n", n);
+    badRx++;
+    onHeard(h);
+  };
+  if (len < 2) {
+    emitRaw();
+    return;
+  }
   uint8_t header = p[i++];
   uint8_t route = header & 0x03, ptype = (header >> 2) & 0x0F;
   if (route == 0x00 || route == 0x03) i += 4;  // transport codes
-  if (i >= len) return;
+  if (i >= len) {
+    emitRaw();
+    return;
+  }
   uint8_t pl = p[i++];
   int hops = pl & 63, hsz = (pl >> 6) + 1;
-  if (hsz > 3 || i + (size_t)(hops * hsz) >= len) return;
+  if (hsz > 3 || i + (size_t)(hops * hsz) > len) {
+    emitRaw();
+    return;
+  }
   const uint8_t *path = p + i;
   i += hops * hsz;
   const uint8_t *pay = p + i;
@@ -1109,6 +1321,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
 
   RxPath rp;
   rp.direct = !flood;
+  rp.hashBytes = hsz;
   if (flood)
     for (int h = 0; h < hops; h++) rp.hops.push_back(toHex(path + h * hsz, hsz));
   rp.snr = snr;
@@ -1178,6 +1391,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
         }
         std::string full = m.who.empty() ? m.text : m.who + ": " + m.text;
         if (full != text) continue;
+        if (m.hashBytes <= 0) m.hashBytes = rp.hashBytes;
         if (addPath(m, rp) && onChange) onChange();  // another copy of a message already shown
         return;
       }
@@ -1187,8 +1401,11 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
       m.ts = ts ? (int64_t)ts * 1000 : t;
       m.sentTs = ts;
       m.hops = flood ? hops : 0;
+      m.hashBytes = hsz;
       m.hasSnr = true;
       m.snr = snr;
+      m.hasRssi = true;
+      m.rssi = rssi;
       size_t colon = text.find(": ");
       if (colon != std::string::npos && colon < 40) {
         m.who = text.substr(0, colon);
@@ -1261,7 +1478,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       parseContact(d, n, c);
       if (!c.key.empty()) {
         if (RContact *old = contactByPrefix(c.key)) *old = c;
-        else contacts.push_back(c);
+        else noteAdvert(c.key.str(), c.name.str(), c.type, c.hasLoc, c.lat, c.lon, d, n);
         if (onChange) onChange();
       }
       return;
@@ -1279,7 +1496,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       }
       return;
     case PUSH_CONTACTS_FULL:
-      toast(false, "Your radio's contact list is full. Remove some people or repeaters.");
+      toast(false, "Contact table is full" + (maxContacts > 0 ? " (" + std::to_string((int)contacts.size()) + " / " + std::to_string(maxContacts) + ")" : "") + ". Remove some, or turn on Overwrite oldest.");
       return;
     case PUSH_LOGIN_SUCCESS:
     case PUSH_LOGIN_FAIL:
@@ -1409,12 +1626,39 @@ void Companion::frame(const uint8_t *d, size_t n) {
   switch (code) {
     case RESP_DEVICE_INFO:
       if (n >= 2) fwCode = d[1];
+      if (n >= 3 && d[2] > 0) maxContacts = std::min(350, (int)d[2] * 2);
       if (n >= 4) maxChannels = std::max(1, std::min<int>(d[3], 40));
       if (n >= 80) {
         model = cstr(d + 20, 40);
         fwVersion = cstr(d + 60, 20);
       }
+      // Byte 81 is path_hash_mode, written only on FIRMWARE_VER_CODE 10+ (companion 1.14).
+      // Layout in MyMesh.cpp handleCmdFrame for CMD_DEVICE_QUERY: ver, contacts, channels,
+      // ble pin, build date, manufacturer, version string, repeater flag (v9), path_hash_mode (v10).
+      pathHashKnown = false;
+      pathHashMode = -1;
+      if (fwCode >= 10 && n >= 82 && d[81] <= 2) {
+        pathHashKnown = true;
+        pathHashMode = d[81];
+      }
+      // The port can still be marked Connecting when this reply arrives. Move
+      // to Syncing before done() so the rest of the queued handshake is sent.
+      promoteLink();
+      if (fwCode > 0 && fwCode < 10) autoaddUnsupported = true;
+      else if (fwCode >= 10) requestAutoAdd();
       done();
+      if (onChange) onChange();
+      break;
+    case RESP_AUTOADD_CONFIG:
+      if (n >= 2) {
+        autoaddKnown = true;
+        autoaddUnsupported = false;
+        autoaddConfig = d[1];
+        autoaddHopsKnown = n >= 3;
+        if (n >= 3) autoaddMaxHops = d[2] > 64 ? 64 : d[2];
+      }
+      done();
+      if (onChange) onChange();
       break;
     case RESP_SELF_INFO:
       if (n >= 58) {
@@ -1436,6 +1680,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
         selfName = std::string((const char *)d + 58, n - 58);
         selfInfoValid = true;
       }
+      promoteLink();
       done();
       break;
     case RESP_CONTACTS_START:
@@ -1649,6 +1894,13 @@ void Companion::frame(const uint8_t *d, size_t n) {
     case RESP_ERR: {
       if (outbox_.empty()) break;  // nothing was waiting for it
       Cmd c = outbox_.front();
+      if (c.kind == K_AUTOADD) {
+        autoaddUnsupported = true;
+        autoaddKnown = false;
+        done();
+        if (onChange) onChange();
+        break;
+      }
       if (c.kind == K_STATS && code == RESP_ERR) statsUnsupported = true;
       if (c.kind == K_TRACE && code == RESP_ERR) {
         trace.waiting = false;
@@ -1694,7 +1946,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       done();
       break;
   }
-  if (state == R_SYNCING && outbox_.empty() && !inFlight_) setState(R_READY, "Connected");
+  promoteLink();
 }
 
 }  // namespace st

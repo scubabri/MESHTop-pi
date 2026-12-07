@@ -1,0 +1,8 @@
+# Optional stable name for one Heltec companion on USB.
+# Heltec V3 is usually CP210x (10c4:ea60). Some cables/boards are CH340 (1a86:7523)
+# or the ESP32-S3 USB-JTAG port (303a:1001). If more than one of these is plugged in,
+# /dev/meshtop points at whichever udev adds last. Remove this file if you do not want the symlink.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="meshtop", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="meshtop", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5523", SYMLINK+="meshtop", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="meshtop", GROUP="dialout", MODE="0660"
