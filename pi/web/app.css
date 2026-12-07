@@ -122,22 +122,23 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
 }
 #mapwrap { position: relative; }
 .map-feed {
-  position: absolute; left: 12px; bottom: 8px; width: min(380px, calc(100% - 24px));
-  max-height: calc(100% - 16px); overflow: auto; z-index: 500; box-shadow: var(--shadow);
-  text-align: left;
+  position: absolute; left: 12px; top: 122px; width: min(360px, calc(100% - 24px));
+  max-height: min(42vh, calc(100% - 132px));
+  overflow: hidden; z-index: 420; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; text-align: left;
 }
-.map-feed.collapsed { width: auto; max-height: none; overflow: hidden; padding: 0; }
-.map-feed.collapsed .map-feed-body { display: none; }
+.map-feed.menu-open { max-height: calc(100% - 132px); }
+.map-feed-body { min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .feed-toggle {
-  background: transparent; border: 0; color: var(--text); padding: 6px 10px; text-align: left;
-  width: 100%; position: sticky; top: 0; z-index: 1; background: var(--panel);
+  background: var(--panel); border: 0; color: var(--text); padding: 8px 10px; text-align: left;
+  width: 100%; flex: 0 0 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.map-feed.collapsed .feed-toggle { width: auto; background: transparent; }
 /* The Live menu is not a settings form. Global label { flex-direction: column } must not apply. */
 .live-pop {
   display: grid; gap: 8px; padding: 2px 10px 10px; text-align: left;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line); max-height: 60vh; overflow: auto; flex: 0 1 auto;
 }
+.map-feed:not(.menu-open) .live-pop { display: none; }
 .live-pop label {
   display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
   gap: 8px; width: auto; margin: 0; text-align: left; color: var(--text); font-size: 13px;
@@ -150,15 +151,45 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
 }
 .live-chips, .live-seg { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-start; }
 .live-chips button, .live-seg button {
-  width: auto; white-space: nowrap; background: transparent; color: var(--muted);
-  border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 12px;
+  width: auto; white-space: nowrap; background: transparent; color: var(--text);
+  border: 1px solid #9eb0c4; border-radius: 999px; padding: 3px 10px; font-size: 12px;
 }
 .live-seg { flex-wrap: nowrap; }
 .live-seg button { flex: 1 1 0; border-radius: 8px; text-align: center; }
 .live-chips button.on, .live-seg button.on {
-  background: #3a2c12; color: var(--amber); border-color: var(--amber);
+  background: #3a2c12; color: #f3d7a2; border-color: var(--amber);
 }
-.live-channels { display: grid; gap: 2px; overflow: visible; }
+.live-ch-wrap { position: relative; }
+.live-ch-btn {
+  width: 100%; text-align: left; background: #0c1218; color: var(--text);
+  border: 1px solid #9eb0c4; border-radius: 6px; padding: 5px 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.live-ch-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.live-ch-chips:empty { display: none; }
+.live-ch-chips button {
+  background: #243044; color: var(--text); border: 1px solid #9eb0c4; border-radius: 999px;
+  padding: 2px 8px; font-size: 12px;
+}
+.live-ch-menu {
+  display: grid; gap: 6px; background: #0c1218; border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px; max-height: 240px; overflow: auto;
+}
+.map-feed.ch-open, .map-feed.ch-open .map-feed-body, .map-feed.ch-open .live-pop { overflow: visible; }
+.live-ch-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 8;
+  box-shadow: var(--shadow);
+}
+.live-ch-menu[hidden] { display: none !important; }
+.live-ch-menu input { width: 100%; }
+.live-ch-list { display: grid; gap: 1px; }
+.live-ch-sec { color: var(--muted); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; padding: 6px 4px 2px; }
+.live-ch-list button {
+  display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px;
+  width: 100%; background: transparent; border: 0; color: var(--text); text-align: left; padding: 4px;
+}
+.live-ch-list .tick { width: 1em; flex: 0 0 auto; color: var(--amber); font-weight: 700; }
+#mapwrap.menu-open .map-filter { max-height: calc(100% - 122px - 16px); }
 .leaflet-container { background: #0e1620; font: inherit; }
 .leaflet-fx-pane, canvas.map-fx, .leaflet-paths-pane { pointer-events: none; }
 .leaflet-marker-icon.node-pin { font-size: var(--pin-font, 13px); }
@@ -306,7 +337,6 @@ dd { margin: 0; }
   background: #141c26ee; color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; box-shadow: var(--shadow); font-size: 12px;
 }
-#mapwrap.feed-open .map-filter { max-height: calc(100% - 78px - 34vh - 16px); }
 .map-filter .body { display: none; padding: 8px; }
 .map-filter.open .body { display: grid; gap: 6px; }
 #mapfilterbtn { width: 100%; background: transparent; border: 0; color: var(--text); text-align: left; padding: 6px 8px; }
@@ -361,6 +391,9 @@ dd { margin: 0; }
   nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
   nav button { white-space: nowrap; }
   .split { grid-template-columns: 1fr; }
+  #mapwrap { min-height: 0; }
   #map { height: calc(100vh - 112px); }
+  .map-feed { max-height: calc(100vh - 112px - 130px); }
+  .map-feed:not(.menu-open) { max-height: min(42vh, calc(100vh - 112px - 130px)); }
   dl { grid-template-columns: 1fr; }
 }

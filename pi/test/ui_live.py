@@ -199,7 +199,7 @@ def main():
             except Exception:
                 pass
             time.sleep(0.15)
-        cdp.ev("try { localStorage.removeItem('meshtop-map-filter'); localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-feed-open'); localStorage.removeItem('meshtop-map-view'); } catch (e) {}")
+        cdp.ev("try { localStorage.removeItem('meshtop-map-filter'); localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-feed-open'); localStorage.removeItem('meshtop-live-menu'); localStorage.removeItem('meshtop-map-view'); } catch (e) {}")
         cdp.call("Page.reload", ignoreCache=True)
         time.sleep(0.8)
         wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 15, "badge demo")
@@ -272,22 +272,22 @@ def main():
           ];
           if (!S.radio) S.radio = {};
           S.radio.channels = [{idx:0, name:'Public'}, {idx:1, name:'#hamradio'}, {idx:2, name:'#utah'}];
-          feedOpen = true;
+          liveMenuOpen = true;
+          liveChOpen = true;
           liveF = defaultLiveFilter();
           saveLiveFilter();
           refreshMapLive();
-          var names = Array.from(document.querySelectorAll('#livechans [data-ch]')).map(function (el) { return el.dataset.ch; });
-          function box(name) {
-            var row = null;
-            document.querySelectorAll('#livechans [data-ch]').forEach(function (el) { if (el.dataset.ch === name) row = el; });
-            return row && row.querySelector('input');
+          var names = Array.from(document.querySelectorAll('#livechlist [data-ch]')).map(function (el) { return el.dataset.ch; });
+          var radioFirst = names.indexOf('Public') === 0 && names.indexOf('Public') < names.indexOf('#hamradio');
+          function row(name) {
+            var found = null;
+            document.querySelectorAll('#livechlist [data-ch]').forEach(function (el) { if (el.dataset.ch === name) found = el; });
+            return found;
           }
-          var pub = box('Public');
-          var ham = box('#hamradio');
-          pub.checked = true;
-          pub.dispatchEvent(new Event('change', {bubbles:true}));
-          ham.checked = true;
-          ham.dispatchEvent(new Event('change', {bubbles:true}));
+          var pub = row('Public');
+          var ham = row('#hamradio');
+          pub.click();
+          ham.click();
           var header = document.getElementById('feedtoggle').textContent;
           var rows = document.getElementById('liverows').textContent;
           pub.dataset.keep = 'stay';
@@ -312,18 +312,36 @@ def main():
           var inRad = document.getElementById('liverows').textContent;
           liveF = loadLiveFilter();
           var roundTrip = selectedChannels().join('|');
-          var row = document.querySelector('#livechans [data-ch="Public"]');
-          var ib = row.querySelector('input').getBoundingClientRect();
-          var sb = row.querySelector('span').getBoundingClientRect();
-          var sameLine = Math.abs(ib.top - sb.top) < 8 && ib.right <= sb.left + 4;
-          var pop = document.getElementById('livefilter').getBoundingClientRect();
-          var map = document.getElementById('mapwrap').getBoundingClientRect();
-          var inside = pop.bottom <= map.bottom + 1 && pop.left >= map.left - 1;
+          var prow = document.querySelector('#livechlist [data-ch="Public"]');
+          var ib = prow.querySelector('.tick').getBoundingClientRect();
+          var sb = prow.querySelector('.nm').getBoundingClientRect();
+          var sameLine = Math.abs(ib.top - sb.top) < 8 && ib.right <= sb.left + 8;
+          function boxOf(el) { return el ? el.getBoundingClientRect() : null; }
+          function hit(a, b) {
+            if (!a || !b || a.width < 1 || b.width < 1) return false;
+            return a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+          }
+          var pop = boxOf(document.getElementById('livefilter'));
+          var head = boxOf(document.getElementById('feedtoggle'));
+          var zoom = boxOf(document.querySelector('.leaflet-control-zoom'));
+          var filt = boxOf(document.getElementById('mapfilterbtn'));
+          var mapb = boxOf(document.getElementById('mapwrap'));
+          var inside = head.top >= mapb.top && head.bottom <= mapb.bottom + 1 && pop.top >= head.bottom - 4 && pop.left >= mapb.left - 1 && pop.right <= mapb.right + 1;
+          var clear = !hit(zoom, head) && !hit(zoom, pop) && !hit(filt, head) && !hit(filt, pop);
+          var chip = (document.getElementById('livechchips') || {}).textContent || '';
+          var collapsedHdr = '';
+          document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+          var collapsed = document.getElementById('mapfeed').classList.contains('menu-open') === false;
+          var rowsStay = !!document.getElementById('liverows');
+          collapsedHdr = document.getElementById('feedtoggle').textContent;
+          var remembered = localStorage.getItem('meshtop-live-menu') === '0';
+          document.getElementById('feedtoggle').click();
+          var opened = document.getElementById('mapfeed').classList.contains('menu-open') === true;
           S.feed = saved;
           S.radio.channels = savedCh;
           liveF = defaultLiveFilter();
-          feedOpen = false;
-          try { localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-feed-open'); } catch (e) {}
+          setLiveMenu(false);
+          try { localStorage.removeItem('meshtop-live-filter'); localStorage.removeItem('meshtop-live-menu'); } catch (e) {}
           refreshMapLive();
           return {
             names: names, header: header, hasPub: rows.indexOf('hello pub') >= 0, hasHam: rows.indexOf('cq') >= 0,
@@ -332,16 +350,20 @@ def main():
             channels: stored.channels, withAdv: withAdv, hdr2: hdr2,
             radioHidesScope: radioOnly.indexOf('from scope') < 0 && radioOnly.indexOf('hello pub') >= 0,
             radiusHidesFar: inRad.indexOf('far out') < 0 && inRad.indexOf('cq') >= 0,
-            roundTrip: roundTrip, sameLine: sameLine, inside: inside
+            roundTrip: roundTrip, sameLine: sameLine, inside: inside, clear: clear, radioFirst: radioFirst,
+            pop: pop && {t: pop.top, b: pop.bottom, h: pop.height}, map: mapb && {t: mapb.top, b: mapb.bottom, h: mapb.height},
+            chip: chip, collapsed: collapsed, rowsStay: rowsStay, collapsedHdr: collapsedHdr, remembered: remembered, opened: opened
           };
         })()""")
         check(live and live["hasPub"] and live["hasHam"] and live["noUtah"] and live["noDan"] and live["noAck"] and live["noReq"]
-              and live["header"] == "Live · Public, #hamradio ▾" and live["still"] and live["later"] and live["withAdv"]
+              and live["header"] == "Live ▴ · 1 type · Public, #hamradio" and live["still"] and live["later"] and live["withAdv"]
               and "Public" in (live.get("channels") or []) and "#hamradio" in (live.get("channels") or [])
               and "Public" in (live.get("names") or []) and "#hamradio" in (live.get("names") or []) and "#utah" in (live.get("names") or [])
-              and "2 types" in (live.get("hdr2") or "") and live.get("radioHidesScope") and live.get("radiusHidesFar")
+              and live.get("radioFirst") and "2 types" in (live.get("hdr2") or "") and live.get("radioHidesScope") and live.get("radiusHidesFar")
               and live.get("roundTrip") == "Public|#hamradio"
-              and live.get("sameLine") and live.get("inside"),
+              and live.get("sameLine") and live.get("inside") and live.get("clear")
+              and "Public" in (live.get("chip") or "") and live.get("collapsed") and live.get("rowsStay")
+              and live.get("collapsedHdr", "").startswith("Live ▾") and live.get("remembered") and live.get("opened"),
               f"ticking Public and #hamradio shows only those channel rows ({live})")
         above = cdp.ev("""(() => {
           var paths = map.getPane('paths');
