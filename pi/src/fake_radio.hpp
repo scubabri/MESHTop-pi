@@ -15,6 +15,8 @@ class FakeRadio {
   int fwCode = 9;
   std::string fwVersion = "v1.10.0";
   int pathHashMode = 0;       // 0/1/2 once the firmware is new enough to store it
+  int autoaddConfig = 0x1F;   // overwrite oldest + all four types (CMD 58/59, fw 10+)
+  int autoaddMaxHops = 2;     // 0 = no limit, 1 = direct, N = up to N-1 hops
   bool rejectPathHash = false;
   bool pending() const { return !out_.empty(); }
   bool take(std::vector<uint8_t> &frame);

@@ -72,6 +72,18 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
       r.push_back(0);  // repeater flag, v9+
       if (fwCode >= 10) r.push_back((uint8_t)pathHashMode);  // path_hash_mode, v10+
       break;
+    case 59:  // CMD_GET_AUTOADD_CONFIG
+      if (fwCode < 10) r = {1, 6};
+      else r = {25, (uint8_t)autoaddConfig, (uint8_t)autoaddMaxHops};
+      break;
+    case 58:  // CMD_SET_AUTOADD_CONFIG [58, bitmask, optional max hops]
+      if (fwCode < 10 || c.size() < 2) r = {1, 6};
+      else {
+        autoaddConfig = c[1];
+        if (c.size() >= 3) autoaddMaxHops = c[2] > 64 ? 64 : c[2];
+        r = {0};
+      }
+      break;
     case 61:  // CMD_SET_PATH_HASH_MODE [61, 0, mode]
       if (fwCode < 10 || c.size() < 3 || c[1] != 0 || c[2] >= 3 || rejectPathHash) r = {1, 6};
       else {
@@ -107,6 +119,8 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
       out_.push_back(contactFrame(3, 0x44, "Tower-RPT", 2, 1, 41.75, -88.15, now()));
       out_.push_back(contactFrame(3, 0x55, "Chicagoland Room", 3, 2, 41.88, -87.63, now()));
       out_.push_back(contactFrame(3, 0x66, "Sarah HT", 1, 3, 0, 0, now()));
+      // Heard advert that is not in the table. PUSH_CODE_NEW_ADVERT (0x8A).
+      out_.push_back(contactFrame(0x8A, 0x77, "Lakeshore Sensor", 4, 1, 41.86, -87.61, now()));
       r = {4};
       p32(r, 0);
       break;

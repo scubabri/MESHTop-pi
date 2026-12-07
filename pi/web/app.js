@@ -10,6 +10,8 @@ let seenToast = 0;
 let toastedUpTo = 0;
 let primedToasts = false;
 let meshTab = "chats";
+let meshCType = "all";
+let meshCHeard = "all";
 let openConv = "";
 let openChan = "";
 let pickedRepeater = "";
@@ -267,7 +269,8 @@ function viewSig() {
     const ch = (r.channels || []).map((c) => c.idx + ":" + c.name).join(",");
     return ["settings", s.source, s.server, s.area, s.radiusMi, s.transport, s.serialDevice, s.demo ? 1 : 0,
       s.phoneMode ? 1 : 0, s.mapStyle, s.traceMin, r.state, r.fw, r.fwCode, r.pathHashKnown ? 1 : 0, r.pathHashBytes,
-      r.selfName, r.manualAdd, r.locPolicy, r.freq, r.sf, r.txPower, ch, (r.contacts || []).length].join("|");
+      r.selfName, r.manualAdd, r.autoaddKnown ? 1 : 0, r.autoaddConfig || 0, r.autoaddMaxHops || 0, r.maxContacts || 0,
+      r.locPolicy, r.freq, r.sf, r.txPower, ch, (r.contacts || []).length].join("|");
   }
   if (screen === "packets") {
     const last = rawLog.length ? rawLog[rawLog.length - 1].seq : 0;
@@ -304,8 +307,9 @@ function viewSig() {
     const omsgs = (open && open.msgs) || [];
     const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
     const opaths = olast && olast.paths ? olast.paths.length : 0;
+    const favs = (r.contacts || []).reduce((n, c) => n + (c.fav ? 1 : 0), 0);
     return ["mesh", meshTab, openConv, r.state, convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
-      (r.contacts || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
+      (r.contacts || []).length, favs, (r.discovered || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
     const w = S.weather || {};
@@ -2736,15 +2740,39 @@ function meshChats(r) {
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
 function meshContacts(r) {
-  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  const day = 86400000;
+  const heardOk = (c) => {
+    const age = c.last ? now - Number(c.last) : Infinity;
+    if (meshCHeard === "1d") return age <= day;
+    if (meshCHeard === "7d") return age <= 7 * day;
+    if (meshCHeard === "30d") return age <= 30 * day;
+    if (meshCHeard === "older") return !c.last || age > 30 * day;
+    return true;
+  };
+  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => (meshCType === "all" || String(c.type) === meshCType) && heardOk(c)).map((c) => "<div class='contact'><label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'><b>" + esc(c.name) + "</b></label> <span class='small'>" +
     ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
+    (c.last ? " · " + ago(c.last) : " · never heard") +
     "</span><div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
-  return "<div class='pad row'>" + sortButton("mesh-contacts") + "</div><div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts yet. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>";
+  const found = (r.discovered || []).map((d) => "<div class='contact'><b>" + esc(d.name || d.key.slice(0, 8)) + "</b> <span class='small'>" +
+    (["", "companion", "repeater", "room", "sensor"][d.type] || "node") + "</span>" +
+    "<div class='row' style='margin-top:6px'><button class='btn' data-act='add' data-k='" + esc(d.key) + "'>Add to contacts</button></div></div>").join("");
+  const types = [["all", "All types"], ["1", "Companions"], ["2", "Repeaters"], ["3", "Rooms"], ["4", "Sensors"]];
+  const heard = [["all", "Any time"], ["1d", "Heard in 1 day"], ["7d", "Heard in 7 days"], ["30d", "Heard in 30 days"], ["older", "Not heard in 30 days"]];
+  return "<div class='pad row'>" + sortButton("mesh-contacts") +
+    "<label>Type<select id='mctype'>" + types.map(([v, lab]) => "<option value='" + v + "'" + (meshCType === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+    "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label></div>" +
+    "<div class='pad row'><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
+    "<label class='row'>Not heard in <input id='mcdays' type='number' min='1' value='30' style='width:4em'> days <button type='button' class='btn' id='mcstale'>Delete non-favourites</button></label>" +
+    "<button type='button' class='btn' id='mcwipe'>Remove all non-favourite contacts</button></div>" +
+    "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts match. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>" +
+    "<div class='pad'><h2>Recently heard, not in contacts</h2><p class='small'>Adverts this radio heard that are not in its contact table.</p></div>" +
+    "<div class='list' id='mcfound'>" + (found || "<div class='pad muted'>None right now.</div>") + "</div>";
 }
 function meshRepeaters(r) {
   const reps = timeSort((r.contacts || []).filter((c) => c.type === 2 || c.type === 3), (c) => c.last, "mesh-repeaters");
@@ -3030,8 +3058,39 @@ function wireMesh(r) {
       if (r.contacts) r.contacts = r.contacts.filter((x) => x.key !== k);
       send({ op: "remove", key: k });
       renderMesh();
+    } else if (b.dataset.act === "add") {
+      send({ op: "contactAdd", key: k });
+      if (r.discovered) r.discovered = r.discovered.filter((x) => x.key !== k);
+      toast("Adding to contacts", "");
+      renderMesh();
     }
   });
+  const mctype = document.getElementById("mctype");
+  if (mctype) mctype.onchange = () => { meshCType = mctype.value; renderMesh(); };
+  const mcheard = document.getElementById("mcheard");
+  if (mcheard) mcheard.onchange = () => { meshCHeard = mcheard.value; renderMesh(); };
+  const selectedKeys = () => [...document.querySelectorAll("#meshcontacts .csel:checked")].map((el) => el.dataset.k);
+  const dropKeys = (keys, label) => {
+    if (!keys.length) { toast("No contacts selected", ""); return; }
+    if (!confirm(label)) return;
+    if (r.contacts) r.contacts = r.contacts.filter((x) => keys.indexOf(x.key) < 0);
+    send({ op: "contactsRemove", keys: keys });
+    renderMesh();
+  };
+  const bulk = document.getElementById("mcbulk");
+  if (bulk) bulk.onclick = () => dropKeys(selectedKeys(), "Remove the selected contacts from the radio?");
+  const stale = document.getElementById("mcstale");
+  if (stale) stale.onclick = () => {
+    const days = Math.max(1, Number(document.getElementById("mcdays").value) || 30);
+    const cut = ((S && S.now) ? Number(S.now) : Date.now()) - days * 86400000;
+    const keys = (r.contacts || []).filter((c) => !c.fav && (!c.last || Number(c.last) < cut)).map((c) => c.key);
+    dropKeys(keys, "Delete " + keys.length + " non-favourite contacts not heard in " + days + " days?");
+  };
+  const wipe = document.getElementById("mcwipe");
+  if (wipe) wipe.onclick = () => {
+    const keys = (r.contacts || []).filter((c) => !c.fav).map((c) => c.key);
+    dropKeys(keys, "Remove all " + keys.length + " non-favourite contacts from the radio? Favourites stay. This cannot be undone.");
+  };
   const rep = $("#rep");
   if (rep) rep.onchange = () => { pickedRepeater = rep.value; renderMesh(); };
   const key = pickedRepeater;
@@ -3275,6 +3334,51 @@ function reqField(name, label, inner) {
   return "<label id='f-" + name + "' data-req='" + name + "'>" + esc(label) +
     "<span class='need-hint'>Required</span>" + inner + "</label>";
 }
+function contactPolicy(r) {
+  r = r || {};
+  const cfg = Number(r.autoaddConfig) || 0;
+  const manual = Number(r.manualAdd) || 0;
+  if (!r.autoaddKnown) return { on: manual === 0, chat: true, repeater: true, room: true, sensor: true, overwrite: !!(cfg & 1), maxHops: Number(r.autoaddMaxHops) || 0 };
+  if (manual === 0) return { on: true, chat: true, repeater: true, room: true, sensor: true, overwrite: !!(cfg & 1), maxHops: Number(r.autoaddMaxHops) || 0 };
+  const bits = cfg & 0x1e;
+  return {
+    on: bits !== 0, chat: !!(cfg & 0x02), repeater: !!(cfg & 0x04), room: !!(cfg & 0x08), sensor: !!(cfg & 0x10),
+    overwrite: !!(cfg & 1), maxHops: Number(r.autoaddMaxHops) || 0
+  };
+}
+function contactCard(r, saveRow, head) {
+  const linked = radioLinked(r);
+  const pol = contactPolicy(r);
+  const advanced = !!(r.autoaddKnown);
+  const hopsOk = !!(r.autoaddHopsKnown);
+  const off = linked ? "" : " disabled";
+  const adv = linked && advanced ? "" : " disabled";
+  const hop = linked && hopsOk ? "" : " disabled";
+  const n = (r.contacts || []).length;
+  const max = Number(r.maxContacts) || 0;
+  const pct = max ? Math.min(100, Math.round((100 * n) / max)) : 0;
+  const near = max && n * 10 >= max * 9;
+  let note = "Auto-add uses the companion's contact table. Favourite contacts are never overwritten.";
+  if (!linked) note = "Connect the companion radio to read the contact settings.";
+  else if (r.autoaddUnsupported) note = "This radio's firmware does not support auto-add types, overwrite, or a hop limit. The on/off switch still works.";
+  else if (!r.autoaddKnown) note = "Reading auto-add settings from the radio.";
+  else if (!hopsOk) note += " This firmware does not report a hop limit.";
+  const gauge = max
+    ? "<div class='gauge' title='" + n + " of " + max + "'><span style='width:" + pct + "%'" + (near ? " class='warn'" : "") + "></span></div><p class='small" + (near ? " warn" : "") + "'>" + n + " / " + max + " contacts" + (near ? " · nearly full" : "") + "</p>"
+    : "<p class='small'>" + n + " contacts</p>";
+  return "<section class='card set-sec' id='sec-contacts' data-sec='contacts'>" + head("contacts", "Contacts") +
+    "<p class='small'>" + note + "</p>" + gauge +
+    "<form class='grid' id='form-contacts' data-sec='contacts'>" +
+    "<label class='row'><input name='on' type='checkbox'" + (pol.on ? " checked" : "") + off + "> Auto-add contacts</label>" +
+    "<label class='row'><input name='chat' type='checkbox'" + (pol.chat ? " checked" : "") + adv + "> Companions / chat</label>" +
+    "<label class='row'><input name='repeater' type='checkbox'" + (pol.repeater ? " checked" : "") + adv + "> Repeaters</label>" +
+    "<label class='row'><input name='room' type='checkbox'" + (pol.room ? " checked" : "") + adv + "> Room servers</label>" +
+    "<label class='row'><input name='sensor' type='checkbox'" + (pol.sensor ? " checked" : "") + adv + "> Sensors</label>" +
+    "<label class='row'><input name='overwrite' type='checkbox'" + (pol.overwrite ? " checked" : "") + adv + "> Overwrite oldest non-favourite when full</label>" +
+    "<label>Max hops for auto-add<input name='maxHops' type='number' min='0' max='64' value='" + pol.maxHops + "'" + hop + "></label>" +
+    "<p class='small'>0 means no hop limit. 1 is direct only (0 hops). 2 allows one hop.</p>" +
+    saveRow + "</form></section>";
+}
 function renderSettings() {
   const s = S.settings || {};
   const r = S.radio || {};
@@ -3333,10 +3437,10 @@ function renderSettings() {
     "<label id='f-lon' data-req='lon'>Longitude<input name='lon' type='number' step='0.000001' value='" + (r.hasLoc ? r.lon : "") + "'></label></div>" +
     chk("share", "Include this position when you say hello", !!r.locPolicy) +
     "<div class='row'><button type='button' class='btn act' id='rdarea'>Use area location</button></div>" +
-    chk("autoadd", "Add radios you hear to contacts automatically", !r.manualAdd) +
     saveRow + "</form>" +
     "<div class='row'><button type='button' class='btn act' id='rdnear'>Hello nearby (zero hop)</button>" +
     "<button type='button' class='btn act' id='rdflood'>Hello everywhere (flood)</button></div></section>" +
+    contactCard(r, saveRow, head) +
     "<section class='card set-sec' id='sec-lora' data-sec='lora'>" + head("lora", "LoRa") +
     "<p class='small'>Everyone nearby has to use the same region, or you will not hear each other. A preset fills the numbers. Save is what sends them to the radio.</p>" +
     "<form class='grid' id='form-lora' data-sec='lora'>" +
@@ -3431,14 +3535,27 @@ function renderSettings() {
       send({ op: "pathhash", bytes: Number(v.pathHash) });
     }
     send({ op: "location", share: v.share === "1", lat: Number(v.lat), lon: Number(v.lon) });
-    send({ op: "autoadd", on: v.autoadd === "1" });
     if (S.radio) {
       S.radio.selfName = v.selfName;
       S.radio.locPolicy = v.share === "1" ? 1 : 0;
-      S.radio.manualAdd = v.autoadd === "1" ? 0 : 1;
       if (v.lat !== "" && v.lon !== "") { S.radio.lat = Number(v.lat); S.radio.lon = Number(v.lon); S.radio.hasLoc = true; }
     }
     toast("Saving radio identity", "");
+  });
+  bindSection(document.getElementById("form-contacts"), (v) => {
+    if (!radioLinked(S.radio || {})) { noteSection("contacts", "The radio is not connected", false); return false; }
+    send({
+      op: "autoaddconfig", on: v.on === "1", chat: v.chat === "1", repeater: v.repeater === "1",
+      room: v.room === "1", sensor: v.sensor === "1", overwrite: v.overwrite === "1", maxHops: Number(v.maxHops) || 0
+    });
+    if (S.radio) {
+      const on = v.on === "1";
+      const types = (v.chat === "1" ? 0x02 : 0) | (v.repeater === "1" ? 0x04 : 0) | (v.room === "1" ? 0x08 : 0) | (v.sensor === "1" ? 0x10 : 0);
+      S.radio.manualAdd = on && !S.radio.autoaddKnown ? 0 : 1;
+      if (S.radio.autoaddKnown) S.radio.autoaddConfig = (v.overwrite === "1" ? 1 : 0) | (on ? types : 0);
+      if (S.radio.autoaddHopsKnown) S.radio.autoaddMaxHops = Number(v.maxHops) || 0;
+    }
+    toast("Saving contact settings", "");
   });
   bindSection(document.getElementById("form-lora"), (v) => {
     const freq = Number(v.freq), bw = Number(v.bw), sf = Number(v.sf), cr = Number(v.cr), dbm = Number(v.txPower);

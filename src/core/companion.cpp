@@ -42,6 +42,10 @@ enum : uint8_t {
   CMD_SEND_CONTROL_DATA = 55,  // v8+
   CMD_GET_STATS = 56,          // v8+, second byte = stats type
   CMD_SET_PATH_HASH_MODE = 61, // [61, 0, mode]; mode 0/1/2 = 1/2/3-byte path hashes. MyMesh.cpp (companion 1.14+, FIRMWARE_VER_CODE 10)
+  // MyMesh.cpp: bitmask then optional max hops. Response RESP_CODE_AUTOADD_CONFIG (25) is config, max hops.
+  CMD_SET_AUTOADD_CONFIG = 58,
+  CMD_GET_AUTOADD_CONFIG = 59,
+  RESP_AUTOADD_CONFIG = 25,
 
   RESP_OK = 0,
   RESP_ERR = 1,
@@ -195,6 +199,9 @@ void Companion::connected() {
   channels.clear();
   selfInfoValid = false;
   pathHashKnown = false;
+  autoaddKnown = false;
+  autoaddUnsupported = false;
+  autoaddHopsKnown = false;
   pathHashMode = -1;
   setState(R_SYNCING, "Connected, syncing...");
   queue({{CMD_DEVICE_QUERY, 3}, K_QUERY});
@@ -244,6 +251,7 @@ void Companion::tick() {
     if (c.kind == K_SEND_CH || c.kind == K_SEND_DM)
       if (Conv *cv = conv(c.convId))
         if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = MS_FAILED;
+    if (c.kind == K_AUTOADD) autoaddUnsupported = true;
     if (!c.errMsg.empty()) toast(false, c.errMsg + " (radio didn't answer)");
     done();
   }
@@ -984,6 +992,113 @@ void Companion::setAutoAdd(bool autoAdd) {
            if (onChange) onChange();
          });
 }
+void Companion::requestAutoAdd() {
+  if (fwCode < 10 || (state != R_READY && state != R_SYNCING)) return;
+  for (auto &c : outbox_)
+    if (c.kind == K_AUTOADD) return;
+  Cmd c;
+  c.kind = K_AUTOADD;
+  c.bytes = {CMD_GET_AUTOADD_CONFIG};
+  queue(std::move(c));
+}
+void Companion::setContactPolicy(bool on, uint8_t typeBits, bool overwrite, int maxHops) {
+  typeBits = (uint8_t)(typeBits & (0x02 | 0x04 | 0x08 | 0x10));
+  // manual_add bit 0 clear means add every type. Bit 0 set means only the types in autoadd_config.
+  uint8_t manual = 1;
+  if (on && !autoaddKnown) manual = 0;
+  else if (on) manual = 1;
+  uint8_t cfg = (uint8_t)((overwrite ? 0x01 : 0) | (on ? typeBits : 0));
+  if (maxHops < 0) maxHops = 0;
+  if (maxHops > 64) maxHops = 64;
+  std::vector<uint8_t> o = {CMD_SET_OTHER_PARAMS, manual, telemetry, locPolicy, multiAcks};
+  simple(o, "", "Couldn't change auto-add", [this, manual]() { manualAdd = manual; });
+  if (!autoaddKnown) return;
+  Cmd c;
+  c.kind = K_SIMPLE;
+  c.bytes = {CMD_SET_AUTOADD_CONFIG, cfg};
+  if (autoaddHopsKnown) c.bytes.push_back((uint8_t)maxHops);
+  c.okMsg = on ? "Contact auto-add saved" : "Auto-add turned off";
+  c.errMsg = "The radio rejected the auto-add settings";
+  uint8_t hops = (uint8_t)maxHops;
+  c.onOk = [this, cfg, hops]() {
+    autoaddConfig = cfg;
+    if (autoaddHopsKnown) autoaddMaxHops = hops;
+    if (onChange) onChange();
+  };
+  queue(std::move(c));
+}
+void Companion::noteAdvert(const std::string &key, const std::string &name, uint8_t type, bool hasLoc, double lat, double lon, const uint8_t *raw, size_t rawLen) {
+  if (key.size() < 8) return;
+  if (contactByPrefix(key)) {
+    discovered.erase(std::remove_if(discovered.begin(), discovered.end(), [&](const HeardAdvert &d) { return d.key == key; }), discovered.end());
+    return;
+  }
+  for (auto it = discovered.begin(); it != discovered.end(); ++it) {
+    if (it->key != key) continue;
+    if (!name.empty()) it->name = name;
+    if (type) it->type = type;
+    it->at = now();
+    if (hasLoc) { it->hasLoc = true; it->lat = lat; it->lon = lon; }
+    if (raw && rawLen) it->raw.assign(raw, raw + rawLen);
+    if (it != discovered.begin()) {
+      HeardAdvert d = std::move(*it);
+      discovered.erase(it);
+      discovered.insert(discovered.begin(), std::move(d));
+    }
+    return;
+  }
+  HeardAdvert d;
+  d.key = key;
+  d.name = name;
+  d.type = type ? type : 1;
+  d.at = now();
+  d.hasLoc = hasLoc;
+  d.lat = lat;
+  d.lon = lon;
+  if (raw && rawLen) d.raw.assign(raw, raw + rawLen);
+  discovered.insert(discovered.begin(), std::move(d));
+  if (discovered.size() > 40) discovered.pop_back();
+}
+void Companion::addDiscovered(const std::string &key) {
+  HeardAdvert *h = nullptr;
+  for (auto &d : discovered)
+    if (d.key == key) h = &d;
+  if (!h) {
+    toast(false, "That advert is no longer in the heard list");
+    return;
+  }
+  std::vector<uint8_t> f;
+  if (h->raw.size() >= 1 + 32 + 3 + 64 + 32 + 16) {
+    f.assign(h->raw.begin(), h->raw.end());
+    f[0] = CMD_ADD_UPDATE_CONTACT;
+  } else {
+    f.assign(1 + 32 + 3 + 64 + 32 + 16, 0);
+    f[0] = CMD_ADD_UPDATE_CONTACT;
+    putKey(f, h->key);
+    // putKey appends; rebuild properly
+    f.clear();
+    f.push_back(CMD_ADD_UPDATE_CONTACT);
+    for (size_t i = 0; i + 1 < h->key.size() && f.size() < 1 + 32; i += 2)
+      f.push_back((uint8_t)strtol(h->key.substr(i, 2).c_str(), nullptr, 16));
+    while (f.size() < 1 + 32) f.push_back(0);
+    f.push_back(h->type ? h->type : 1);
+    f.push_back(0);
+    f.push_back(0xFF);
+    f.resize(1 + 32 + 3 + 64, 0);
+    for (size_t i = 0; i < h->name.size() && i < 32; i++) f.push_back((uint8_t)h->name[i]);
+    while (f.size() < 1 + 32 + 3 + 64 + 32) f.push_back(0);
+    put32(f, (uint32_t)(now() / 1000));
+    put32(f, h->hasLoc ? (uint32_t)(int32_t)(h->lat * 1e6) : 0);
+    put32(f, h->hasLoc ? (uint32_t)(int32_t)(h->lon * 1e6) : 0);
+    put32(f, (uint32_t)(now() / 1000));
+  }
+  std::string nm = h->name.empty() ? h->key.substr(0, 8) : h->name;
+  std::string k = h->key;
+  simple(f, "Added " + nm, "Couldn't add " + nm, [this, k]() {
+    discovered.erase(std::remove_if(discovered.begin(), discovered.end(), [&](const HeardAdvert &d) { return d.key == k; }), discovered.end());
+    refreshContacts();
+  });
+}
 void Companion::setPin(uint32_t pin) {
   std::vector<uint8_t> v = {CMD_SET_DEVICE_PIN};
   put32(v, pin);
@@ -1363,7 +1478,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       parseContact(d, n, c);
       if (!c.key.empty()) {
         if (RContact *old = contactByPrefix(c.key)) *old = c;
-        else contacts.push_back(c);
+        else noteAdvert(c.key.str(), c.name.str(), c.type, c.hasLoc, c.lat, c.lon, d, n);
         if (onChange) onChange();
       }
       return;
@@ -1381,7 +1496,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       }
       return;
     case PUSH_CONTACTS_FULL:
-      toast(false, "Your radio's contact list is full. Remove some people or repeaters.");
+      toast(false, "Contact table is full" + (maxContacts > 0 ? " (" + std::to_string((int)contacts.size()) + " / " + std::to_string(maxContacts) + ")" : "") + ". Remove some, or turn on Overwrite oldest.");
       return;
     case PUSH_LOGIN_SUCCESS:
     case PUSH_LOGIN_FAIL:
@@ -1511,6 +1626,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
   switch (code) {
     case RESP_DEVICE_INFO:
       if (n >= 2) fwCode = d[1];
+      if (n >= 3 && d[2] > 0) maxContacts = std::min(350, (int)d[2] * 2);
       if (n >= 4) maxChannels = std::max(1, std::min<int>(d[3], 40));
       if (n >= 80) {
         model = cstr(d + 20, 40);
@@ -1528,6 +1644,19 @@ void Companion::frame(const uint8_t *d, size_t n) {
       // The port can still be marked Connecting when this reply arrives. Move
       // to Syncing before done() so the rest of the queued handshake is sent.
       promoteLink();
+      if (fwCode > 0 && fwCode < 10) autoaddUnsupported = true;
+      else if (fwCode >= 10) requestAutoAdd();
+      done();
+      if (onChange) onChange();
+      break;
+    case RESP_AUTOADD_CONFIG:
+      if (n >= 2) {
+        autoaddKnown = true;
+        autoaddUnsupported = false;
+        autoaddConfig = d[1];
+        autoaddHopsKnown = n >= 3;
+        if (n >= 3) autoaddMaxHops = d[2] > 64 ? 64 : d[2];
+      }
       done();
       if (onChange) onChange();
       break;
@@ -1765,6 +1894,13 @@ void Companion::frame(const uint8_t *d, size_t n) {
     case RESP_ERR: {
       if (outbox_.empty()) break;  // nothing was waiting for it
       Cmd c = outbox_.front();
+      if (c.kind == K_AUTOADD) {
+        autoaddUnsupported = true;
+        autoaddKnown = false;
+        done();
+        if (onChange) onChange();
+        break;
+      }
       if (c.kind == K_STATS && code == RESP_ERR) statsUnsupported = true;
       if (c.kind == K_TRACE && code == RESP_ERR) {
         trace.waiting = false;

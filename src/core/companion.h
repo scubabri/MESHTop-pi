@@ -210,11 +210,18 @@ class Companion {
   std::string devName;  // BLE name, e.g. MeshCore-DudeXIAO
   std::string selfName, selfKey, fwVersion, model;
   double freqMHz = 0, bwKHz = 0;
-  int sf = 0, cr = 0, txPower = 0, maxTxPower = 22, maxChannels = 8;
+  int sf = 0, cr = 0, txPower = 0, maxTxPower = 22, maxChannels = 8, maxContacts = 0;
   int battMv = -1;
   bool hasSelfLoc = false;
   double selfLat = 0, selfLon = 0;
   uint8_t multiAcks = 0, locPolicy = 0, telemetry = 0, manualAdd = 0;
+  // CMD_GET_AUTOADD_CONFIG (59), companion firmware that supports it (app 1.38+).
+  // Bit 0 overwrite oldest, bits 1-4 chat/repeater/room/sensor. 0 max hops = no limit.
+  bool autoaddKnown = false;
+  bool autoaddUnsupported = false;
+  bool autoaddHopsKnown = false;
+  uint8_t autoaddConfig = 0;
+  uint8_t autoaddMaxHops = 0;
   int fwCode = 0;  // FIRMWARE_VER_CODE from the device query (stats and discovery need 8+)
   // Path hash mode from RESP_CODE_DEVICE_INFO (FIRMWARE_VER_CODE 10+, companion 1.14).
   // 0/1/2 means 1/2/3 bytes. Unknown until the radio reports it.
@@ -225,6 +232,16 @@ class Companion {
   DiscoverRun discovery;
   bool selfInfoValid = false;
   std::vector<RContact> contacts;
+  // Adverts this radio heard that are not in the contact table yet. Newest first.
+  struct HeardAdvert {
+    std::string key, name;
+    uint8_t type = 1;
+    int64_t at = 0;
+    bool hasLoc = false;
+    double lat = 0, lon = 0;
+    std::vector<uint8_t> raw;
+  };
+  std::vector<HeardAdvert> discovered;
   std::vector<RChannel> channels;  // configured slots only
   std::vector<Conv> convs;         // channels first (by index), then DMs (most recent first)
   std::map<std::string, RemoteStatus> remote;  // by 12-hex key prefix
@@ -319,6 +336,12 @@ class Companion {
   void setLocation(bool share, double lat, double lon);
   void setClock();
   void setAutoAdd(bool autoAdd);
+  // manual_add via SET_OTHER_PARAMS, plus CMD_SET_AUTOADD_CONFIG when the radio supports it.
+  // types bits match the firmware: 0x02 chat, 0x04 repeater, 0x08 room, 0x10 sensor.
+  void setContactPolicy(bool on, uint8_t typeBits, bool overwrite, int maxHops);
+  void requestAutoAdd();
+  void noteAdvert(const std::string &key, const std::string &name, uint8_t type, bool hasLoc, double lat, double lon, const uint8_t *raw, size_t rawLen);
+  void addDiscovered(const std::string &key);
   void setPin(uint32_t pin);
   void reboot();
   // Bytes per hop on flood packets this companion sends: 1, 2, or 3.
@@ -329,7 +352,7 @@ class Companion {
  private:
   enum Kind : uint8_t {
     K_QUERY, K_APPSTART, K_TIME, K_CONTACTS, K_CHANNEL, K_SYNC, K_SEND_CH, K_SEND_DM, K_ADVERT, K_BATT,
-    K_SIMPLE, K_SET_CHANNEL, K_LOGIN, K_STATUS, K_TRACE, K_STATS, K_DISCOVER, K_NEIGH, K_CLI, K_PATHDISC
+    K_SIMPLE, K_SET_CHANNEL, K_LOGIN, K_STATUS, K_TRACE, K_STATS, K_DISCOVER, K_NEIGH, K_CLI, K_PATHDISC, K_AUTOADD
   };
   struct Cmd {
     std::vector<uint8_t> bytes;

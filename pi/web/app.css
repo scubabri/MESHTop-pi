@@ -278,6 +278,10 @@ nav button { display: flex; align-items: center; justify-content: space-between;
 .msg-act-bar button { background: transparent; border: 0; color: var(--text); font-size: 18px; }
 .msg-act-body { display: grid; gap: 8px; padding: 12px; }
 .chat-pane, .thread { position: relative; }
+.gauge { height: 8px; border-radius: 4px; background: #0c1218; border: 1px solid var(--line); overflow: hidden; }
+.gauge > span { display: block; height: 100%; background: #3d7a4a; }
+.gauge > span.warn { background: #c47a12; }
+.small.warn { color: #e0a04a; }
 .raw-search {
   position: relative; flex: 1 1 180px; min-width: 180px; max-width: 420px;
   flex-direction: row; align-items: center; gap: 8px;

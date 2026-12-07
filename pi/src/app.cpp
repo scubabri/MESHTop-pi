@@ -558,6 +558,12 @@ static Json radioJson() {
   o["maxTx"] = Json::integer(radio.maxTxPower);
   o["locPolicy"] = Json::integer(radio.locPolicy);
   o["manualAdd"] = Json::integer(radio.manualAdd);
+  o["maxContacts"] = Json::integer(radio.maxContacts);
+  o["autoaddKnown"] = Json::boolean(radio.autoaddKnown);
+  o["autoaddUnsupported"] = Json::boolean(radio.autoaddUnsupported);
+  o["autoaddHopsKnown"] = Json::boolean(radio.autoaddHopsKnown);
+  o["autoaddConfig"] = Json::integer(radio.autoaddConfig);
+  o["autoaddMaxHops"] = Json::integer(radio.autoaddMaxHops);
   o["telemetry"] = Json::integer(radio.telemetry);
   o["hasLoc"] = Json::boolean(radio.hasSelfLoc);
   o["lat"] = Json::num(radio.selfLat);
@@ -594,6 +600,18 @@ static Json radioJson() {
     contacts.push(std::move(e));
   }
   o["contacts"] = std::move(contacts);
+  Json heard = Json::arr();
+  for (auto &d : radio.discovered) {
+    if (radio.contactByPrefix(d.key)) continue;
+    Json e = Json::obj();
+    e["key"] = Json::str(d.key);
+    e["name"] = Json::str(d.name);
+    e["type"] = Json::integer(d.type);
+    e["at"] = Json::integer(d.at);
+    e["hasLoc"] = Json::boolean(d.hasLoc);
+    heard.push(std::move(e));
+  }
+  o["discovered"] = std::move(heard);
   Json chans = Json::arr();
   for (auto &c : radio.channels) {
     Json e = Json::obj();
@@ -1422,6 +1440,26 @@ static void handleCmd(const Json &j) {
   }
   if (op == "autoadd") {
     radio.setAutoAdd(j.boolv("on", true));
+    return;
+  }
+  if (op == "autoaddconfig") {
+    uint8_t types = 0;
+    if (j.boolv("chat", false)) types |= 0x02;
+    if (j.boolv("repeater", false)) types |= 0x04;
+    if (j.boolv("room", false)) types |= 0x08;
+    if (j.boolv("sensor", false)) types |= 0x10;
+    radio.setContactPolicy(j.boolv("on", false), types, j.boolv("overwrite", false), j.intv("maxHops", 0));
+    return;
+  }
+  if (op == "contactsRemove") {
+    if (const Json *keys = j.find("keys")) {
+      for (auto &k : keys->a)
+        if (k.isStr() && !k.s.empty()) radio.removeContact(k.s);
+    } else radio.removeContact(j.strv("key"));
+    return;
+  }
+  if (op == "contactAdd") {
+    radio.addDiscovered(j.strv("key"));
     return;
   }
   if (op == "share") {

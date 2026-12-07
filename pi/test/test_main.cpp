@@ -841,6 +841,9 @@ static void testFakeRadio() {
   drain();
   CHECK(radio.state == st::R_READY);
   CHECK(radio.contacts.size() == 6);
+  CHECK(radio.autoaddUnsupported);
+  CHECK(!radio.autoaddKnown);
+  CHECK(radio.maxContacts == 350);
   CHECK(radio.selfName == "Heltec-V4");
   CHECK(radio.channels.size() >= 3);
   CHECK(radio.sendText("c:0", "ping from the desk"));
@@ -879,6 +882,42 @@ static void testSerialHandshakeLeavesConnecting() {
   CHECK(radio.selfName == "Heltec-V4");
   CHECK(!radio.contacts.empty());
   CHECK(!radio.channels.empty());
+  CHECK(radio.maxContacts == 350);
+  CHECK(radio.autoaddKnown);
+  CHECK(radio.autoaddHopsKnown);
+  CHECK(radio.autoaddConfig == 0x1F);
+  CHECK(radio.autoaddMaxHops == 2);
+  radio.setContactPolicy(true, 0x02 | 0x04, true, 1);
+  drain();
+  CHECK(radio.manualAdd == 1);
+  CHECK(radio.autoaddConfig == (0x01 | 0x02 | 0x04));
+  CHECK(radio.autoaddMaxHops == 1);
+  CHECK(fake.autoaddConfig == radio.autoaddConfig);
+  CHECK(fake.autoaddMaxHops == 1);
+  CHECK(radio.discovered.size() == 1);
+  CHECK(radio.discovered[0].name == "Lakeshore Sensor");
+  CHECK(radio.discovered[0].type == 4);
+  std::string ridge;
+  for (auto &c : radio.contacts)
+    if (c.name.str() == "Ridge-RPT") ridge = c.key.str();
+  CHECK(!ridge.empty());
+  radio.noteAdvert(ridge, "Ridge-RPT", 2, true, 41.9, -87.7, nullptr, 0);
+  CHECK(radio.discovered.size() == 1);
+  std::string heard = radio.discovered[0].key;
+  std::vector<uint8_t> added;
+  radio.write = [&](const std::vector<uint8_t> &f) { added = f; };
+  radio.addDiscovered(heard);
+  CHECK(!added.empty() && added[0] == 9);
+  uint8_t ok[] = {0};
+  radio.frame(ok, 1);
+  CHECK(radio.discovered.empty());
+  std::string full;
+  radio.onResult = [&](bool, const std::string &t) { full = t; };
+  uint8_t pushFull[] = {0x90};
+  radio.frame(pushFull, 1);
+  CHECK(full.find("full") != std::string::npos);
+  CHECK(full.find("350") != std::string::npos);
+  CHECK(full.find("Overwrite oldest") != std::string::npos);
 }
 
 static void testPathHashMode() {

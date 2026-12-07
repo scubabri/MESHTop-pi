@@ -759,6 +759,20 @@ def main():
         cdp.ev("document.querySelector('#view .tabs button[data-t=contacts]').click()")
         toggled = cdp.ev("(() => { var bs = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')]; var before = bs.filter(b => b.textContent === 'Unfavourite').length; var b = bs.find(x => x.textContent === 'Favourite'); if (!b) return false; b.click(); var after = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')].filter(x => x.textContent === 'Unfavourite').length; return after > before; })()")
         check(toggled is True, "favourite toggles immediately")
+        check(cdp.ev("!!document.querySelector('#mctype') && !!document.querySelector('#mcwipe') && !!document.querySelector('#mcfound')") is True,
+              "contact filters, bulk delete, and the heard list are on Mesh contacts")
+        mesh_row = cdp.ev("""(() => {
+          var box = document.querySelector('#meshcontacts .csel');
+          if (!box) return null;
+          var label = box.parentElement;
+          var cs = getComputedStyle(label);
+          var ib = box.getBoundingClientRect();
+          var nb = label.querySelector('b').getBoundingClientRect();
+          var found = (document.querySelector('#mcfound') || {}).innerText || '';
+          return {dir: cs.flexDirection, same: Math.abs(ib.top - nb.top) < 12 && ib.right <= nb.left + 6, heard: found.indexOf('Lakeshore Sensor') >= 0};
+        })()""")
+        check(mesh_row and mesh_row.get("dir") == "row" and mesh_row.get("same") and mesh_row.get("heard"),
+              f"mesh contact checkbox sits beside the name, and a heard advert is listed ({mesh_row})")
 
         # Status counters and the test-alert control. Header keeps moving on this tab.
         cdp.ev("document.querySelector('nav button[data-s=status]').click()")
@@ -807,6 +821,49 @@ def main():
         })()""")
         check(ph and ph["disabled"] is True and "1.14" in (ph.get("note") or ""),
               f"path hash size stays off until the radio reports firmware 1.14 ({ph})")
+        check(cdp.ev("!!document.querySelector('#form-contacts input[name=on]')") is True, "settings contacts card")
+        contacts_row = cdp.ev("""(() => {
+          var box = document.querySelector('#form-contacts input[name=on]');
+          var text = box && box.parentElement && box.parentElement.querySelector('input') && box.nextSibling;
+          if (!box) return null;
+          var label = box.parentElement;
+          var cs = getComputedStyle(label);
+          var ib = box.getBoundingClientRect();
+          var tb = label.getBoundingClientRect();
+          return {dir: cs.flexDirection, same: Math.abs((ib.top + ib.bottom) / 2 - (tb.top + tb.bottom) / 2) < 8 && ib.left <= tb.left + 4};
+        })()""")
+        check(contacts_row and contacts_row.get("dir") == "row" and contacts_row.get("same"),
+              f"settings contact checkbox sits on its label ({contacts_row})")
+        policy = cdp.ev("""(() => {
+          var keep = {fwCode: S.radio.fwCode, autoaddKnown: S.radio.autoaddKnown, autoaddHopsKnown: S.radio.autoaddHopsKnown,
+            autoaddUnsupported: S.radio.autoaddUnsupported, autoaddConfig: S.radio.autoaddConfig,
+            autoaddMaxHops: S.radio.autoaddMaxHops, maxContacts: S.radio.maxContacts, manualAdd: S.radio.manualAdd};
+          S.radio.fwCode = 10;
+          S.radio.autoaddKnown = true;
+          S.radio.autoaddHopsKnown = true;
+          S.radio.autoaddUnsupported = false;
+          S.radio.autoaddConfig = 0x1F;
+          S.radio.autoaddMaxHops = 2;
+          S.radio.maxContacts = 350;
+          S.radio.manualAdd = 1;
+          renderSettings();
+          var q = function (n) { return document.querySelector('#form-contacts input[name=' + n + ']'); };
+          var sec = document.querySelector('#sec-contacts');
+          var out = {
+            on: !!(q('on') && !q('on').disabled && q('on').checked),
+            chat: !!(q('chat') && !q('chat').disabled && q('chat').checked),
+            overwrite: !!(q('overwrite') && !q('overwrite').disabled && q('overwrite').checked),
+            hops: q('maxHops') ? q('maxHops').value : '',
+            hopsOn: !!(q('maxHops') && !q('maxHops').disabled),
+            text: sec ? sec.innerText : ''
+          };
+          Object.assign(S.radio, keep);
+          renderSettings();
+          return out;
+        })()""")
+        check(policy and policy.get("on") and policy.get("chat") and policy.get("overwrite")
+              and policy.get("hops") == "2" and policy.get("hopsOn") and " / 350" in (policy.get("text") or ""),
+              f"a 1.14 radio shows auto-add types, overwrite, hop limit, and the contact gauge ({policy})")
         held_hash = cdp.ev("""(() => {
           var keep = {state: S.radio.state, status: S.radio.status, link: S.radio.link, transport: S.radio.transport,
             fw: S.radio.fw, fwCode: S.radio.fwCode, pathHashKnown: S.radio.pathHashKnown, pathHashBytes: S.radio.pathHashBytes,
@@ -866,7 +923,7 @@ def main():
           var sel = document.querySelector('select[name=source]');
           var btn = document.querySelector('#forget');
           var nameBox = document.querySelector('#form-identity input[name=selfName]');
-          var check = document.querySelector('#form-identity input[name=autoadd]');
+          var check = document.querySelector('#form-identity input[name=share]');
           if (!sel || !btn || !nameBox || !check || !S || !S.radio) return {ok: false};
           pointerDown = false;
           selectOpen = false;

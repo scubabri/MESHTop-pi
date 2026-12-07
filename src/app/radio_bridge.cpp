@@ -72,6 +72,7 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
     p.hasLoc = h.hasLoc;
     p.lat = h.lat;
     p.lon = h.lon;
+    r.noteAdvert(h.key, h.name, h.role ? h.role : 1, h.hasLoc, h.lat, h.lon, nullptr, 0);
   } else if (h.type == 5) {
     p.channel = h.channel;
     p.sender = h.sender;
