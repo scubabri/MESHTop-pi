@@ -12,6 +12,9 @@ let primedToasts = false;
 let meshTab = "chats";
 let meshCType = "all";
 let meshCHeard = "all";
+let meshCQuery = "";
+let meshCFav = false;
+let meshQueryTimer = 0;
 let openConv = "";
 let openChan = "";
 let pickedRepeater = "";
@@ -2771,7 +2774,10 @@ function meshContacts(r) {
     if (meshCHeard === "older") return !c.last || age > 30 * day;
     return true;
   };
-  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => (meshCType === "all" || String(c.type) === meshCType) && heardOk(c)).map((c) => "<div class='contact'><label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'><b>" + esc(c.name) + "</b></label> <span class='small'>" +
+  const q = meshCQuery.trim().toLowerCase();
+  const queryOk = (c) => !q || String(c.name || "").toLowerCase().indexOf(q) >= 0 || String(c.key || "").toLowerCase().indexOf(q) >= 0;
+  const favOk = (c) => !meshCFav || c.fav;
+  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => (meshCType === "all" || String(c.type) === meshCType) && heardOk(c) && favOk(c) && queryOk(c)).map((c) => "<div class='contact'><label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'><b>" + esc(c.name) + "</b></label> <span class='small'>" +
     ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
     (c.last ? " · " + ago(c.last) : " · never heard") +
     "</span><div class='row' style='margin-top:6px'>" +
@@ -2787,7 +2793,9 @@ function meshContacts(r) {
   const heard = [["all", "Any time"], ["1d", "Heard in 1 day"], ["7d", "Heard in 7 days"], ["30d", "Heard in 30 days"], ["older", "Not heard in 30 days"]];
   return addContactForm() + "<div class='pad row'>" + sortButton("mesh-contacts") +
     "<label>Type<select id='mctype'>" + types.map(([v, lab]) => "<option value='" + v + "'" + (meshCType === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
-    "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label></div>" +
+    "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+    "<input id='mcsearch' type='search' placeholder='Search name or key' value='" + esc(meshCQuery) + "' style='flex:1;min-width:9em'>" +
+    "<label class='row'><input type='checkbox' id='mcfavonly'" + (meshCFav ? " checked" : "") + ">Favourites only</label></div>" +
     "<div class='pad row'><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
     "<label class='row'>Not heard in <input id='mcdays' type='number' min='1' value='30' style='width:4em'> days <button type='button' class='btn' id='mcstale'>Delete non-favourites</button></label>" +
     "<button type='button' class='btn' id='mcwipe'>Remove all non-favourite contacts</button></div>" +
@@ -3098,6 +3106,18 @@ function wireMesh(r) {
   if (mctype) mctype.onchange = () => { meshCType = mctype.value; renderMesh(); };
   const mcheard = document.getElementById("mcheard");
   if (mcheard) mcheard.onchange = () => { meshCHeard = mcheard.value; renderMesh(); };
+  const mcsearch = document.getElementById("mcsearch");
+  if (mcsearch) mcsearch.oninput = () => {
+    clearTimeout(meshQueryTimer);
+    meshQueryTimer = setTimeout(() => {
+      meshCQuery = mcsearch.value;
+      renderMesh();
+      const el = document.getElementById("mcsearch");
+      if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
+    }, 200);
+  };
+  const mcfavonly = document.getElementById("mcfavonly");
+  if (mcfavonly) mcfavonly.onchange = () => { meshCFav = mcfavonly.checked; renderMesh(); };
   const selectedKeys = () => [...document.querySelectorAll("#meshcontacts .csel:checked")].map((el) => el.dataset.k);
   const dropKeys = (keys, label) => {
     if (!keys.length) { toast("No contacts selected", ""); return; }
