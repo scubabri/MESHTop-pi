@@ -2730,7 +2730,42 @@ function parseContactInput(raw) {
   return null;
 }
 function addContactForm() {
-  return "<form class='pad row' id='addcontact'><input name='k' placeholder='Paste a public key or a meshcore://contact/add link' autocomplete='off'><button>Add</button></form>";
+  return "<form class='pad row' id='addcontact'><input name='k' placeholder='Paste a public key or a meshcore://contact/add link' autocomplete='off'><button>Add</button></form>" +
+    "<div class='pad row'><button type='button' class='btn' id='qrscan'>Scan QR code</button></div>";
+}
+function scanContactQR() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("This browser can't open the camera", ""); return; }
+  const box = document.createElement("div");
+  box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:99;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px";
+  box.innerHTML = "<video id='qrvid' playsinline muted style='max-width:90vw;max-height:70vh'></video><div class='small' id='qrstat'>Point at a MeshCore contact QR code</div><button class='btn' id='qrclose'>Close</button>";
+  document.body.appendChild(box);
+  let stream = null, timer = 0;
+  const close = () => { if (timer) clearInterval(timer); if (stream) stream.getTracks().forEach((t) => t.stop()); box.remove(); };
+  box.querySelector("#qrclose").onclick = close;
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }).then((s) => {
+    stream = s;
+    const vid = box.querySelector("#qrvid");
+    vid.srcObject = s;
+    vid.play();
+    if (!("BarcodeDetector" in window)) { box.querySelector("#qrstat").textContent = "This browser has no QR scanner (BarcodeDetector). Paste the meshcore:// link instead."; return; }
+    const det = new BarcodeDetector({ formats: ["qr_code"] });
+    timer = setInterval(async () => {
+      try {
+        const codes = await det.detect(vid);
+        if (!codes.length) return;
+        const txt = codes[0].rawValue || "";
+        const parsed = parseContactInput(txt);
+        if (parsed && parsed.key) {
+          close();
+          send({ op: "contactAddKey", key: parsed.key, name: parsed.name, type: parsed.type });
+          toast("Adding contact" + (parsed.name ? ": " + parsed.name : ""), "");
+        } else if (/meshcore:\/\//i.test(txt)) {
+          close();
+          toast("That QR code isn't a MeshCore contact link", "");
+        }
+      } catch (e) { /* keep scanning */ }
+    }, 400);
+  }).catch(() => { box.querySelector("#qrstat").textContent = "Camera blocked - allow camera access for this page."; });
 }
 
 function meshChats(r) {
@@ -3061,6 +3096,8 @@ function wireMesh(r) {
     send({ op: "markread", conv: openConv });
     renderMesh();
   });
+  const qrbtn = document.getElementById("qrscan");
+  if (qrbtn) qrbtn.onclick = scanContactQR;
   const addf = document.getElementById("addcontact");
   if (addf) addf.onsubmit = (ev) => {
     ev.preventDefault();
