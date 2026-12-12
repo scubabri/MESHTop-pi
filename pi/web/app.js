@@ -2782,6 +2782,7 @@ function meshContacts(r) {
     (c.last ? " · " + ago(c.last) : " · never heard") +
     "</span><div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
     "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
@@ -2859,6 +2860,7 @@ function radioDesk(r) {
     ["", "companion", "repeater", "room", "sensor"][c.type] + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") + "</span>" +
     "<div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("") ||
@@ -3029,6 +3031,7 @@ function wireRadioDesk() {
     if (b.dataset.act === "dm") {
       meshTab = "chats";
       openConv = "d:" + k.slice(0, 12);
+      send({ op: "opendm", key: k });
       show("mesh");
     } else if (b.dataset.act === "share") {
       send({ op: "share", key: k });
@@ -3078,7 +3081,11 @@ function wireMesh(r) {
     if (b.dataset.act === "dm") {
       meshTab = "chats";
       openConv = "d:" + k.slice(0, 12);
+      send({ op: "opendm", key: k });
       renderMesh();
+    } else if (b.dataset.act === "rename") {
+      const nm = (prompt("Name for this contact:", b.dataset.name || "") || "").trim();
+      if (nm) send({ op: "rename", key: b.dataset.k, name: nm });
     } else if (b.dataset.act === "fav") {
       const c = (r.contacts || []).find((x) => x.key === k);
       if (c) c.fav = b.dataset.on === "1";
