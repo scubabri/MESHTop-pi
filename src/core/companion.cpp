@@ -596,6 +596,37 @@ void Companion::updateChannel(int idx, const std::string &name, const uint8_t se
 }
 
 // ---------------------------------------------------------------- contacts
+// Ad-hoc add from a pasted public key or a meshcore://contact/add link, like the phone app.
+// Same frame addDiscovered falls back to: no route yet, so messages flood until discovery finds one.
+void Companion::addContact(const std::string &keyIn, const std::string &name, uint8_t type) {
+  std::string key;
+  for (char ch : keyIn) {
+    if (ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') key += ch;
+    else if (ch >= 'A' && ch <= 'F') key += (char)(ch + ('a' - 'A'));
+  }
+  if (key.size() != 2 * PUB_KEY) { toast(false, "That key isn't 64 hex characters"); return; }
+  if (key == selfKey) { toast(false, "That is this radio's own key"); return; }
+  if (contactByPrefix(key)) { toast(false, "Already a contact"); return; }
+  if (type < CT_CHAT || type > CT_SENSOR) type = CT_CHAT;
+  std::vector<uint8_t> f;
+  f.push_back(CMD_ADD_UPDATE_CONTACT);
+  putKey(f, key);
+  f.push_back(type);
+  f.push_back(0);  // flags
+  f.push_back(0xFF);  // path length: none yet, so messages flood until a route is found
+  f.insert(f.end(), MAX_PATH, 0);
+  putStr(f, name, 32);
+  put32(f, (uint32_t)(now() / 1000));
+  put32(f, 0);
+  put32(f, 0);
+  put32(f, (uint32_t)(now() / 1000));
+  std::string nm = name.empty() ? key.substr(0, 8) : name;
+  simple(f, "Added " + nm, "Couldn't add " + nm, [this, key]() {
+    refreshContacts();
+    discoverPath(key);
+  });
+}
+
 void Companion::removeContact(const std::string &key) {
   std::vector<uint8_t> f = {CMD_REMOVE_CONTACT};
   putKey(f, key);
