@@ -280,6 +280,7 @@ class Companion {
   Conv *conv(const std::string &id);
   Conv &openDm(const RContact &c);  // creates the conversation if needed
   RContact *contactByPrefix(const std::string &hexPrefix);
+  bool renameContact(const std::string &keyPrefix, const std::string &name);
   // a repeater's name from your contacts by its path hash (1-3 bytes hex), "" if unknown
   std::string nameForHop(const std::string &hopHex);
   int unreadTotal() const;
