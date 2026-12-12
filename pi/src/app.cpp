@@ -1411,6 +1411,18 @@ static void handleCmd(const Json &j) {
     saveAll();
     return;
   }
+  if (op == "opendm") {
+    if (st::RContact *c = radio.contactByPrefix(j.strv("key"))) {
+      radio.openDm(*c);
+    } else {
+      toast(false, "That contact isn't on the radio");
+    }
+    return;
+  }
+  if (op == "rename") {
+    if (!radio.renameContact(j.strv("key"), j.strv("name"))) toast(false, "Couldn't rename that contact");
+    return;
+  }
   if (op == "send") {
     std::string id = j.strv("conv");
     if (id.empty() && !j.strv("key").empty()) {
