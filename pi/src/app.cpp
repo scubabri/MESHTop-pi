@@ -1462,6 +1462,10 @@ static void handleCmd(const Json &j) {
     radio.addDiscovered(j.strv("key"));
     return;
   }
+  if (op == "contactAddKey") {
+    radio.addContact(j.strv("key"), j.strv("name"), (uint8_t)j.intv("type", 1));
+    return;
+  }
   if (op == "share") {
     radio.shareContact(j.strv("key"));
     return;
