@@ -2709,6 +2709,27 @@ function renderMesh() {
   wireSort("repeater-log", renderMesh);
   wireMesh(r);
 }
+function parseContactInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (/^meshcore:\/\//i.test(s)) {
+    try {
+      const p = new URL(s).searchParams;
+      const key = (p.get("public_key") || "").toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(key)) {
+        const t = parseInt(p.get("type") || "1", 10);
+        return { key: key, name: (p.get("name") || "").slice(0, 32), type: t >= 1 && t <= 4 ? t : 1 };
+      }
+    } catch (e) { /* fall through to the bare-hex scan */ }
+  }
+  const hex = s.match(/[0-9a-fA-F]{64}/);
+  if (hex) return { key: hex[0].toLowerCase(), name: "", type: 1 };
+  return null;
+}
+function addContactForm() {
+  return "<form class='pad row' id='addcontact'><input name='k' placeholder='Paste a public key or a meshcore://contact/add link' autocomplete='off'><button>Add</button></form>";
+}
+
 function meshChats(r) {
   const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs");
   if (!openConv && convs[0]) openConv = convs[0].id;
@@ -2735,7 +2756,7 @@ function meshChats(r) {
     wireMsgRows(shell);
     return null;
   }
-  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + addContactForm() + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
     "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
@@ -2764,7 +2785,7 @@ function meshContacts(r) {
     "<div class='row' style='margin-top:6px'><button class='btn' data-act='add' data-k='" + esc(d.key) + "'>Add to contacts</button></div></div>").join("");
   const types = [["all", "All types"], ["1", "Companions"], ["2", "Repeaters"], ["3", "Rooms"], ["4", "Sensors"]];
   const heard = [["all", "Any time"], ["1d", "Heard in 1 day"], ["7d", "Heard in 7 days"], ["30d", "Heard in 30 days"], ["older", "Not heard in 30 days"]];
-  return "<div class='pad row'>" + sortButton("mesh-contacts") +
+  return addContactForm() + "<div class='pad row'>" + sortButton("mesh-contacts") +
     "<label>Type<select id='mctype'>" + types.map(([v, lab]) => "<option value='" + v + "'" + (meshCType === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
     "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label></div>" +
     "<div class='pad row'><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
@@ -3029,6 +3050,14 @@ function wireMesh(r) {
     send({ op: "markread", conv: openConv });
     renderMesh();
   });
+  const addf = document.getElementById("addcontact");
+  if (addf) addf.onsubmit = (ev) => {
+    ev.preventDefault();
+    const parsed = parseContactInput(new FormData(addf).get("k"));
+    if (!parsed) { toast("Couldn't add contact", "Paste a 64-hex public key or a meshcore://contact/add link"); return; }
+    send({ op: "contactAddKey", key: parsed.key, name: parsed.name, type: parsed.type });
+    addf.reset();
+  };
   const say = $("#say");
   if (say) say.onsubmit = (ev) => {
     ev.preventDefault();
