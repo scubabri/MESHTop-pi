@@ -299,6 +299,7 @@ class Companion {
 
   // contacts
   void removeContact(const std::string &key);
+  void addContact(const std::string &keyHex, const std::string &name, uint8_t type);  // ad-hoc add from a pasted key or shared link
   void resetPath(const std::string &key);
   void shareContact(const std::string &key);
   void setFavorite(const std::string &key, bool fav);
