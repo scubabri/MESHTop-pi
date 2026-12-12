@@ -1130,6 +1130,26 @@ void Companion::addDiscovered(const std::string &key) {
     refreshContacts();
   });
 }
+bool Companion::renameContact(const std::string &keyPrefix, const std::string &name0) {
+  std::string name = name0.substr(0, 31);
+  if (keyPrefix.size() < 8 || name.empty()) return false;
+  RContact *c = contactByPrefix(keyPrefix);
+  if (!c || c->raw.size() < 132) return false;
+  // Contact record layout ([code][pubkey 32][type][flags][out_path_len][out_path 64][name 32]...):
+  // overwrite the 32 name bytes and send the record back so the radio keeps the new name.
+  std::vector<uint8_t> f = c->raw;
+  f[0] = CMD_ADD_UPDATE_CONTACT;
+  for (int i = 0; i < 32; i++) f[100 + i] = 0;
+  for (size_t i = 0; i < name.size(); i++) f[100 + i] = (uint8_t)name[i];
+  std::string nk = c->key.str();
+  simple(std::move(f), "Contact renamed: " + name, "Couldn't rename that contact", [this, nk, name]() {
+    if (RContact *c2 = contactByPrefix(nk)) c2->name = name;
+    for (auto &cv : convs)
+      if (!cv.isChannel && cv.key == nk) cv.title = name;
+    refreshContacts();
+  });
+  return true;
+}
 void Companion::setPin(uint32_t pin) {
   std::vector<uint8_t> v = {CMD_SET_DEVICE_PIN};
   put32(v, pin);
