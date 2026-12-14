@@ -311,7 +311,7 @@ function viewSig() {
     const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
     const opaths = olast && olast.paths ? olast.paths.length : 0;
     const favs = (r.contacts || []).reduce((n, c) => n + (c.fav ? 1 : 0), 0);
-    return ["mesh", meshTab, openConv, r.state, convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
+    return ["mesh", meshTab, openConv, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
       (r.contacts || []).length, favs, (r.discovered || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
@@ -2694,7 +2694,9 @@ function renderMesh() {
     try { body = meshRadio(r); }
     catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
   }
+  const savedShare = (meshTab !== "chats" && meshTab !== "contacts" && meshTab !== "repeaters") ? takeShareNode(r) : null;
   $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  putShareNode(savedShare);
   if (meshTab === "chats") {
     const rows = document.querySelectorAll("#msgs [data-msg]");
     rows.forEach((el, i) => { el._msg = meshShown[i]; });
@@ -2819,6 +2821,7 @@ function meshContacts(r) {
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
     "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
+    "<button class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button>" +
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
@@ -2871,6 +2874,88 @@ const RADIO_PRESETS = [
   ["Australia", 915.8, 250, 10, 5],
   ["EU / UK (Long Range)", 869.525, 250, 11, 5]
 ];
+function meshNameParam(name) {
+  return encodeURIComponent(name || "").replace(/%20/g, "+");
+}
+function meshContactLink(name, key) {
+  return "meshcore://contact/add?name=" + meshNameParam(name) + "&public_key=" + key + "&type=1";
+}
+function shareSig(r) {
+  const key = (r && r.selfKey) || "";
+  if (!key) return "";
+  return key + "|" + encodeURIComponent((r && r.selfName) || "");
+}
+function copyText(text) {
+  const exec = () => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true, () => exec());
+  }
+  return Promise.resolve(exec());
+}
+function myShareHtml(r) {
+  const key = (r && r.selfKey) || "";
+  const name = (r && r.selfName) || "";
+  if (!key) {
+    return "<div class='my-share' id='myshare' data-sig=''><h3>Share my contact</h3><p class='muted'>Waiting for radio</p></div>";
+  }
+  const link = meshContactLink(name, key);
+  let qr = "";
+  try {
+    if (typeof qrcode === "function") {
+      const q = qrcode(0, "M");
+      q.addData(link);
+      q.make();
+      qr = "<img alt='QR code of the share link' src='" + q.createDataURL(6, 2) + "'>";
+    }
+  } catch (e) {
+    qr = "<p class='small'>QR code could not be drawn.</p>";
+  }
+  return "<div class='my-share' id='myshare' data-sig='" + esc(shareSig(r)) + "'><h3>Share my contact</h3>" +
+    "<div class='share-k'>Public key</div>" +
+    "<div class='share-line'><div class='share-text' id='mysharekey'>" + esc(key) + "</div>" +
+    "<button type='button' class='btn' data-copy='key'>Copy</button></div>" +
+    "<div class='share-k'>Share link</div>" +
+    "<div class='share-line'><div class='share-text' id='mysharelink'>" + esc(link) + "</div>" +
+    "<button type='button' class='btn' data-copy='link'>Copy</button></div>" +
+    qr + "</div>";
+}
+function takeShareNode(r) {
+  const node = document.getElementById("myshare");
+  if (!node || (node.dataset.sig || "") !== shareSig(r)) return null;
+  const sel = window.getSelection && window.getSelection();
+  let range = null;
+  if (sel && sel.rangeCount && node.contains(sel.anchorNode)) {
+    try { range = sel.getRangeAt(0).cloneRange(); } catch (e) { range = null; }
+  }
+  node.remove();
+  return { node: node, range: range };
+}
+function putShareNode(saved) {
+  if (!saved) return;
+  const slot = document.getElementById("myshare");
+  if (!slot) { saved.node.remove(); return; }
+  slot.replaceWith(saved.node);
+  if (!saved.range) return;
+  const sel = window.getSelection();
+  if (!sel) return;
+  sel.removeAllRanges();
+  try { sel.addRange(saved.range); } catch (e) {}
+}
 function presetIndex(r) {
   return RADIO_PRESETS.findIndex((p) => Math.abs(p[1] - (r.freq || 0)) < 0.002 && Math.abs(p[2] - (r.bw || 0)) < 0.1 && p[3] === r.sf);
 }
@@ -2896,6 +2981,7 @@ function radioDesk(r) {
     "<div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
+    "<button class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button>" +
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("") ||
@@ -2911,7 +2997,8 @@ function radioDesk(r) {
     " · SNR " + (st.lastSnr != null ? st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
     "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
     "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
-    "<button class='btn' id='rdreboot'>Reboot radio</button></div></div>" +
+    "<button class='btn' id='rdreboot'>Reboot radio</button></div>" +
+    myShareHtml(r) + "</div>" +
     pathHashCard(r) +
     "<div class='card'><h2>Name and hello</h2><p class='small'>The name is what other radios see. Say hello after you change it or the location.</p>" +
     "<form id='rdname' class='row'><input name='name' maxlength='31' value='" + esc(r.selfName || "") + "'><button>Save name</button></form>" +
@@ -2977,6 +3064,18 @@ function wireRadioDesk() {
   click("rdstats", () => { send({ op: "stats" }); toast("Asked the radio for stats", ""); });
   click("rdclock", () => { send({ op: "clock" }); toast("Setting the radio clock", ""); });
   click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
+  root.querySelectorAll("#myshare [data-copy]").forEach((b) => {
+    b.onclick = () => {
+      const id = b.dataset.copy === "key" ? "mysharekey" : "mysharelink";
+      const el = document.getElementById(id);
+      const text = el ? el.textContent : "";
+      copyText(text).then((ok) => {
+        const was = b.textContent;
+        b.textContent = ok ? "Copied" : "Copy failed";
+        setTimeout(() => { if (b.isConnected) b.textContent = was; }, 1200);
+      });
+    };
+  });
   const hash = document.getElementById("rdhash");
   if (hash && !hash.disabled) hash.onchange = () => {
     const bytes = Number(hash.value);

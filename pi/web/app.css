@@ -316,6 +316,23 @@ dd { margin: 0; }
 .raw-row .hex { display: none; margin-top: 6px; white-space: pre-wrap; }
 .raw-row.open .hex { display: block; }
 .mono { font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+.my-share { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.my-share h3, .qr-modal h3 { margin: 0 0 8px; font-size: 15px; }
+.share-k { color: var(--muted); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; margin-top: 8px; }
+.share-line { display: flex; gap: 8px; align-items: flex-start; margin-top: 4px; }
+.share-text {
+  flex: 1; user-select: text; word-break: break-all; white-space: pre-wrap;
+  font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-size: 12px;
+  background: #0c1218; color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px;
+}
+.my-share img, .qr-modal img { display: block; background: #fff; padding: 8px; border-radius: 8px; margin-top: 10px; }
+.qr-modal-overlay {
+  position: fixed; inset: 0; z-index: 3000; background: rgba(6, 10, 14, .82);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.qr-modal { width: min(440px, 100%); text-align: left; }
+.qr-modal .share-text { margin-top: 10px; }
 .node-pin { background: none !important; border: 0 !important; }
 .node-badge {
   width: 32px; height: 32px; border-radius: 50%;
