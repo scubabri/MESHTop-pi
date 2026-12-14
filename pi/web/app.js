@@ -2938,23 +2938,30 @@ function takeShareNode(r) {
   const node = document.getElementById("myshare");
   if (!node || (node.dataset.sig || "") !== shareSig(r)) return null;
   const sel = window.getSelection && window.getSelection();
-  let range = null;
+  let mark = null;
   if (sel && sel.rangeCount && node.contains(sel.anchorNode)) {
-    try { range = sel.getRangeAt(0).cloneRange(); } catch (e) { range = null; }
+    const box = sel.getRangeAt(0);
+    // Offsets stay on these text nodes. A cloned Range is rewritten when the node leaves the document.
+    mark = { startNode: box.startContainer, start: box.startOffset, endNode: box.endContainer, end: box.endOffset };
   }
   node.remove();
-  return { node: node, range: range };
+  return { node: node, mark: mark };
 }
 function putShareNode(saved) {
   if (!saved) return;
   const slot = document.getElementById("myshare");
   if (!slot) { saved.node.remove(); return; }
   slot.replaceWith(saved.node);
-  if (!saved.range) return;
+  if (!saved.mark) return;
   const sel = window.getSelection();
   if (!sel) return;
-  sel.removeAllRanges();
-  try { sel.addRange(saved.range); } catch (e) {}
+  const range = document.createRange();
+  try {
+    range.setStart(saved.mark.startNode, saved.mark.start);
+    range.setEnd(saved.mark.endNode, saved.mark.end);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch (e) {}
 }
 function presetIndex(r) {
   return RADIO_PRESETS.findIndex((p) => Math.abs(p[1] - (r.freq || 0)) < 0.002 && Math.abs(p[2] - (r.bw || 0)) < 0.1 && p[3] === r.sf);
