@@ -230,10 +230,14 @@ def main():
           var n = (nodes || []).find(function (x) { return x[2] === 'repeater' && nodeMarkers.get(x[0]); });
           if (!n) return {missing: true};
           onTraceMarker(n[0]);
-          var badge = document.querySelector('.node-badge.trace-on .trace-num');
-          var once = {num: badge && badge.textContent, hops: tracePick.hops.length};
+          var badge = document.querySelector('.node-badge.trace-on .trace-hopnum');
+          var once = {num: badge && badge.textContent, hops: tracePick.hops.length, glyph: !(badge && badge.parentElement.querySelector('svg'))};
           onTraceMarker(n[0]);
-          var gone = !document.querySelector('.node-badge.trace-on') && tracePick.hops.length === 0;
+          var againEl = document.querySelector('.node-badge.trace-on .trace-hopnum');
+          var again = {num: againEl && againEl.textContent, hops: tracePick.hops.length};
+          document.getElementById('traceundo').click();
+          document.getElementById('traceundo').click();
+          var gone = !document.querySelector('.node-badge.trace-on') && tracePick.hops.length === 0 && !document.querySelector('.trace-num');
           tracePick = null;
           paintTracePick();
           drawNodes();
@@ -242,10 +246,11 @@ def main():
           var three = parseTracePaste('3d92a1,3f8902,6fe403,97e704,e35105,97e704,6fe403,3f8902,3d92a1');
           var mixed = parseTracePaste('3d,3d92');
           var spaced = parseTracePaste('3D\\n3f 6f');
-          return {missing: false, once: once, gone: gone, one: one.hops.length, two: two.hops.length, three: three.hops.length, mixed: mixed.error || '', spaced: spaced.hops.length};
+          return {missing: false, once: once, again: again, gone: gone, one: one.hops.length, two: two.hops.length, three: three.hops.length, mixed: mixed.error || '', spaced: spaced.hops.length};
         })()""")
-        check(picked and not picked.get("missing") and picked.get("once", {}).get("num") == "1" and picked.get("once", {}).get("hops") == 1 and picked.get("gone") is True,
-              f"trace map click selects a repeater and a second click clears it ({picked})")
+        check(picked and not picked.get("missing") and picked.get("once", {}).get("num") == "1" and picked.get("once", {}).get("hops") == 1 and picked.get("once", {}).get("glyph") is True
+              and picked.get("again", {}).get("num") == "1,2" and picked.get("again", {}).get("hops") == 2 and picked.get("gone") is True,
+              f"trace map click puts the hop number on the icon, and a second click of the same repeater shows both ({picked})")
         check(picked and picked.get("one") == 13 and picked.get("two") == 9 and picked.get("three") == 9 and picked.get("mixed") and picked.get("spaced") == 3,
               f"pasted 1-byte, 2-byte, and 3-byte traces parse ({picked})")
         check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")

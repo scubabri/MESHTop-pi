@@ -2381,6 +2381,7 @@ let tracePrimed = false;
 const seenTraces = new Set();
 let streakAnims = [];
 let streakPulses = [];
+let traceDot = null;
 function mapDark() { return document.body.classList.contains("map-dark"); }
 function routeColor(r) {
   const table = mapDark() ? GROUP_DARK : GROUP_DAY;
@@ -2407,7 +2408,7 @@ function ensureFx() {
   fxCanvas.style.pointerEvents = "none";
   map.getPane("fx").appendChild(fxCanvas);
   const redraw = () => {
-    if (!streakAnims.length && !streakPulses.length) return;
+    if (!streakAnims.length && !streakPulses.length && !traceDot) return;
     layoutFx();
     paintFx();
   };
@@ -2577,15 +2578,16 @@ function animProgress(n, prog) {
   const frac = travel - base;
   return { whole, frac, partial: prog < 1 && whole < n };
 }
-function hopKm(seg) {
-  return miles([Number(seg.a.lat), Number(seg.a.lon)], [Number(seg.b.lat), Number(seg.b.lon)]) * 1.609344;
+function segKm(seg) {
+  if (!seg || !seg.a || !seg.b) return Infinity;
+  return hopKm([Number(seg.a.lat), Number(seg.a.lon)], [Number(seg.b.lat), Number(seg.b.lon)]);
 }
 const TRACE_MIN_MS = 900;
 const TRACE_MAX_MS = 20000;
 const TRACE_MS_PER_KM = 45;
 function animDuration(segs) {
   let km = 0;
-  for (const s of segs || []) km += hopKm(s);
+  for (const s of segs || []) km += segKm(s);
   return Math.max(TRACE_MIN_MS, Math.min(TRACE_MAX_MS, 700 + km * TRACE_MS_PER_KM));
 }
 function sameLL(p, q) {
@@ -2622,7 +2624,7 @@ function paintSegs(a, prog, fade, dark) {
   let total = 0;
   for (const run of runs) {
     for (const seg of run) {
-      const km = Math.max(0.05, hopKm(seg));
+      const km = Math.max(0.05, segKm(seg));
       pieces.push({ seg, km, run });
       total += km;
     }
@@ -2771,21 +2773,48 @@ function paintFx() {
     fxCtx.stroke();
     fxCtx.globalAlpha = 1;
   }
+  paintTraceDotNow();
+}
+function paintTraceDotNow() {
+  if (!traceDot || !fxCtx || !map || !traceDot.pts || traceDot.pts.length < 2) return;
+  const proj = projectPts(traceDot.pts);
+  if (proj.L < 1) return;
+  const limit = Math.max(1, Math.min(traceDot.limit || 1, traceDot.pts.length - 1));
+  const maxD = proj.cum[limit] || proj.L;
+  if (maxD < 1) return;
+  const loop = Math.max(1400, Math.min(7000, maxD * 9));
+  const dist = ((performance.now() - traceDot.t0) % loop) / loop * maxD;
+  const h = pointAt(proj.p, proj.cum, dist);
+  fxCtx.beginPath();
+  fxCtx.arc(h.x, h.y, 4, 0, Math.PI * 2);
+  fxCtx.fillStyle = "#ffffff";
+  fxCtx.strokeStyle = "#ffb020";
+  fxCtx.lineWidth = 2;
+  fxCtx.globalAlpha = 1;
+  fxCtx.fill();
+  fxCtx.stroke();
+}
+function stopTraceDot() {
+  if (!traceDot) return;
+  traceDot = null;
+  if (streakAnims.length || streakPulses.length) {
+    if (map && layoutFx()) paintFx();
+  } else clearFx();
 }
 function fxFrame() {
   fxRAF = 0;
   const ended = stepAnims(performance.now());
-  if (!streakAnims.length && !streakPulses.length) {
+  if (!streakAnims.length && !streakPulses.length && !traceDot) {
     clearFx();
     if (ended) drawStreaks();
     return;
   }
   if (map && layoutFx()) paintFx();
   if (ended) drawStreaks();
-  if (!fxRAF && (streakAnims.length || streakPulses.length)) fxRAF = requestAnimationFrame(fxFrame);
+  if (!fxRAF && (streakAnims.length || streakPulses.length || traceDot)) fxRAF = requestAnimationFrame(fxFrame);
 }
 function kickFx() {
-  if (fxRAF || (!streakAnims.length && !streakPulses.length)) return;
+  if (fxRAF || (!streakAnims.length && !streakPulses.length && !traceDot)) return;
   fxRAF = requestAnimationFrame(fxFrame);
 }
 function drawStreaks() {
@@ -2843,7 +2872,7 @@ function drawStreaks() {
     box.dataset.traces = String(drawnPaths());
     box.dataset.anims = String(streakAnims.length);
   }
-  if (!streakAnims.length && !streakPulses.length) clearFx();
+  if (!streakAnims.length && !streakPulses.length && !traceDot) clearFx();
   kickFx();
 }
 function dropStream() { if (ws) ws.close(); }
@@ -5845,12 +5874,44 @@ function startTraceMap() {
   paintTracePick();
   drawNodes();
 }
+function traceNumsFor(key) {
+  const k = String(key || "").toLowerCase();
+  const nums = [];
+  if (tracePick && tracePick.hops && tracePick.hops.length) {
+    tracePick.hops.forEach((h, i) => {
+      if (String(h.key || "").toLowerCase() === k) nums.push(i + 1);
+    });
+    return nums;
+  }
+  if (!(mapTrace && mapTrace.open)) return nums;
+  if (mapTrace.marks && mapTrace.marks.length) {
+    mapTrace.marks.forEach((key, i) => {
+      if (String(key || "").toLowerCase() === k) nums.push(i + 1);
+    });
+    return nums;
+  }
+  const t = (S && S.radio && S.radio.trace) || {};
+  const route = (t.route && t.route.length) ? t.route : (mapTrace.hops || []);
+  const turn = (t.route && t.route.length) ? Math.max(0, Number(t.turnAt) || 0) : Math.max(0, route.length - 1);
+  const outN = Math.min(route.length, turn + 1);
+  for (let i = 0; i < outN; i++) {
+    const pref = String(route[i] || "").toLowerCase();
+    if (prefixMatch(k, pref)) nums.push(i + 1);
+  }
+  return nums;
+}
 function traceMarkIcon(icon, key) {
-  if (!tracePick) return icon;
-  if (isSelfKey(key)) return icon.replace("node-badge", "node-badge trace-start");
-  const n = tracePick.hops.findIndex((h) => String(h.key).toLowerCase() === String(key).toLowerCase());
-  if (n < 0) return icon;
-  return icon.replace("node-badge", "node-badge trace-on").replace("</span>", "<i class='trace-num'>" + (n + 1) + "</i></span>");
+  const picking = !!(tracePick && tracePick.hops);
+  const live = !!(mapTrace && mapTrace.open);
+  if (!picking && !live) return icon;
+  if (isSelfKey(key)) return picking ? icon.replace("node-badge", "node-badge trace-start") : icon;
+  const nums = traceNumsFor(key);
+  if (!nums.length) return icon;
+  const open = icon.indexOf(">");
+  const close = icon.lastIndexOf("</span>");
+  if (open < 0 || close < 0) return icon;
+  const head = icon.slice(0, open).replace("node-badge", "node-badge trace-on");
+  return head + "><b class='trace-hopnum' data-n='" + nums.length + "'>" + esc(nums.join(",")) + "</b></span>";
 }
 function mapNode(key) {
   const k = String(key || "").toLowerCase();
@@ -5878,16 +5939,9 @@ function onTraceMarker(key) {
     lat: node ? node.lat : Number(contact.lat),
     lon: node ? node.lon : Number(contact.lon)
   };
-  const i = tracePick.hops.findIndex((h) => String(h.key).toLowerCase() === String(rec.key).toLowerCase());
-  if (i >= 0) {
-    tracePick.hops.splice(i, 1);
-    traceNote = "Removed " + rec.name;
-    toast(traceNote, "");
-  } else {
-    tracePick.hops.push(rec);
-    traceNote = "Added " + rec.name + " as hop " + tracePick.hops.length;
-    toast(traceNote, "");
-  }
+  tracePick.hops.push(rec);
+  traceNote = "Added " + rec.name + " as hop " + tracePick.hops.length;
+  toast(traceNote, "");
   paintTracePick();
   drawNodes();
 }
@@ -5925,9 +5979,11 @@ function runTrace(hops, opts) {
   }
   const mirror = opt.mirror !== false;
   send({ op: "tracepath", hops: list, bytes: bytes, mirror: mirror });
+  const picked = tracePick && tracePick.hops && tracePick.hops.length ? tracePick.hops : null;
+  const marks = picked ? picked.map((h) => String(h.key || "").toLowerCase()) : ((mapTrace && mapTrace.marks) || []);
   tracePick = null;
   if (opt.fromMap) {
-    mapTrace = { open: true, hops: list.slice(), bytes: bytes, mirror: mirror, sentAt: Number(S && S.now) || Date.now() };
+    mapTrace = { open: true, hops: list.slice(), bytes: bytes, mirror: mirror, marks: marks, sentAt: Number(S && S.now) || Date.now() };
     paintTracePick();
     if (screen !== "map") show("map");
     else paintMapTrace();
@@ -5935,7 +5991,40 @@ function runTrace(hops, opts) {
   }
   show("tools");
 }
+function traceMotion() {
+  const t = activeMapTrace();
+  const you = radioPoint();
+  if (!you) return null;
+  const route = (t.route && t.route.length) ? t.route : ((mapTrace && mapTrace.hops) || []);
+  if (!route.length) return null;
+  const turn = (t.route && t.route.length) ? Math.max(0, Number(t.turnAt) || 0) : Math.max(0, route.length - 1);
+  const out = route.slice(0, Math.min(route.length, turn + 1));
+  const resolved = resolveOrdered(out, false);
+  const pts = [you];
+  resolved.forEach((h) => { if (h.at && !h.dash) pts.push(h.at.slice()); });
+  const mirrored = mapTrace && mapTrace.mirror !== false && (t.route || []).length > out.length;
+  if (mirrored && pts.length > 1) {
+    for (let i = pts.length - 2; i >= 0; i--) pts.push(pts[i].slice());
+  }
+  if (pts.length < 2) return null;
+  const reported = Math.max((t.snrs || []).length, Number(t.heardHops) || 0);
+  const limit = Math.min(pts.length - 1, Math.max(1, reported + 1));
+  return { pts: pts, limit: limit, waiting: !!t.waiting };
+}
+function syncTraceDot() {
+  const motion = mapTrace && mapTrace.open && !pathView ? traceMotion() : null;
+  if (!motion || !motion.waiting) {
+    stopTraceDot();
+    return;
+  }
+  if (!traceDot) traceDot = { t0: performance.now() };
+  traceDot.pts = motion.pts;
+  traceDot.limit = motion.limit;
+  ensureFx();
+  kickFx();
+}
 function closeMapTrace() {
+  stopTraceDot();
   mapTrace = null;
   const el = document.getElementById("tracecard");
   if (el) el.remove();
@@ -6054,6 +6143,8 @@ function paintMapTrace() {
   el.querySelector("#tracecardclear").onclick = () => clearMapTrace();
   el.querySelector("#traceopentools").onclick = () => show("tools");
   paintMapTracePath(t);
+  syncTraceDot();
+  if (map) drawNodes();
 }
 function paintTracePick() {
   const wrap = document.getElementById("mapwrap");
