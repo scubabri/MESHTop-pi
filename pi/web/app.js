@@ -262,6 +262,7 @@ function apply(msg) {
       } else if (n > nodeClearAt) nodeClearAt = n;
     }
     nodes = msg.nodes || [];
+    if (msg.hopBook) hopBook = msg.hopBook;
     if (mapReady) drawNodes();
     return;
   }
@@ -2528,6 +2529,12 @@ function sortPref(view) {
 function setSortPref(view, dir) {
   try { localStorage.setItem("meshtop-sort-" + view, dir); } catch (e) {}
 }
+function chrono(arr, getTs) {
+  return (arr || []).map((item, i) => ({ item: item, i: i })).sort((a, b) => {
+    const d = (Number(getTs(a.item)) || 0) - (Number(getTs(b.item)) || 0);
+    return d || (a.i - b.i);
+  }).map((x) => x.item);
+}
 function timeSort(arr, getTs, view) {
   const dir = sortPref(view);
   return (arr || []).slice().sort((a, b) => {
@@ -2868,6 +2875,7 @@ function pathLines(m) {
   }).join("");
 }
 let pathView = null;
+let hopBook = [];
 function radioPoint() {
   const radio = (S && S.radio) || {};
   if (radio.hasLoc && finiteLL([radio.lat, radio.lon])) return [Number(radio.lat), Number(radio.lon)];
@@ -2893,27 +2901,89 @@ function repeaterPool() {
   });
   return out;
 }
+function hopCandidates() {
+  const out = [];
+  const seen = {};
+  const add = (key, name, lat, lon) => {
+    const id = String(key || "").toLowerCase();
+    if (id.length < 2 || seen[id]) return;
+    seen[id] = 1;
+    const loc = finiteLL([lat, lon]);
+    out.push({ key: id, name: name || id.slice(0, 8), lat: loc ? Number(lat) : null, lon: loc ? Number(lon) : null, hasLoc: loc });
+  };
+  (hopBook || []).forEach((n) => add(n[0], n[1], n[2], n[3]));
+  (nodes || []).forEach((n) => {
+    const kind = stationKind(n[2]);
+    if (kind === "repeater" || kind === "room") add(n[0], n[1], n[3], n[4]);
+  });
+  ((S.radio && S.radio.contacts) || []).forEach((c) => {
+    if (c.type === 2 || c.type === 3) add(c.key, c.name, c.hasLoc ? c.lat : null, c.hasLoc ? c.lon : null);
+  });
+  return out;
+}
 function resolveOrdered(prefixes, inbound) {
-  const pool = repeaterPool();
+  const pool = hopCandidates();
   const list = (prefixes || []).map((p) => String(p || "").toLowerCase()).filter(Boolean);
-  const slots = list.map((p) => ({ pref: p, name: "", dash: true, at: null }));
+  const slots = list.map((p) => ({ pref: p, name: "", dash: true, at: null, km: null, names: [] }));
   let at = radioPoint();
   let anchorOk = !!at;
   const order = [];
   for (let i = 0; i < list.length; i++) order.push(inbound ? list.length - 1 - i : i);
   order.forEach((i) => {
     const p = list[i];
-    if (!anchorOk || !at) return;
-    const hits = pool.filter((n) => n.key.indexOf(p) === 0 && miles(at, [n.lat, n.lon]) <= HOP_MI);
-    if (hits.length === 1) {
-      slots[i] = { pref: p, name: hits[0].name, dash: false, at: [hits[0].lat, hits[0].lon], key: hits[0].key };
+    const all = pool.filter((n) => n.key.indexOf(p) === 0);
+    const near = anchorOk && at ? all.filter((n) => n.hasLoc && miles(at, [n.lat, n.lon]) <= HOP_MI) : [];
+    if (near.length === 1) {
+      const km = miles(at, [near[0].lat, near[0].lon]) * 1.609344;
+      slots[i] = { pref: p, name: near[0].name, dash: false, at: [near[0].lat, near[0].lon], km: km, key: near[0].key, names: [] };
       at = slots[i].at.slice();
-    } else {
-      slots[i] = { pref: p, name: "", dash: true, at: null, ambiguous: hits.length > 1 };
-      anchorOk = false;
+      anchorOk = true;
+      return;
     }
+    const names = (near.length > 1 ? near : all).slice(0, 3).map((n) => n.name).filter(Boolean);
+    if (near.length > 1 || all.length > 1) {
+      slots[i] = { pref: p, name: "", dash: true, at: null, km: null, ambiguous: true, names: names };
+      anchorOk = false;
+      return;
+    }
+    if (all.length === 1 && !all[0].hasLoc) {
+      slots[i] = { pref: p, name: all[0].name, dash: true, at: null, km: null, noLoc: true, names: [] };
+      anchorOk = false;
+      return;
+    }
+    slots[i] = { pref: p, name: "", dash: true, at: null, km: null, names: [] };
+    anchorOk = false;
   });
   return slots;
+}
+function hopRow(h, n) {
+  if (h.names && h.names.length) return n + ". " + h.pref + " · ambiguous: " + h.names.join(" / ");
+  if (h.name && h.km != null) return n + ". " + h.name + " (" + h.pref + ") · " + Math.round(h.km) + " km";
+  if (h.name && h.noLoc) return n + ". " + h.name + " (" + h.pref + ") · no location";
+  if (h.name) return n + ". " + h.name + " (" + h.pref + ")";
+  return n + ". " + (h.pref || "??") + " · dashed";
+}
+function senderPoint(who, key) {
+  const n = String(who || "").trim().toLowerCase();
+  const k = String(key || "").toLowerCase();
+  const hit = (lat, lon) => finiteLL([lat, lon]) ? [Number(lat), Number(lon)] : null;
+  for (const c of (S.radio && S.radio.contacts) || []) {
+    const ck = String(c.key || "").toLowerCase();
+    const cn = String(c.name || "").trim().toLowerCase();
+    if ((k && ck.indexOf(k) === 0) || (n && cn === n)) {
+      const at = c.hasLoc ? hit(c.lat, c.lon) : null;
+      if (at) return at;
+    }
+  }
+  for (const node of nodes || []) {
+    const nk = String(node[0] || "").toLowerCase();
+    const nn = String(node[1] || "").trim().toLowerCase();
+    if ((k && nk.indexOf(k) === 0) || (n && nn === n)) {
+      const at = hit(node[3], node[4]);
+      if (at) return at;
+    }
+  }
+  return null;
 }
 function fillGapPoints(items) {
   for (let i = 0; i < items.length; i++) {
@@ -2966,8 +3036,7 @@ function enterPathView(spec) {
   const resolved = resolveOrdered(hops, inbound);
   const you = radioPoint();
   const who = spec.who || "Sender";
-  const sender = contactByName(who);
-  const senderAt = sender && sender.hasLoc ? [Number(sender.lat), Number(sender.lon)] : (spec.senderAt || null);
+  const senderAt = spec.senderAt || senderPoint(who, spec.senderKey);
   const items = [];
   if (inbound) {
     items.push({ kind: "end", label: who, at: senderAt, dash: !senderAt });
@@ -3139,13 +3208,14 @@ function openMsgAct(m, channel) {
     const slot = document.getElementById("msgpaths");
     if (!slot) return;
     slot.hidden = false;
-    const walked = resolveHopWalk((m.paths && m.paths[0] && m.paths[0].hops) || []);
-    slot.innerHTML = "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + (h.dash ? " · dashed" : "") + "</span></li>").join("") + "</ol>" +
+    const walked = resolveOrdered((m.paths && m.paths[0] && m.paths[0].hops) || [], true);
+    slot.innerHTML = "<ol class='trace-ol' id='msgpathlist'>" + walked.map((h, i) => "<li>" + esc(hopRow(h, i + 1)) + "</li>").join("") + "</ol>" +
       "<button type='button' class='btn act' id='msgdraw'>Show on map</button>";
     const draw = document.getElementById("msgdraw");
     if (draw) draw.onclick = () => enterPathView({
       kind: "Message path", who: m.who || "Sender", hops: (m.paths && m.paths[0] && m.paths[0].hops) || [],
       inbound: true, hashBytes: (m.paths && m.paths[0] && m.paths[0].hashBytes) || 0, backScreen: screen,
+      senderKey: m.key || "",
       reopen: () => openMsgAct(m, channel)
     });
   };
@@ -3190,7 +3260,7 @@ function wireMsgRows(root) {
 }
 function renderChatter() {
   const followChan = listFollow("chanlist", sortPref("chatter-channels") === "asc", "chatter-channels");
-  const followMsg = listFollow("chatlist", sortPref("chatter-msgs") === "asc", "chatter-msgs");
+  const followMsg = listFollow("chatlist", true, "chatter-msgs");
   const chans = timeSort(S.channels || [], (c) => c.ts, "chatter-channels");
   if (!openChan && chans[0]) openChan = chans[0].name;
   const side = chans.map((c) => {
@@ -3202,7 +3272,7 @@ function renderChatter() {
   }).join("") || "<div class='pad muted'>No channels yet.</div>";
   const key = (openChan || "").replace(/^#/, "").toLowerCase();
   const hist = (S.histories && (S.histories[key] || S.histories[openChan] || S.histories[(openChan || "").toLowerCase()])) || [];
-  const shown = mergeMsgs(timeSort(visibleChat(openChan, hist), (m) => m.ts, "chatter-msgs"));
+  const shown = mergeMsgs(chrono(visibleChat(openChan, hist), (m) => m.ts));
   const cut = unreadCut(openChan, shown);
   let divided = false;
   const scope = chatterScope();
@@ -3312,7 +3382,7 @@ function renderNodes() {
 }
 
 function renderMesh() {
-  const followMsgs = listFollow("msgs", sortPref("mesh-msgs") === "asc", "mesh-msgs");
+  const followMsgs = listFollow("msgs", true, "mesh-msgs");
   const followSide = listFollow("meshside", sortPref("mesh-convs") === "asc", "mesh-convs");
   const followContacts = listFollow("meshcontacts", sortPref("mesh-contacts") === "asc", "mesh-contacts");
   const r = S.radio || {};
@@ -3524,14 +3594,14 @@ function meshChats(r) {
     "</b> <span class='small route-lab'>" + esc(c.channel ? "channel" : routeLabel(contactForConv(c))) + "</span>" +
     (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
   const conv = (r.convs || []).find((c) => c.id === openConv);
-  let raw = mergeMsgs(timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs"));
+  let raw = mergeMsgs(chrono((conv && conv.msgs) || [], (m) => m.ts));
   if (publicStream && conv && conv.channel) {
     const key = String(conv.title || "").replace(/^#/, "").toLowerCase();
     const hist = (S.histories && (S.histories[key] || S.histories[conv.title])) || [];
     const have = {};
     raw.forEach((m) => { if (m.text) have[m.text] = 1; });
     const extra = hist.filter((m) => m && m.text && !have[m.text]);
-    if (extra.length) raw = mergeMsgs(timeSort(raw.concat(extra), (m) => m.ts, "mesh-msgs"));
+    if (extra.length) raw = mergeMsgs(chrono(raw.concat(extra), (m) => m.ts));
   }
   if (wantCh) raw = raw.filter((m) => retainOk((conv && conv.title) || "", m.ts));
   meshShown = raw;
@@ -5257,7 +5327,7 @@ function traceResultHtml(t) {
   const route = t.route || [];
   const turn = Number(t.turnAt) || 0;
   const out = route.slice(0, turn + 1);
-  const resolved = resolveHopWalk(out);
+  const resolved = resolveOrdered(out, false);
   const snrs = t.snrs || [];
   const selfName = (S.radio && S.radio.selfName) || "This radio";
   const down = t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : (snrs.length ? Number(snrs[0]) : null);
@@ -5265,7 +5335,7 @@ function traceResultHtml(t) {
     (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
   const hops = resolved.map((h, i) => {
     const snr = snrs[i] != null ? Number(snrs[i]) : null;
-    const name = h.label && h.label.indexOf("??") === 0 ? h.label : (h.label || ("?? " + (h.pref || "")));
+    const name = h.name || ("?? " + (h.pref || ""));
     return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
       "<div class='small'>Repeated the packet" + (h.pref ? " · " + esc(h.pref) : "") + "</div></div><div>" +
       (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
@@ -5276,7 +5346,7 @@ function traceResultHtml(t) {
   const size = [1, 2, 3].map((n) => "<option value='" + n + "'" + (n === (Number(traceManualBytes) || hopBytes()) ? " selected" : "") + ">" + pathSizeText(n) + "</option>").join("");
   return "<div class='card' id='traceresult'><b>" + (t.failed ? "Trace timed out" : t.waiting ? "Tracing…" : "Trace result") + "</b>" +
     (t.note ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
-    "<label class='small'>Path size <select id='tracesize'>" + size + "</select></label>" +
+    "<label class='small'>Path Size <select id='tracesize'>" + size + "</select></label>" +
     "<p class='small'>You must be able to hear the last repeater directly.</p>" +
     start + hops + (t.done || t.failed ? end : "") +
     "<button type='button' class='btn' id='traceshow'>Show on map</button></div>";

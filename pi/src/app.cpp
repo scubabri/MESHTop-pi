@@ -1245,6 +1245,19 @@ static std::string buildNodes() {
     arr.push(std::move(e));
   }
   o["nodes"] = std::move(arr);
+  Json book = Json::arr();
+  for (auto &node : model.nodes) {
+    if (node.role != st::ROLE_REPEATER && node.role != st::ROLE_ROOM) continue;
+    Json e = Json::arr();
+    e.push(Json::str(node.key.str()));
+    e.push(Json::str(node.name.str()));
+    if (node.hasLoc) {
+      e.push(Json::num(node.lat));
+      e.push(Json::num(node.lon));
+    }
+    book.push(std::move(e));
+  }
+  o["hopBook"] = std::move(book);
   return o.dump();
 }
 
@@ -1784,6 +1797,18 @@ static void handleCmd(const Json &j) {
       if (radio.onDelivery) radio.onDelivery(*cv, cv->msgs[i]);
       break;
     }
+    return;
+  }
+  if (op == "injectchan" && model.cfg.demo) {
+    st::RMsg m;
+    m.who = j.strv("who");
+    if (m.who.empty()) m.who = "bot";
+    m.text = j.strv("text");
+    if (m.text.empty()) m.text = "ack";
+    m.mine = false;
+    m.sentTs = (uint32_t)(wallMs() / 1000) - (uint32_t)j.intv("senderAgo", 3600);
+    m.ts = wallMs();
+    radio.noteDemoChannel(j.intv("idx", 0), j.strv("name", "Public"), m);
     return;
   }
   if (op == "injectdm" && model.cfg.demo) {

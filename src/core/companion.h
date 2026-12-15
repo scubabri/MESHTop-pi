@@ -309,6 +309,7 @@ class Companion {
 
   // messaging
   bool sendText(const std::string &convId, const std::string &text);
+  void noteDemoChannel(int idx, const std::string &name, RMsg m);
   void sendAdvert(bool flood = true);
   void syncNow();
   Conv *conv(const std::string &id);

@@ -755,7 +755,7 @@ def main():
         retry_txt = ""
         end = time.time() + 12
         while time.time() < end:
-            retry_txt = cdp.ev("document.querySelector('.msg-meta') && document.querySelector('.msg-meta').textContent") or ""
+            retry_txt = cdp.ev("(() => { var n = document.querySelectorAll('.bubble.mine .msg-meta'); var el = n[n.length - 1]; return el ? el.textContent : ''; })()") or ""
             if "retry " in retry_txt and ("· path" in retry_txt or "· flood" in retry_txt):
                 break
             time.sleep(0.2)
@@ -1260,6 +1260,56 @@ def main():
         restored = cdp.ev("JSON.stringify({paths: !!(mapF && mapF.paths), radio: !!(mapF && mapF.radioPaths), source: (mapF && mapF.source) || ''})")
         still = cdp.ev("document.body.classList.contains('path-view')")
         check(still is False and restored == filters, f"exit path view restores the map filters ({filters} -> {restored}, on={still})")
+        cdp.ev("""(() => {
+          send({op:'send', conv:'c:0', text:'own channel line'});
+          openConv = 'c:0';
+          show('channels');
+        })()""")
+        time.sleep(0.7)
+        edge = cdp.ev("""(() => {
+          var pane = document.querySelector('#msgs');
+          var b = pane && pane.querySelector('.bubble.mine');
+          if (!pane || !b) return null;
+          var pr = pane.getBoundingClientRect();
+          var br = b.getBoundingClientRect();
+          var pad = parseFloat(getComputedStyle(pane).paddingRight) || 0;
+          var edge = pr.left + pane.clientWidth - pad;
+          var row = getComputedStyle(b.querySelector('.msg-row'));
+          var av = b.querySelector('.avatar').getBoundingClientRect();
+          var tx = b.querySelector('.tx').getBoundingClientRect();
+          return {gap: Math.round(edge - br.right), dir: row.flexDirection, avRight: av.left > tx.left, align: getComputedStyle(b.querySelector('.who')).textAlign};
+        })()""") or {}
+        check(edge and edge.get("gap", 99) <= 20 and edge.get("dir") == "row-reverse" and edge.get("avRight") is True and edge.get("align") == "right",
+              f"own bubble is flush right with the avatar on the right ({edge})")
+        cdp.ev("send({op:'injectchan', who:'bot', text:'ack reply line', senderAgo: 7200})")
+        time.sleep(0.6)
+        order = cdp.ev("""(() => {
+          var texts = Array.from(document.querySelectorAll('#msgs .bubble')).map(function (b) { return b.innerText; });
+          var own = texts.findIndex(function (t) { return t.indexOf('own channel line') >= 0; });
+          var bot = texts.findIndex(function (t) { return t.indexOf('ack reply line') >= 0; });
+          var conv = (S.radio.convs || []).find(function (c) { return c.id === 'c:0'; });
+          var msgs = (conv && conv.msgs) || [];
+          var io = -1, ib = -1;
+          msgs.forEach(function (m, i) { if (m.text === 'own channel line') io = i; if (m.text === 'ack reply line') ib = i; });
+          return {own: own, bot: bot, io: io, ib: ib, ownTs: io >= 0 ? msgs[io].ts : 0, botTs: ib >= 0 ? msgs[ib].ts : 0, sent: ib >= 0 ? msgs[ib].sentTs : 0};
+        })()""") or {}
+        check(order.get("own", -1) >= 0 and order.get("bot", -1) > order.get("own") and order.get("ib", -1) > order.get("io", 0) and order.get("botTs", 0) >= order.get("ownTs", 1),
+              f"a later reply stays below the sent message ({order})")
+        named = cdp.ev("""(() => {
+          var pad = '00112233445566778899aabbccddeeff';
+          hopBook = [
+            ['955c' + pad, 'TOOELE WEST', 41.90, -87.70],
+            ['ace3' + pad, 'WASATCH', 41.70, -87.90],
+            ['ace3' + pad.slice(0, 28) + 'ff', 'BENCH', 41.72, -87.88]
+          ];
+          openMsgAct({who:'BOTn', text:'ack', ts: Date.now(), mine:false, paths:[{hops:['ace3','955c'], hashBytes:2}]}, true);
+          var b = document.querySelector('[data-act=paths]');
+          if (b) b.click();
+          return (document.querySelector('#msgpathlist') || {}).innerText || '';
+        })()""") or ""
+        check("ambiguous:" in named and "TOOELE WEST" in named and "955c" in named and "km" in named,
+              f"message paths name a 2-byte hop and list an ambiguous prefix ({named})")
+        cdp.ev("closeMsgAct()")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
 
         # Three sockets. One does not read for 60s. The others must stay live.

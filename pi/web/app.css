@@ -255,11 +255,14 @@ main .tabs + .split { height: calc(100vh - 108px); }
 .split .side { border-right: 1px solid var(--line); overflow: auto; }
 .thread { margin: 12px; display: flex; flex-direction: column; height: calc(100% - 24px); min-height: 0; }
 .msgs { flex: 1; overflow: auto; padding: 8px 12px 12px; }
-.bubble { margin: 8px 0; max-width: 70%; }
-.bubble.mine { margin-left: auto; text-align: right; }
-.bubble .tx {
-  display: inline-block; padding: 8px 10px; border-radius: 10px; background: #243044; text-align: left;
-}
+.bubble { margin: 8px 0; max-width: 75%; width: fit-content; }
+.bubble .msg-row { max-width: 100%; }
+.bubble .tx { display: block; max-width: 100%; overflow-wrap: anywhere; padding: 8px 10px; border-radius: 10px; background: #243044; text-align: left; }
+.bubble.mine { margin-left: auto; margin-right: 0; }
+.bubble.mine .msg-row { flex-direction: row-reverse; }
+.bubble.mine .tx,
+.bubble.mine .who,
+.bubble.mine .msg-meta { text-align: right; }
 .bubble.mine .tx { background: #3a2c12; }
 .composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
 /* Same dark field as the map filter. A select outside a form (path hash, chatter, repeaters) was the browser's white control. */

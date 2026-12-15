@@ -476,7 +476,7 @@ void Companion::restoreMsg(bool isChannel, const std::string &chanName, const st
       }
       return;
     }
-  auto at = std::upper_bound(c->msgs.begin(), c->msgs.end(), m.ts, [](int64_t ts, const RMsg &x) { return ts < x.ts; });
+  auto at = std::find_if(c->msgs.begin(), c->msgs.end(), [&](const RMsg &x) { return x.ts > m.ts; });
   c->msgs.insert(at, m);
   if (c->msgs.size() > 100) c->msgs.erase(c->msgs.begin());
   c->lastTs = std::max(c->lastTs, m.ts);
@@ -587,6 +587,9 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   queue(cmd);
   if (onChange) onChange();
   return true;
+}
+void Companion::noteDemoChannel(int idx, const std::string &name, RMsg m) {
+  addIncoming(channelConv(idx, name), m);
 }
 void Companion::sendAdvert(bool flood) {
   simple({CMD_SEND_SELF_ADVERT, (uint8_t)(flood ? 1 : 0)},
@@ -1700,7 +1703,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
     }
     if (leaveForPhone) {  // the inbox is left for the phone: show the channel message from what was heard
       RMsg m;
-      m.ts = ts ? (int64_t)ts * 1000 : t;
+      m.ts = t;  // Pi clock when this radio received it, not the sender's timestamp
       m.sentTs = ts;
       m.hops = flood ? hops : 0;
       m.hashBytes = hsz;
@@ -2073,7 +2076,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
         m.snr = (int8_t)d[1] / 4.0f;
       }
       m.hops = pathLen == 0xFF ? -1 : (pathLen & 63);  // low 6 bits = hop count
-      m.ts = ts ? (int64_t)ts * 1000 : now();
+      m.ts = now();  // Pi clock at receive; sentTs keeps the sender's clock
       m.sentTs = ts;
       if (txtType == 1) {  // a repeater's answer to an admin command
         RemoteStatus &r = remote[prefix];
@@ -2127,7 +2130,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
         m.snr = (int8_t)d[1] / 4.0f;
       }
       m.hops = pathLen == 0xFF ? -1 : (pathLen & 63);  // low 6 bits = hop count
-      m.ts = ts ? (int64_t)ts * 1000 : now();
+      m.ts = now();
       m.sentTs = ts;
       size_t colon = text.find(": ");  // group messages arrive as "Name: text"
       if (colon != std::string::npos && colon < 40) {
