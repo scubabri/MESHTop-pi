@@ -5943,6 +5943,30 @@ function closeMapTrace() {
     map.removeLayer(window.traceLive);
     window.traceLive = null;
   }
+  if (window.tracePreview && map) {
+    map.removeLayer(window.tracePreview);
+    window.tracePreview = null;
+  }
+}
+function clearMapTrace() {
+  closeMapTrace();
+  traceNote = "";
+  tracePick = { hops: [] };
+  if (screen !== "map") show("map");
+  else {
+    paintTracePick();
+    drawNodes();
+  }
+}
+function traceHopHeard(t, i) {
+  const snrs = (t && t.snrs) || [];
+  return snrs[i] != null || i < (Number(t && t.heardHops) || 0);
+}
+function traceHopNote(t, h, i) {
+  const pref = h && h.pref ? " · " + h.pref : "";
+  if (traceHopHeard(t, i)) return { text: "Repeated the packet" + pref, miss: false };
+  if (t && t.waiting) return { text: "Waiting…" + pref, miss: true };
+  return { text: "Not heard" + pref, miss: true };
 }
 function paintMapTracePath(t) {
   if (window.traceLive && map) { map.removeLayer(window.traceLive); window.traceLive = null; }
@@ -5995,19 +6019,19 @@ function paintMapTrace() {
   const turn = Math.max(0, Number(t.turnAt) || 0);
   const route = t.route || [];
   const outN = Math.min(route.length, turn + 1);
-  const reported = Math.max((t.snrs || []).length, Number(t.heardHops) || 0);
-  const heard = t.done && !t.failed ? outN : Math.min(outN, reported);
-  const resolved = resolveOrdered(route.slice(0, heard), false);
+  const resolved = resolveOrdered(route.slice(0, outN), false);
   const snrs = t.snrs || [];
   const down = !t.waiting && !t.failed && t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : null;
   const start = "<div class='trace-hop'><div><b>" + esc(selfName) + "</b><div class='small'>Started the trace</div></div><div>" +
     (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
   const hops = resolved.map((h, i) => {
     const snr = snrs[i] != null ? Number(snrs[i]) : null;
+    const heard = traceHopHeard(t, i);
+    const note = traceHopNote(t, h, i);
     const name = h.name || ("?? " + (h.pref || ""));
     return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
-      (h.pref ? " <span class='small'>(" + esc(h.pref) + ")</span>" : "") +
-      "</div><div>" + (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
+      "<div class='small" + (note.miss ? " trace-miss" : "") + "'>" + esc(note.text) + "</div></div><div>" +
+      (heard && snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
   }).join("");
   let title = "<span class='spin'></span> Tracing…";
   let tail = "";
@@ -6024,9 +6048,10 @@ function paintMapTrace() {
     "<p class='small'>Path size " + bytes + "-byte</p>" +
     (t.note && !t.waiting ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
     start + hops + tail +
-    "<div class='row'><button type='button' class='btn' id='tracerunagain'>Run again</button><button type='button' class='btn' id='traceopentools'>Open in Tools</button></div>";
+    "<div class='row'><button type='button' class='btn' id='tracerunagain'>Run again</button><button type='button' class='btn' id='tracecardclear'>Clear</button><button type='button' class='btn' id='traceopentools'>Open in Tools</button></div>";
   el.querySelector("#tracecardx").onclick = () => closeMapTrace();
   el.querySelector("#tracerunagain").onclick = () => runTrace(mapTrace.hops, { fromMap: true, bytes: mapTrace.bytes, mirror: mapTrace.mirror });
+  el.querySelector("#tracecardclear").onclick = () => clearMapTrace();
   el.querySelector("#traceopentools").onclick = () => show("tools");
   paintMapTracePath(t);
 }
@@ -6088,10 +6113,12 @@ function traceResultHtml(t) {
     (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
   const hops = resolved.map((h, i) => {
     const snr = snrs[i] != null ? Number(snrs[i]) : null;
+    const heard = traceHopHeard(t, i);
+    const note = traceHopNote(t, h, i);
     const name = h.name || ("?? " + (h.pref || ""));
     return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
-      "<div class='small'>Repeated the packet" + (h.pref ? " · " + esc(h.pref) : "") + "</div></div><div>" +
-      (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
+      "<div class='small" + (note.miss ? " trace-miss" : "") + "'>" + esc(note.text) + "</div></div><div>" +
+      (heard && snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
   }).join("");
   const dur = t.finished && t.started ? Math.max(0, Number(t.finished) - Number(t.started)) : null;
   const end = t.failed

@@ -381,6 +381,7 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
   background: transparent; border: 0; color: var(--muted); font-size: 18px; line-height: 1; padding: 0 2px; cursor: pointer;
 }
 .trace-card .row { flex-wrap: wrap; margin-top: 8px; }
+.trace-miss { color: var(--muted); }
 @media (max-width: 800px) {
   .trace-card { top: 168px; max-height: min(42vh, calc(100% - 230px)); }
 }
