@@ -1310,6 +1310,36 @@ def main():
         check("ambiguous:" in named and "TOOELE WEST" in named and "955c" in named and "km" in named,
               f"message paths name a 2-byte hop and list an ambiguous prefix ({named})")
         cdp.ev("closeMsgAct()")
+        sent = cdp.ev("""(() => {
+          var ch = (S.radio.channels || []).find(function (c) { return c.name === '#chicago'; });
+          if (!ch) return {missing: true, names: (S.radio.channels || []).map(function (c) { return c.name; })};
+          var id = 'c:' + ch.idx;
+          openConv = id;
+          chatFocus = true;
+          show('channels');
+          openConv = id;
+          return fetch('/api/cmd', {method:'POST', headers:{'Content-Type':'application/json','X-MESHtop':'1'},
+            body: JSON.stringify({op:'send', conv: id, text:'hash test'})}).then(function (r) { return r.json(); }).then(function (j) {
+              return {idx: ch.idx, http: j};
+            });
+        })()""")
+        time.sleep(0.8)
+        cdp.ev("(() => { openConv = 'c:1'; chatFocus = true; show('channels'); return true; })()")
+        time.sleep(0.4)
+        bubble = cdp.ev("(() => { var conv = (S.radio.convs || []).find(function (c) { return c.id === 'c:1'; }); var texts = ((conv && conv.msgs) || []).map(function (m) { return m.text; }).join('|'); var dom = [...document.querySelectorAll('#msgs .bubble.mine')].map(function (el) { return el.innerText; }).join('|'); return texts + '||' + dom; })()") or ""
+        heard = cdp.ev("S.lastSend") or {}
+        check("hash test" in bubble and heard.get("idx") == sent.get("idx") and heard.get("radioIdx") == sent.get("idx") and heard.get("result") == "queued" and heard.get("name") == "#chicago",
+              f"hashtag channel send uses that slot ({sent}, bubble={bubble!r}, heard={heard})")
+        cdp.ev("(() => { show('tools'); send({op:'discover'}); return true; })()")
+        who = ""
+        end = time.time() + 6
+        while time.time() < end:
+            who = cdp.ev("(document.querySelector('#whohear') || {}).innerText || ''") or ""
+            if "Ridge" in who and "Tower" in who and "They hear you" in who:
+                break
+            time.sleep(0.25)
+        check("Ridge" in who and "Tower" in who and "They hear you" in who and "You hear them" in who and "No repeaters answered" not in who,
+              f"who can hear me lists two responders ({who[:240]})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
 
         # Three sockets. One does not read for 60s. The others must stay live.

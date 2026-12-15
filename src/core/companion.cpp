@@ -554,9 +554,26 @@ void Companion::queueDm(Conv &c, RMsg &m) {
 
 // ---------------------------------------------------------------- sending
 bool Companion::sendText(const std::string &convId, const std::string &text0) {
-  if (state != R_READY && state != R_SYNCING) return false;
+  auto note = [&](const char *result, int idx, const std::string &name, bool channel) {
+    lastSend.channel = channel;
+    lastSend.idx = idx;
+    lastSend.name = name;
+    lastSend.len = (int)text0.size();
+    lastSend.result = result;
+    if (channel)
+      std::fprintf(stderr, "[send] channel=%d name=%s len=%d result=%s\n", idx, name.c_str(), lastSend.len, result);
+    else
+      std::fprintf(stderr, "[send] dm=%s len=%d result=%s\n", name.c_str(), lastSend.len, result);
+  };
+  if (state != R_READY && state != R_SYNCING) {
+    note("not-ready", -1, convId, convId.size() > 1 && convId[0] == 'c');
+    return false;
+  }
   Conv *c = conv(convId);
-  if (!c || text0.empty()) return false;
+  if (!c || text0.empty()) {
+    note(text0.empty() ? "empty" : "no-conv", -1, convId, convId.size() > 1 && convId[0] == 'c');
+    return false;
+  }
   std::string text = text0.substr(0, 150);
   uint32_t ts = (uint32_t)(now() / 1000);
   RMsg m;
@@ -575,6 +592,7 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   if (onStore) onStore(*c, c->msgs.back());
   if (!c->isChannel) {
     queueDm(*c, c->msgs.back());
+    note("queued", -1, c->title.empty() ? convId : c->title, false);
     return true;
   }
   Cmd cmd;
@@ -585,6 +603,7 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   put32(cmd.bytes, ts);
   for (char ch : text) cmd.bytes.push_back((uint8_t)ch);
   queue(cmd);
+  note("queued", c->chIdx, c->title, true);
   if (onChange) onChange();
   return true;
 }

@@ -159,7 +159,11 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
         pendingMsgs_.pop_front();
       }
       break;
-    case 3: r = {0}; break;
+    case 3:
+      lastChIdx = c.size() > 2 ? c[2] : -1;
+      lastChLen = c.size() > 7 ? (int)c.size() - 7 : 0;
+      r = {0};
+      break;
     case 2:
       if (c.size() > 1 && c[1] == 1) {
         r = {6, 0};
@@ -341,7 +345,7 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
       struct A {
         uint8_t key;
         int8_t they, we, rssi;
-      } ans[] = {{0x11, 34, 26, -71}, {0x44, -10, -6, -104}, {0x9A, 12, 18, -88}};
+      } ans[] = {{0x11, 34, 26, -71}, {0x44, -10, -6, -104}};
       for (auto &a : ans) {
         std::vector<uint8_t> f = {0x8E, (uint8_t)a.we, (uint8_t)a.rssi, 0, (uint8_t)(0x90 | 2), (uint8_t)a.they};
         if (c.size() > 6) {

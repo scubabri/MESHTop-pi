@@ -27,6 +27,8 @@ class FakeRadio {
   int pathScript = 0;  // 0: answer with a route. 1: sent, then no path comes back
   int pathEstMs = 30000;
   int dmScript = 0;
+  int lastChIdx = -1;   // channel index on the last CMD_SEND_CHANNEL_TXT_MSG
+  int lastChLen = 0;
   int dmAckFrom = 2;
   int dmEstMs = 4000;
 

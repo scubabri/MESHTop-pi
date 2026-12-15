@@ -301,14 +301,38 @@ Server::WsStats Server::wsStats() const {
 
 void Server::broadcast(const std::string &text) {
   if (!shared_) return;
+  // A directory snapshot does not belong on this socket. Ask the browser to
+  // fetch /api/state and /api/nodes instead of queueing another copy.
+  if (text.size() > 96 * 1024) {
+    broadcast(std::string("{\"t\":\"resync\"}"));
+    return;
+  }
   std::vector<std::shared_ptr<WsConn>> copy;
   {
     std::lock_guard<std::mutex> g(shared_->mu);
     copy = shared_->clients;
   }
-  // One client's full buffer must not stop the others, and must not close them.
-  for (auto &c : copy)
-    if (c->open) sendWs(*c, 0x1, (const uint8_t *)text.data(), text.size());
+  static const std::string resync = "{\"t\":\"resync\"}";
+  for (auto &c : copy) {
+    if (!c->open) continue;
+    std::lock_guard<std::mutex> g(c->mu);
+    size_t queued = c->out.size() > c->outOff ? c->out.size() - c->outOff : 0;
+    queued += c->q.bytes();
+    if (queued > 48 * 1024) {
+      c->out.clear();
+      c->outOff = 0;
+      c->q.small.clear();
+      c->q.smallBytes = 0;
+      c->q.hasState = c->q.hasNodes = false;
+      c->q.state = {};
+      c->q.nodes = {};
+      c->q.push(0x1, resync);
+      std::fprintf(stderr, "[ws] resync client=%s dropped=%zu\n", c->clientIp.c_str(), queued);
+      continue;
+    }
+    c->q.push(0x1, text);
+    flushWs(*c);
+  }
 }
 
 void Server::dropClients() {
@@ -596,7 +620,10 @@ void Server::client(int fd) {
         } else if (n == 0) {
           conn->why = "peer closed tcp";
           break;
-        } else takeFrames(std::string(tmp, tmp + n));
+        } else {
+          conn->seenAt = wallMs();  // pong, ping reply, or any other client frame
+          takeFrames(std::string(tmp, tmp + n));
+        }
       } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
         conn->why = "poll hangup revents=" + std::to_string(pfd.revents);
         break;
@@ -616,9 +643,10 @@ void Server::client(int fd) {
         std::lock_guard<std::mutex> g(conn->mu);
         size_t queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
         queued += conn->q.bytes();
-        // A phone tab that stops reading must not be disconnected, and must not
-        // keep a pile of stale snapshots. Drop the backlog and keep the socket.
-        if (queued > 256 * 1024 && conn->wroteAt && wallMs() - conn->wroteAt > 15000) {
+        // Still writing, so a ping may be sitting behind our own bytes. That is
+        // not an idle client. Any byte the client sends (pong included) already
+        // reset seenAt.
+        if (queued > 48 * 1024) {
           conn->out.clear();
           conn->outOff = 0;
           conn->q.small.clear();
@@ -626,8 +654,9 @@ void Server::client(int fd) {
           conn->q.hasState = conn->q.hasNodes = false;
           conn->q.state = {};
           conn->q.nodes = {};
+          conn->q.push(0x1, "{\"t\":\"resync\"}");
           conn->wroteAt = wallMs();
-          std::fprintf(stderr, "[ws] dropped backlog peer=%s queued=%zu (client still open)\n", conn->peer.c_str(), queued);
+          std::fprintf(stderr, "[ws] resync client=%s dropped=%zu\n", conn->clientIp.c_str(), queued);
         }
       }
     }

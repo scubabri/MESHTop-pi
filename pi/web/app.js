@@ -86,9 +86,19 @@ let rawOpen = 0;
 
 function send(op) {
   const body = JSON.stringify(op);
-  const socketLive = ws && ws.readyState === 1 && link === "live" && ws.bufferedAmount < 256000;
+  // Channel and direct messages must not ride the live socket. A backed-up
+  // stream was dropping them with no error. HTTP answers ok or the reason.
+  if (op && op.op === "send") {
+    fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body })
+      .then((res) => res.json().catch(() => ({})).then((j) => {
+        if (!res.ok || (j && j.ok === false)) toast((j && j.error) || "Couldn't send that", "");
+      }))
+      .catch(() => toast("Couldn't send that", ""));
+    return;
+  }
+  const socketLive = ws && ws.readyState === 1 && link === "live" && ws.bufferedAmount < 65536;
   if (socketLive) ws.send(body);
-  else fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body });
+  else fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body }).catch(() => toast("Couldn't reach the Pi", ""));
 }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -147,7 +157,9 @@ function marginText(rssi, noise) {
   if (n == null) return "";
   const r = Math.round(n);
   if (r > 0) return "+" + r + " dB over noise";
-  if (r < 0) return Math.abs(r) + " dB under noise";
+  // A floor 10 dB above the packet is not this packet's noise. The radio's
+  // idle average can sit there while the demodulator still reports a positive SNR.
+  if (r < -10) return "floor reading suspect";
   return "at noise";
 }
 function rssiLine(rssi, noise, local) {
@@ -249,6 +261,11 @@ function apply(msg) {
       stopPoll();
     }
   }
+  if (msg.t === "resync") {
+    fetch("/api/state", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => {});
+    fetch("/api/nodes", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => {});
+    return;
+  }
   if (msg.t === "raw" || msg.t === "packets") {
     mergePackets(msg.items || msg.packets || []);
     return;
@@ -269,6 +286,7 @@ function apply(msg) {
   if (msg.t && msg.t !== "state") return;
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
   S = msg;
+  pullNodes(false);
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
   if (S.nodeClearAt != null) {
     const n = Number(S.nodeClearAt) || 0;
@@ -478,8 +496,11 @@ function viewSig() {
   if (screen === "tools") {
     const t = (S.radio && S.radio.trace) || {};
     const p = (S.radio && S.radio.path) || {};
+    const d = (S.radio && S.radio.discovery) || {};
+    const left = d.running ? Math.max(0, Math.ceil(((Number(d.until) || 0) - (Number(S.now) || 0)) / 1000)) : 0;
     return ["tools", toolPick, tracePick ? 1 : 0, t.waiting ? 1 : 0, t.done ? 1 : 0, t.failed ? 1 : 0,
-      (t.route || []).join(","), (t.snrs || []).join(","), t.note || "", t.heardHops || 0, p.waiting ? 1 : 0, p.done ? 1 : 0, p.note || ""].join("|");
+      (t.route || []).join(","), (t.snrs || []).join(","), t.note || "", t.heardHops || 0, p.waiting ? 1 : 0, p.done ? 1 : 0, p.note || "",
+      d.running ? 1 : 0, d.done ? 1 : 0, (d.found || []).length, left].join("|");
   }
   if (screen === "mesh" || screen === "chats" || screen === "channels" || screen === "contacts") {
     const convs = (r.convs || []).map((c) => {
@@ -4257,7 +4278,9 @@ function wireMesh(r) {
   if (say) say.onsubmit = (ev) => {
     ev.preventDefault();
     const text = new FormData(say).get("text");
-    if (text && openConv) send({ op: "send", conv: openConv, text });
+    if (!text) return;
+    if (!openConv) { toast("Couldn't send that", "No conversation is open"); return; }
+    send({ op: "send", conv: openConv, text });
     say.reset();
   };
   const pub = document.getElementById("pubstream");
@@ -5351,8 +5374,59 @@ function traceResultHtml(t) {
     start + hops + (t.done || t.failed ? end : "") +
     "<button type='button' class='btn' id='traceshow'>Show on map</button></div>";
 }
+let whoHist = [];
+try { whoHist = JSON.parse(localStorage.getItem("meshtop-who") || "[]") || []; } catch (e) { whoHist = []; }
+let seenWhoAt = 0;
+function hearMatch(key) {
+  const p = String(key || "").toLowerCase();
+  if (!p) return { name: "??", contact: false };
+  const c = ((S.radio && S.radio.contacts) || []).find((x) => String(x.key || "").toLowerCase().indexOf(p) === 0);
+  if (c) return { name: c.name || p.slice(0, 8), key: c.key, contact: true, lat: c.hasLoc ? Number(c.lat) : null, lon: c.hasLoc ? Number(c.lon) : null };
+  for (const n of nodes || []) {
+    if (String(n[0] || "").toLowerCase().indexOf(p) === 0 && finiteLL([n[3], n[4]]))
+      return { name: n[1] || p.slice(0, 8), key: n[0], contact: false, lat: Number(n[3]), lon: Number(n[4]) };
+  }
+  for (const n of hopBook || []) {
+    if (String(n[0] || "").toLowerCase().indexOf(p) === 0)
+      return { name: n[1] || p.slice(0, 8), key: n[0], contact: false, lat: finiteLL([n[2], n[3]]) ? Number(n[2]) : null, lon: finiteLL([n[2], n[3]]) ? Number(n[3]) : null };
+  }
+  return { name: p.slice(0, 8), key: p, contact: false };
+}
+function noteWho() {
+  const d = S && S.radio && S.radio.discovery;
+  if (!d || d.running || !d.started || d.started === seenWhoAt) return;
+  if (!d.done && !d.failed) return;
+  seenWhoAt = d.started;
+  const row = { at: d.started, n: (d.found || []).length, failed: !!d.failed };
+  whoHist = [row].concat(whoHist.filter((h) => h.at !== row.at)).slice(0, 6);
+  try { localStorage.setItem("meshtop-who", JSON.stringify(whoHist)); } catch (e) {}
+}
+function whoHearHtml() {
+  const d = (S.radio && S.radio.discovery) || {};
+  if (!d.running && !d.done && !d.failed) return "";
+  const types = { 1: "companion", 2: "repeater", 3: "room", 4: "sensor" };
+  const left = d.running ? Math.max(0, Math.ceil(((Number(d.until) || 0) - (Number(S.now) || Date.now())) / 1000)) : 0;
+  const radioAt = (S.radio && S.radio.hasLoc) ? [Number(S.radio.lat), Number(S.radio.lon)] : null;
+  const rows = (d.found || []).map((n) => {
+    const hit = hearMatch(n.key);
+    const kind = types[n.type] || "node";
+    let dist = "";
+    if (radioAt && hit.lat != null && hit.lon != null) dist = miles(radioAt, [hit.lat, hit.lon]).toFixed(1) + " mi";
+    const add = hit.contact ? "" : "<button type='button' class='btn' data-whoadd='" + esc(n.key) + "' data-whoname='" + esc(hit.name) + "' data-whotype='" + (n.type || 2) + "'>Add to contacts</button>";
+    const mapb = hit.lat != null ? "<button type='button' class='btn' data-whomap='" + esc(hit.key || n.key) + "'>Show on map</button>" : "";
+    return "<div class='trace-hop who-row'><div><b>" + esc(hit.name) + "</b> <span class='small'>" + esc(kind) + (dist ? " · " + dist : "") + " · " + esc(piAgo(n.at)) + "</span>" +
+      "<div class='small'>They hear you " + sigBars(n.they) + esc(Number(n.they).toFixed(1)) + " dB · You hear them " + sigBars(n.we) + esc(Number(n.we).toFixed(1)) + " dB · " + n.rssi + " dBm</div>" +
+      "<div class='row'>" + add + mapb + "</div></div></div>";
+  }).join("");
+  const spin = d.running ? "<p id='whocount'><span class='spin'></span> Listening… " + left + "s</p>" : "";
+  const none = !d.running && d.done && !(d.found || []).length
+    ? "<p id='whonone'>No repeaters answered (zero-hop only, so they must be in direct range)</p>" : "";
+  const fail = d.failed && d.note ? "<p class='small'>" + esc(d.note) + "</p>" : "";
+  return "<div class='card' id='whohear'><b>Who can hear me</b>" + spin + fail + rows + none + "</div>";
+}
 function renderTools() {
   noteTraceResult();
+  noteWho();
   const reps = repeaters();
   const q = (toolPick === "find" || toolPick === "discover") ? "" : "";
   const pick = (toolPick === "find" || toolPick === "discover")
@@ -5386,15 +5460,16 @@ function renderTools() {
     "<button type='button' class='tool-card' data-tool='find'><b>Find route</b><span class='small'>Ask the mesh for a path to a contact</span></button>" +
     "<button type='button' class='tool-card' data-tool='who'><b>Who can hear me?</b><span class='small'>Repeaters in direct range</span></button>" +
     "<button type='button' class='tool-card' data-tool='discover'><b>Discover path to a contact</b><span class='small'>Path discovery for one contact</span></button>" +
-    "</div>" + pick + manual + live +
+    "</div>" + pick + manual + live + whoHearHtml() +
     (pathNote ? "<div class='card'><b>Path search</b><p class='small'>" + esc(pathNote) + "</p></div>" : "") +
-    "<h2>Recent traces</h2>" + (hist || "<p class='small'>None yet.</p>") + "</div>";
+    "<h2>Recent traces</h2>" + (hist || "<p class='small'>None yet.</p>") +
+    "<h2>Recent who can hear me</h2>" + (whoHist.length ? whoHist.map((h) => "<div class='tool-card'><b>" + (h.failed ? "No answer" : h.n + " heard") + "</b><span class='small'>" + esc(piAgo(h.at)) + "</span></div>").join("") : "<p class='small'>None yet.</p>") + "</div>";
   document.querySelectorAll("[data-tool]").forEach((b) => b.onclick = () => {
     const k = b.dataset.tool;
     if (k === "trace-map") startTraceMap();
     else if (k === "trace-manual") { toolPick = "manual"; renderTools(); }
     else if (k === "activity") show("activity");
-    else if (k === "who") { send({ op: "discover" }); toast("Asking who can hear this radio", ""); }
+    else if (k === "who") { send({ op: "discover" }); }
     else { toolPick = k; renderTools(); }
   });
   document.querySelectorAll("[data-rerun]").forEach((b) => b.onclick = () => {
@@ -5414,6 +5489,16 @@ function renderTools() {
       toolPick = "";
     });
   };
+  document.querySelectorAll("[data-whoadd]").forEach((b) => b.onclick = () => {
+    send({ op: "contactAddKey", key: b.dataset.whoadd, name: b.dataset.whoname || "", type: Number(b.dataset.whotype) || 2 });
+    toast("Adding to contacts", "");
+  });
+  document.querySelectorAll("[data-whomap]").forEach((b) => b.onclick = () => {
+    const key = b.dataset.whomap || "";
+    show("map");
+    const hit = hearMatch(key);
+    if (map && hit.lat != null) map.setView([hit.lat, hit.lon], Math.max(map.getZoom(), 12));
+  });
   const tq = document.getElementById("toolq");
   if (tq) { tq.oninput = fillContacts; fillContacts(); }
   if (toolPick === "manual") wireManualTrace(reps);
@@ -5569,14 +5654,30 @@ function startPoll() {
   pollTimer = setInterval(tick, 1000);
   tick();
 }
+let nodeRevSeen = -1;
+let nodeFetchAt = 0;
+function pullNodes(force) {
+  const rev = S ? Number(S.nodeRev) : 0;
+  const now = Date.now();
+  if (!force && rev === nodeRevSeen) return;
+  if (!force && now - nodeFetchAt < 3000) return;
+  nodeFetchAt = now;
+  nodeRevSeen = rev;
+  fetch("/api/nodes", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => { nodeRevSeen = -1; });
+}
+function closeSocket() {
+  const old = ws;
+  ws = null;
+  if (!old) return;
+  old.onopen = null;
+  old.onmessage = null;
+  old.onerror = null;
+  old.onclose = null;
+  try { old.close(); } catch (e) {}
+}
 function connect() {
-  if (ws && ws.readyState === 1) return;
-  if (ws && ws.readyState === 0) {
-    // A slow proxy handshake is not an idle client. Idle close is 60s, more than two 22s pings.
-    if (Date.now() - wsStarted < 60000) return;
-    try { ws.close(); } catch (e) {}
-    ws = null;
-  }
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  closeSocket();
   const proto = location.protocol === "https:" ? "wss" : "ws";
   let sock;
   try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
@@ -5629,10 +5730,7 @@ function reconnectNow() {
   reconnectStep = 0;
   if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
   if (ws && ws.readyState === 1) return;
-  if (ws) {
-    try { ws.close(); } catch (e) {}
-    ws = null;
-  }
+  closeSocket();
   connect();
 }
 function scheduleConnect() {

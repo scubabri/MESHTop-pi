@@ -309,6 +309,14 @@ class Companion {
 
   // messaging
   bool sendText(const std::string &convId, const std::string &text);
+  struct SendTrace {
+    bool channel = false;
+    int idx = -1;
+    std::string name;
+    int len = 0;
+    std::string result;
+  };
+  SendTrace lastSend;
   void noteDemoChannel(int idx, const std::string &name, RMsg m);
   void sendAdvert(bool flood = true);
   void syncNow();

@@ -69,7 +69,9 @@ static uint64_t nodeRev = 0, publishedNodes = 0;
 struct PendingCmd {
   Json j;
   std::shared_ptr<std::atomic<bool>> done;
+  std::shared_ptr<std::string> reply;
 };
+static std::string cmdReply = "{\"ok\":true}";
 static std::mutex cmdMu;
 static std::mutex cmdWaitMu;
 static std::condition_variable cmdCv;
@@ -101,11 +103,11 @@ static void toast(bool ok, const std::string &t) {
   while (toasts.size() > 8) toasts.pop_front();
 }
 
-static std::shared_ptr<std::atomic<bool>> pushCmd(Json j) {
+static std::shared_ptr<std::atomic<bool>> pushCmd(Json j, std::shared_ptr<std::string> reply = {}) {
   auto done = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard<std::mutex> g(cmdMu);
-    if (cmds.size() < 200) cmds.push_back({std::move(j), done});
+    if (cmds.size() < 200) cmds.push_back({std::move(j), done, std::move(reply)});
     else done->store(true);
   }
   return done;
@@ -805,6 +807,8 @@ static Json radioJson() {
   disc["done"] = Json::boolean(radio.discovery.done);
   disc["failed"] = Json::boolean(radio.discovery.failed);
   disc["note"] = Json::str(radio.discovery.note);
+  disc["started"] = Json::integer(radio.discovery.started);
+  disc["until"] = Json::integer(radio.discovery.until);
   Json found = Json::arr();
   for (auto &n : radio.discovery.found) {
     Json e = Json::obj();
@@ -813,6 +817,7 @@ static Json radioJson() {
     e["they"] = Json::num(n.theyHear);
     e["we"] = Json::num(n.weHear);
     e["rssi"] = Json::integer(n.rssi);
+    e["at"] = Json::integer(n.at);
     found.push(std::move(e));
   }
   disc["found"] = std::move(found);
@@ -1194,6 +1199,17 @@ static Json buildState() {
   }
   o["toasts"] = std::move(ts);
   o["nodeRev"] = Json::integer((long long)nodeRev);
+  Json sent = Json::obj();
+  sent["channel"] = Json::boolean(radio.lastSend.channel);
+  sent["idx"] = Json::integer(radio.lastSend.idx);
+  sent["name"] = Json::str(radio.lastSend.name);
+  sent["len"] = Json::integer(radio.lastSend.len);
+  sent["result"] = Json::str(radio.lastSend.result);
+  if (usingFake) {
+    sent["radioIdx"] = Json::integer(fake.lastChIdx);
+    sent["radioLen"] = Json::integer(fake.lastChLen);
+  }
+  o["lastSend"] = std::move(sent);
   o["pktLogged"] = Json::integer((long long)model.pktLog.size());
   o["pktFromRadio"] = Json::integer(model.pktFromRadio);
   o["pktFromCore"] = Json::integer(model.pktFromCore);
@@ -1311,9 +1327,10 @@ static void publish(bool nodesToo) {
       publishedNodes = nodeRev;
     }
   }
+  // The directory (hop book and map markers) stays on GET /api/nodes.
+  // Putting it on this socket filled every browser: ~1 MB queued, then an idle close.
   server.broadcast(live);
-  if (!delta.empty()) server.broadcast(delta);
-  if (!nd.empty()) server.broadcast(nd);
+  if (!delta.empty() && delta.size() < 64 * 1024) server.broadcast(delta);
 }
 
 static int groupIndex(std::string n) {
@@ -1624,7 +1641,9 @@ static void handleCmd(const Json &j) {
         id = "d:" + c->key.str().substr(0, 12);
       }
     }
-    if (!radio.sendText(id, j.strv("text"))) toast(false, "Couldn't send that");
+    bool ok = radio.sendText(id, j.strv("text"));
+    if (!ok) toast(false, "Couldn't send that");
+    cmdReply = ok ? "{\"ok\":true}" : std::string("{\"ok\":false,\"error\":\"") + (radio.lastSend.result.empty() ? "Couldn't send that" : radio.lastSend.result) + "\"}";
     return;
   }
   if (op == "markread") {
@@ -2191,13 +2210,15 @@ static bool handleHttp(const http::Request &req, http::Response &resp) {
       resp.body = "bad json";
       return true;
     }
-    auto done = pushCmd(std::move(j));
+    auto reply = std::make_shared<std::string>("{\"ok\":true}");
+    auto done = pushCmd(std::move(j), reply);
     {
       std::unique_lock<std::mutex> g(cmdWaitMu);
       cmdCv.wait_for(g, std::chrono::seconds(2), [&] { return done->load(); });
     }
     resp.type = "application/json";
-    resp.body = "{\"ok\":true}";
+    resp.body = reply->empty() ? "{\"ok\":true}" : *reply;
+    if (reply->find("\"ok\":false") != std::string::npos) resp.status = 400;
     return true;
   }
   if (startsWith(req.path, "/maps/")) {
@@ -2379,7 +2400,9 @@ int run(const Options &opt) {
         }
       }
       if (!have) break;
+      cmdReply = "{\"ok\":true}";
       handleCmd(cmd.j);
+      if (cmd.reply) *cmd.reply = cmdReply;
       if (cmd.done) cmd.done->store(true);
       cmdCv.notify_all();
       ranCmd = true;
@@ -2445,7 +2468,7 @@ int run(const Options &opt) {
     wxPump(now);
     if (ranCmd || now >= nextPub) {
       publish(false);
-      nextPub = wallMs() + 400;
+      nextPub = wallMs() + 500;
     }
     pollfd nap{-1, 0, 0};
     poll(&nap, 0, 20);
