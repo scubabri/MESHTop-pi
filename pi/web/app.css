@@ -160,16 +160,29 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
 #mapwrap { position: relative; }
 .map-feed {
   position: absolute; left: 12px; top: 122px; width: min(360px, calc(100% - 24px));
-  max-height: min(42vh, calc(100% - 132px));
+  max-height: min(42vh, calc(100% - 16px));
   overflow: hidden; z-index: 420; box-shadow: var(--shadow);
   display: flex; flex-direction: column; text-align: left;
 }
 .map-feed.menu-open { max-height: calc(100% - 132px); }
 .map-feed-body { min-height: 0; overflow: auto; display: flex; flex-direction: column; }
-.feed-head { display: flex; align-items: stretch; background: var(--panel); }
+.feed-head {
+  display: flex; align-items: center; background: var(--panel); cursor: grab;
+  touch-action: none; user-select: none;
+}
+.feed-head:active { cursor: grabbing; }
+.feed-collapse {
+  flex: 0 0 auto; background: transparent; border: 0; color: var(--muted);
+  padding: 6px 2px 6px 8px; font-size: 14px; line-height: 1;
+}
+.feed-count {
+  flex: 0 0 auto; margin-right: 6px; background: var(--amber); color: #1a1204;
+  border-radius: 999px; font-size: 11px; font-weight: 700; padding: 1px 6px;
+}
 .feed-toggle {
-  background: var(--panel); border: 0; color: var(--text); padding: 8px 10px; text-align: left;
-  width: 100%; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: var(--panel); border: 0; color: var(--text); padding: 8px 8px; text-align: left;
+  width: auto; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  cursor: pointer;
 }
 .feed-hide { display: none; background: transparent; border: 0; color: var(--muted); padding: 8px 10px; }
 .feed-act {
@@ -177,9 +190,9 @@ h2 { margin: 0 0 12px; font-size: 18px; font-weight: 650; }
   font-size: 11px; padding: 6px 8px; white-space: nowrap; text-decoration: underline; cursor: pointer;
 }
 .map-feed.under-filter { display: none; }
-.map-feed.panel-closed { width: auto; max-height: none; }
-.map-feed.panel-closed .map-feed-body, .map-feed.panel-closed .feed-hide { display: none; }
-.map-feed.panel-closed .feed-toggle { width: auto; border-radius: 999px; padding: 6px 12px; }
+.map-feed.panel-closed { width: auto; max-width: min(360px, calc(100% - 16px)); max-height: none; }
+.map-feed.panel-closed .map-feed-body, .map-feed.panel-closed .feed-hide, .map-feed.panel-closed .feed-act { display: none; }
+.map-feed.panel-closed .feed-toggle { padding: 8px 8px; }
 .contact-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
 .contact-bar .tabs { padding: 0; border: 0; flex-wrap: wrap; }
 .contact-bar input[type="search"] { flex: 1 1 10em; min-width: 8em; }
@@ -352,9 +365,11 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 }
 .tool-card:hover { border-color: var(--amber); }
 .trace-pick {
-  position: absolute; left: 56px; top: 52px; z-index: 800; width: min(640px, calc(100% - 180px));
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%);
+  z-index: 800; width: min(520px, calc(100% - 140px));
   padding: 8px 10px; pointer-events: auto;
 }
+.trace-pick .row { flex-wrap: wrap; margin: 0; }
 .hop-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; margin-bottom: 8px; }
 .hop-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -647,16 +662,16 @@ dd { margin: 0; }
   #mapwrap, #view { min-height: 0; }
   #map { height: calc(100vh - 64px - 58px); }
   #mapwrap { min-height: calc(100vh - 64px - 58px); }
-  .map-feed { top: 126px; max-height: min(36vh, calc(100% - 140px)); }
+  .map-feed { max-height: min(36vh, calc(100% - 16px)); }
   .map-feed:not(.menu-open) { max-height: min(32vh, calc(100% - 100px)); }
   #toasts { top: auto; bottom: 66px; right: 8px; left: 8px; max-width: none; }
-  .trace-pick { top: auto; bottom: 72px; left: 8px; right: 8px; width: auto; }
+  .trace-pick { top: 8px; bottom: auto; left: 50%; right: auto; width: min(520px, calc(100% - 16px)); transform: translateX(-50%); }
   .savebar { bottom: 66px; }
   .toast { max-width: none; }
   dl { grid-template-columns: 1fr; }
 }
 @media (max-width: 700px) {
-  .map-feed.panel-closed { top: 108px; width: auto; max-height: none; }
+  .map-feed.panel-closed { width: auto; max-height: none; }
   .map-feed:not(.panel-closed) .feed-hide { display: inline-flex; }
   .map-stat { top: 52px; left: 10px; right: 8px; max-width: calc(100% - 18px); }
   #view.chat-screen .thread { display: none; }

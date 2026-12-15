@@ -75,6 +75,116 @@ function loadLivePanel() {
 }
 try { liveMenuOpen = localStorage.getItem("meshtop-live-menu") === "1"; } catch (e) {}
 try { livePanelOpen = loadLivePanel(); } catch (e) {}
+let livePos = null;
+let liveDrag = null;
+let liveJustDragged = false;
+let liveSeenTs = 0;
+function defaultLivePos() { return { x: 12, y: 122 }; }
+function loadLivePos() {
+  try {
+    const j = JSON.parse(localStorage.getItem("meshtop-live-pos") || "null");
+    if (j && Number.isFinite(Number(j.x)) && Number.isFinite(Number(j.y))) return { x: Number(j.x), y: Number(j.y) };
+  } catch (e) {}
+  return null;
+}
+try { livePos = loadLivePos(); } catch (e) {}
+function noteLiveSeen() {
+  let max = liveSeenTs;
+  ((S && S.feed) || []).forEach((r) => {
+    if (liveRowOk(r)) max = Math.max(max, Number(r.ts) || 0);
+  });
+  liveSeenTs = max;
+}
+function liveNewCount() {
+  if (livePanelOpen) return 0;
+  let n = 0;
+  ((S && S.feed) || []).forEach((r) => {
+    if (!liveRowOk(r)) return;
+    if ((Number(r.ts) || 0) > liveSeenTs) n++;
+  });
+  return n;
+}
+function applyLivePos() {
+  const feed = document.getElementById("mapfeed");
+  const wrap = document.getElementById("mapwrap");
+  if (!feed || !wrap || wrap.clientWidth < 20 || wrap.clientHeight < 20) return;
+  if (!livePos) livePos = defaultLivePos();
+  const maxX = Math.max(0, wrap.clientWidth - feed.offsetWidth);
+  const maxY = Math.max(0, wrap.clientHeight - feed.offsetHeight);
+  livePos.x = Math.min(Math.max(0, livePos.x), maxX);
+  livePos.y = Math.min(Math.max(0, livePos.y), maxY);
+  feed.style.left = livePos.x + "px";
+  feed.style.top = livePos.y + "px";
+  feed.style.right = "auto";
+  feed.style.bottom = "auto";
+}
+function resetLivePos() {
+  livePos = defaultLivePos();
+  try { localStorage.removeItem("meshtop-live-pos"); } catch (e) {}
+  applyLivePos();
+}
+function wireLiveDrag() {
+  const feed = document.getElementById("mapfeed");
+  const head = document.getElementById("feedhead");
+  if (feed && !feed.dataset.block) {
+    feed.dataset.block = "1";
+    ["pointerdown", "mousedown", "touchstart", "click", "dblclick", "wheel", "contextmenu"].forEach((name) => {
+      feed.addEventListener(name, (ev) => ev.stopPropagation());
+    });
+  }
+  if (!head || head.dataset.drag) return;
+  head.dataset.drag = "1";
+  head.title = "Drag to move. Double-click to reset.";
+  head.addEventListener("pointerdown", (ev) => {
+    if (ev.button != null && ev.button !== 0) return;
+    if (ev.target.closest("#liveactivity, #feedhide, #feedcollapse, input, a, label")) return;
+    const wrap = document.getElementById("mapwrap");
+    if (!feed || !wrap) return;
+    ev.stopPropagation();
+    const fr = feed.getBoundingClientRect();
+    liveDrag = { id: ev.pointerId, dx: ev.clientX - fr.left, dy: ev.clientY - fr.top, x0: ev.clientX, y0: ev.clientY, moved: false };
+  });
+  head.addEventListener("pointermove", (ev) => {
+    if (!liveDrag || ev.pointerId !== liveDrag.id) return;
+    const wrap = document.getElementById("mapwrap");
+    if (!feed || !wrap) return;
+    if (!liveDrag.moved && Math.abs(ev.clientX - liveDrag.x0) + Math.abs(ev.clientY - liveDrag.y0) > 4) {
+      liveDrag.moved = true;
+      try { head.setPointerCapture(ev.pointerId); } catch (e) {}
+    }
+    if (!liveDrag.moved) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const wr = wrap.getBoundingClientRect();
+    let x = ev.clientX - wr.left - liveDrag.dx;
+    let y = ev.clientY - wr.top - liveDrag.dy;
+    const maxX = Math.max(0, wrap.clientWidth - feed.offsetWidth);
+    const maxY = Math.max(0, wrap.clientHeight - feed.offsetHeight);
+    x = Math.min(Math.max(0, x), maxX);
+    y = Math.min(Math.max(0, y), maxY);
+    livePos = { x: x, y: y };
+    feed.style.left = x + "px";
+    feed.style.top = y + "px";
+  });
+  const endDrag = (ev) => {
+    if (!liveDrag || ev.pointerId !== liveDrag.id) return;
+    ev.stopPropagation();
+    if (liveDrag.moved) {
+      liveJustDragged = true;
+      setTimeout(() => { liveJustDragged = false; }, 0);
+      try { localStorage.setItem("meshtop-live-pos", JSON.stringify(livePos)); } catch (e) {}
+    }
+    liveDrag = null;
+  };
+  head.addEventListener("pointerup", endDrag);
+  head.addEventListener("pointercancel", endDrag);
+  head.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest("#liveactivity, #feedhide, #feedcollapse")) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    resetLivePos();
+  });
+}
 const LIVE_NAMED = ["advert", "channel", "direct", "data", "path", "ack"];
 const LIVE_LABEL = { advert: "Advert", channel: "Channel", direct: "Direct", data: "Data", path: "Path/Trace", ack: "Ack" };
 let rawLog = [];
@@ -1112,6 +1222,7 @@ window.addEventListener("resize", () => {
       livePanelOpen = false;
       refreshMapLive();
     }
+    applyLivePos();
   }
 });
 function defaultLiveFilter() {
@@ -1580,7 +1691,7 @@ function refreshMapLive() {
   drawStreaks();
   const feed = document.getElementById("mapfeed");
   if (feed) {
-    const panelClosed = narrowMap() && !livePanelOpen;
+    const panelClosed = !livePanelOpen;
     feed.classList.toggle("panel-closed", panelClosed);
     feed.classList.toggle("under-filter", !!(mapF && mapF.open));
     feed.classList.toggle("menu-open", !!liveMenuOpen && !panelClosed);
@@ -1591,7 +1702,7 @@ function refreshMapLive() {
     let body = feed.querySelector(".map-feed-body");
     let toggle = document.getElementById("feedtoggle");
     if (!body || !toggle || !document.getElementById("livefilter")) {
-      feed.innerHTML = "<div class='feed-head'><button type='button' id='feedtoggle' class='feed-toggle'></button><button type='button' id='liveactivity' class='feed-act'>Open in Activity</button><button type='button' id='feedhide' class='feed-hide'>Hide</button></div><div class='map-feed-body'>" +
+      feed.innerHTML = "<div class='feed-head' id='feedhead'><button type='button' id='feedcollapse' class='feed-collapse' aria-label='Collapse live'>▾</button><button type='button' id='feedtoggle' class='feed-toggle'></button><span id='feedcount' class='feed-count' hidden></span><button type='button' id='liveactivity' class='feed-act'>Open in Activity</button><button type='button' id='feedhide' class='feed-hide'>Hide</button></div><div class='map-feed-body'>" +
         "<div class='live-pop' id='livefilter'>" +
         "<div class='live-tools'><span class='live-k'>Types</span><button type='button' data-act='types-all'>All</button><button type='button' data-act='types-none'>None</button></div>" +
         "<div class='live-chips' id='livetypes'></div>" +
@@ -1609,8 +1720,10 @@ function refreshMapLive() {
         "</div><div id='liverows'></div></div>";
       toggle = document.getElementById("feedtoggle");
       if (toggle) toggle.onclick = () => {
-        if (narrowMap() && !livePanelOpen) {
+        if (liveJustDragged) return;
+        if (!livePanelOpen) {
           livePanelOpen = true;
+          noteLiveSeen();
           try { localStorage.setItem("meshtop-live-panel", "1"); } catch (e) {}
           refreshMapLive();
           return;
@@ -1618,8 +1731,19 @@ function refreshMapLive() {
         setLiveMenu(!liveMenuOpen);
         refreshMapLive();
       };
+      const collapse = document.getElementById("feedcollapse");
+      if (collapse) collapse.onclick = (ev) => {
+        ev.stopPropagation();
+        noteLiveSeen();
+        livePanelOpen = !livePanelOpen;
+        if (!livePanelOpen) setLiveMenu(false);
+        try { localStorage.setItem("meshtop-live-panel", livePanelOpen ? "1" : "0"); } catch (e) {}
+        refreshMapLive();
+      };
+      wireLiveDrag();
       const hide = document.getElementById("feedhide");
       if (hide) hide.onclick = () => {
+        noteLiveSeen();
         livePanelOpen = false;
         setLiveMenu(false);
         try { localStorage.setItem("meshtop-live-panel", "0"); } catch (e) {}
@@ -1633,7 +1757,24 @@ function refreshMapLive() {
       };
       wireLiveFilter();
     }
-    if (toggle) toggle.textContent = (narrowMap() && !livePanelOpen) ? "Live ▾" : liveHeader();
+    if (toggle) {
+      if (!livePanelOpen) {
+        const summary = liveSummary();
+        toggle.textContent = "Live" + (summary ? " · " + summary : "");
+      } else toggle.textContent = liveHeader();
+    }
+    const count = document.getElementById("feedcount");
+    if (count) {
+      const n = liveNewCount();
+      count.hidden = !n;
+      count.textContent = n ? String(n) : "";
+    }
+    const chev = document.getElementById("feedcollapse");
+    if (chev) {
+      chev.textContent = livePanelOpen ? "▾" : "▸";
+      chev.setAttribute("aria-label", livePanelOpen ? "Collapse live" : "Expand live");
+    }
+    applyLivePos();
     const src = document.getElementById("livesrc");
     if (src) src.querySelectorAll("[data-src]").forEach((b) => b.classList.toggle("on", b.dataset.src === (liveF.source || "both")));
     const rad = document.getElementById("liveradius");
