@@ -593,6 +593,17 @@ static Json radioJson() {
     e["type"] = Json::integer(c.type);
     e["fav"] = Json::boolean(c.fav());
     e["pathLen"] = Json::integer(c.pathLen);
+    Json route = Json::arr();
+    int routeHash = 0;
+    if (c.raw.size() >= 1 + 32 + 3) {
+      uint8_t pl = c.raw[1 + 32 + 2];
+      if (pl != 0xFF) {
+        routeHash = (pl >> 6) + 1;
+        for (auto &h : radio.savedRoute(c.key.str())) route.push(Json::str(h));
+      }
+    }
+    e["route"] = std::move(route);
+    e["routeHash"] = Json::integer(routeHash);
     e["hasLoc"] = Json::boolean(c.hasLoc);
     e["lat"] = Json::num(c.lat);
     e["lon"] = Json::num(c.lon);
@@ -1532,6 +1543,38 @@ static void handleCmd(const Json &j) {
   }
   if (op == "resetpath") {
     radio.resetPath(j.strv("key"));
+    return;
+  }
+  if (op == "setpath") {
+    std::vector<std::string> hops;
+    const Json *a = j.find("hops");
+    if (a && a->isArr())
+      for (auto &x : a->a)
+        if (x.isStr() && !x.s.empty()) hops.push_back(x.s);
+    radio.setOutPath(j.strv("key"), hops);
+    return;
+  }
+  if (op == "dropChan") {
+    std::string id = j.strv("conv"), name = j.strv("name");
+    for (auto &cv : radio.convs)
+      if (cv.id == id || (!name.empty() && cv.isChannel && strcasecmp(cv.title.c_str(), name.c_str()) == 0)) cv.msgs.clear();
+    if (!name.empty()) model.messages.erase(model.chKey(name));
+    if (!radio.selfKey.empty()) {
+      std::string path = store::chatPath(radio.selfKey);
+      auto lines = st::chatParseAll(store::readFile(path));
+      std::string kept;
+      for (auto &l : lines) {
+        if (!name.empty() && l.isChannel && strcasecmp(l.chanName.c_str(), name.c_str()) == 0) continue;
+        if (!id.empty() && !l.isChannel && id == "d:" + l.dmKey.substr(0, std::min<size_t>(12, l.dmKey.size()))) continue;
+        kept += st::chatLineEncode(l);
+      }
+      FILE *f = std::fopen(path.c_str(), "wb");
+      if (f) {
+        if (!kept.empty()) std::fwrite(kept.data(), 1, kept.size(), f);
+        std::fclose(f);
+      }
+    }
+    toast(true, "Message history removed from this Pi");
     return;
   }
   if (op == "stats") {

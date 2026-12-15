@@ -24,6 +24,10 @@ let meshTab = "chats";
 let publicStream = false;
 let chatFocus = false;
 let tracePick = null;
+let detailKey = "";
+let chanPage = "";
+let pathDialog = false;
+let senderSheet = null;
 let traceHist = [];
 try { traceHist = JSON.parse(localStorage.getItem("meshtop-traces") || "[]") || []; } catch (e) { traceHist = []; }
 let toolPick = "";
@@ -2545,12 +2549,39 @@ function msgHashBytes(m) {
   const p = m && m.paths && m.paths[0];
   return p && Number(p.hashBytes) || 0;
 }
+function msgClock(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "";
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes());
+}
 function msgMeta(m) {
-  const when = msgWhen(m.sentTs || m.ts);
   const hops = Number(m.hops);
   const hopLabel = hops === 0 ? "Direct" : (hops > 0 ? hops + (hops === 1 ? " Hop" : " Hops") : "");
   const bytes = msgHashBytes(m);
-  return [when, hopLabel, bytes ? bytes + "-byte" : ""].filter(Boolean).join(" · ");
+  return [msgClock(m.ts || m.sentTs), hopLabel, bytes ? bytes + "-byte" : ""].filter(Boolean).join(" · ");
+}
+function mentionHtml(text) {
+  const s = String(text || "");
+  let out = "", last = 0, m;
+  const re = /@[^\s@]{1,32}/g;
+  while ((m = re.exec(s))) {
+    out += esc(s.slice(last, m.index));
+    out += "<span class='at'>" + esc(m[0]) + "</span>";
+    last = m.index + m[0].length;
+  }
+  return out + esc(s.slice(last));
+}
+function bubbleHtml(m) {
+  const who = m.who || "";
+  const color = nameColor(who || "?");
+  const av = "<button type='button' class='avatar who-open' data-who='" + esc(who) + "' style='background:" + color + "'>" + esc(initials(who)) + "</button>";
+  return "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1'><div class='msg-row'>" + av +
+    "<div class='tx'><button type='button' class='who who-open' data-who='" + esc(who) + "' style='color:" + color + "'>" + esc(who || "—") + "</button>" +
+    "<div>" + mentionHtml(m.text) + "</div><div class='small msg-meta'>" + esc(msgMeta(m)) +
+    (m.copies > 1 ? " · " + m.copies + " paths" : "") +
+    (m.mine ? " · " + (["", "sending", "sent", "delivered", "failed"][m.status] || "") : "") + "</div></div></div></div>";
 }
 function mergeMsgs(list) {
   const out = [];
@@ -2649,26 +2680,32 @@ function closeMsgAct() {
 function openMsgAct(m) {
   msgAct = m;
   let box = document.getElementById("msgact");
-  if (!box) return;
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "msgact";
+    document.body.appendChild(box);
+  }
   box.hidden = false;
+  box.className = "msg-sheet";
   const bytes = msgHashBytes(m);
   const hops = (m.paths && m.paths[0] && m.paths[0].hops) || [];
-  const via = hops.map((h) => hopName(h) || h).join(" → ");
-  box.innerHTML = "<div class='msg-act-bar'><button type='button' id='msgactx'>×</button><b>Message actions</b></div>" +
-    "<div class='msg-act-body'><div class='bubble'><div class='tx'><b>" + esc(m.who || "") + "</b><div>" + esc(m.text || "") + "</div></div></div>" +
-    "<div class='small'>Sent: " + (m.sentTs ? msgWhen(m.sentTs) : "—") + "<br>Received: " + msgWhen(m.ts) +
-    "<br>Path hash size: " + (bytes ? bytes + "-byte" : "—") +
-    "<br>SNR: " + (m.snr != null ? Number(m.snr).toFixed(1) + " dB" : "—") +
-    (m.rssi != null ? "<br>RSSI: " + m.rssi + " dBm" : "") +
-    "<br>Hops: " + (Number(m.hops) === 0 ? "Direct" : (m.hops > 0 ? m.hops : "—")) +
-    (via ? "<br>Heard via: " + esc(via) : "") +
-    (m.copies > 1 ? "<br>" + m.copies + " paths" : "") + "</div>" +
-    "<button type='button' class='btn act' data-act='copy'>Copy text</button>" +
-    "<button type='button' class='btn act' data-act='reply'>Reply</button>" +
-    "<button type='button' class='btn act' data-act='paths'>View message paths</button>" +
+  const walked = resolveHopWalk(hops);
+  const via = walked.map((h) => h.dash && h.label === "?? (ambiguous)" ? h.label : (h.label || h.pref)).join(" → ");
+  box.innerHTML = "<div class='msg-sheet-card' role='dialog'>" +
+    "<div class='msg-act-bar'><button type='button' id='msgactx'>×</button><b>Message actions</b></div>" +
+    "<div class='bubble'><div class='tx'><b>" + esc(m.who || "") + "</b><div>" + mentionHtml(m.text) + "</div></div></div>" +
+    "<button type='button' class='set-row'>Sent <span>" + esc(m.sentTs ? msgWhen(m.sentTs) : "—") + "</span></button>" +
+    "<button type='button' class='set-row'>Received <span>" + esc(msgWhen(m.ts) || "—") + "</span></button>" +
+    "<button type='button' class='set-row'>Path hash size <span>" + (bytes ? bytes + "-byte" : "—") + "</span></button>" +
+    "<button type='button' class='set-row'>SNR <span>" + (m.snr != null ? Number(m.snr).toFixed(1) + " dB" : "—") + "</span></button>" +
+    "<button type='button' class='set-row'>Hops <span>" + (Number(m.hops) === 0 ? "Direct" : (m.hops > 0 ? m.hops : "—")) + "</span></button>" +
+    "<button type='button' class='set-row' data-act='copy'>Copy text</button>" +
+    "<button type='button' class='set-row' data-act='reply'>Reply</button>" +
+    "<button type='button' class='set-row' data-act='paths'>View message paths</button>" +
     "<div id='msgpaths' hidden></div>" +
-    "<button type='button' class='btn act' data-act='block'>Block sender</button>" +
-    "<button type='button' class='btn act' data-act='delete'>Delete</button></div>";
+    "<button type='button' class='set-row' data-act='block'>Block sender</button>" +
+    "<button type='button' class='set-row danger' data-act='delete'>Delete</button></div>";
+  box.dataset.via = via;
   box.querySelector("#msgactx").onclick = closeMsgAct;
   box.querySelector("[data-act=copy]").onclick = () => {
     const text = m.text || "";
@@ -2687,7 +2724,9 @@ function openMsgAct(m) {
     const slot = document.getElementById("msgpaths");
     if (!slot) return;
     slot.hidden = false;
-    slot.innerHTML = pathLines(m) + "<button type='button' class='btn act' id='msgdraw'>Draw on the map</button>";
+    const walked = resolveHopWalk((m.paths && m.paths[0] && m.paths[0].hops) || []);
+    slot.innerHTML = "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + (h.dash ? " · dashed" : "") + "</span></li>").join("") + "</ol>" +
+      "<button type='button' class='btn act' id='msgdraw'>Show on map</button>";
     const draw = document.getElementById("msgdraw");
     if (draw) draw.onclick = () => drawMsgPath(m);
   };
@@ -2700,7 +2739,7 @@ function openMsgAct(m) {
     send({ op: "block", name: m.who, on: true });
     closeMsgAct();
     if (screen === "chatter") renderChatter();
-    else if (screen === "mesh") renderMesh();
+    else renderMesh();
   };
   box.querySelector("[data-act=delete]").onclick = () => {
     if (!confirm("Remove this message from MESHtop on this Pi? The radio keeps its own copy.")) return;
@@ -2943,6 +2982,111 @@ function scanContactQR() {
   }).catch(() => { box.querySelector("#qrstat").textContent = "Camera blocked - allow camera access for this page."; });
 }
 
+const RETAIN_MS = { "1h": 3600000, "12h": 12 * 3600000, "24h": 86400000, "7d": 7 * 86400000, "0": 0 };
+function retainChoice(name) {
+  try { return localStorage.getItem("meshtop-retain-" + String(name || "").toLowerCase()) || "12h"; } catch (e) { return "12h"; }
+}
+function retainLabel(name) {
+  return { "1h": "1 Hour", "12h": "12 Hours", "24h": "24 Hours", "7d": "7 Days", "0": "Forever" }[retainChoice(name)] || "12 Hours";
+}
+function retainOk(name, ts) {
+  const c = retainChoice(name);
+  if (c === "0") return true;
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  return !ts || now - Number(ts) <= (RETAIN_MS[c] || RETAIN_MS["12h"]);
+}
+function piAgo(ts) {
+  if (!ts) return "never";
+  const now = (S && S.now) ? Number(S.now) : Date.now();
+  const s = Math.max(0, Math.round((now - Number(ts)) / 1000));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+}
+function notifyMode(name) {
+  const key = String(name || "").toLowerCase();
+  const list = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (list.some((s) => s.toLowerCase() === "m:" + key)) return "mentions";
+  if (list.some((s) => s.toLowerCase() === key)) return "off";
+  return "all";
+}
+function setNotify(name, mode) {
+  const key = String(name || "").toLowerCase();
+  let cur = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
+  cur = cur.filter((s) => { const x = s.toLowerCase(); return x !== key && x !== "m:" + key; });
+  if (mode === "off") cur.push(name);
+  if (mode === "mentions") cur.push("m:" + name);
+  if (!S.settings) S.settings = {};
+  S.settings.mutedChannels = cur.join(", ");
+  send({ op: "mute", channel: name, on: mode === "off" });
+  send({ op: "mute", channel: "m:" + name, on: mode === "mentions" });
+}
+function contactByWho(who) {
+  const w = String(who || "").trim().toLowerCase();
+  if (!w) return null;
+  return ((S.radio && S.radio.contacts) || []).find((c) => String(c.name || "").toLowerCase() === w) || null;
+}
+function openPerson(who, msg) {
+  const c = contactByWho(who);
+  if (c) { detailKey = c.key; pathDialog = false; show("contacts"); return; }
+  senderSheet = { who: who || "", msg: msg || null };
+  paintSender();
+}
+function channelKindLabel(name) {
+  const ch = ((S.radio && S.radio.channels) || []).find((c) => String(c.name || "").toLowerCase() === String(name || "").toLowerCase());
+  if (!ch) return "Channel";
+  return ["Public Channel", "Hashtag channel", "Private channel"][ch.kind] || "Channel";
+}
+function channelSettingsHtml(r, conv) {
+  const name = (conv && conv.title) || "";
+  const msgs = (conv && conv.msgs) || [];
+  const people = [];
+  const seen = {};
+  msgs.forEach((m) => {
+    const w = String(m.who || "").trim();
+    if (!w || seen[w.toLowerCase()]) return;
+    seen[w.toLowerCase()] = 1;
+    people.push(w);
+  });
+  const back = "<button type='button' class='btn' id='chanback'>Back</button>";
+  if (chanPage === "notify") {
+    const mode = notifyMode(name);
+    return "<div class='pad detail'>" + back + "<h2>Notifications</h2>" +
+      ["all", "mentions", "off"].map((v) => "<button type='button' class='set-row' data-note='" + v + "'>" +
+        (v === "all" ? "All" : v === "mentions" ? "Mentions only" : "Off") + (mode === v ? " <b>✓</b>" : "") + "</button>").join("") + "</div>";
+  }
+  if (chanPage === "retain") {
+    const cur = retainChoice(name);
+    return "<div class='pad detail'>" + back + "<h2>Message retention</h2><p class='small'>This browser hides older messages. The radio keeps its own copy.</p>" +
+      [["1h", "1 Hour"], ["12h", "12 Hours"], ["24h", "24 Hours"], ["7d", "7 Days"], ["0", "Forever"]].map(([v, lab]) =>
+        "<button type='button' class='set-row' data-keep='" + v + "'>" + lab + (cur === v ? " <b>✓</b>" : "") + "</button>").join("") + "</div>";
+  }
+  if (chanPage === "people") {
+    return "<div class='pad detail'>" + back + "<h2>Participants</h2>" +
+      (people.map((w) => "<button type='button' class='set-row who-open' data-who='" + esc(w) + "'>" + esc(w) + " <span>›</span></button>").join("") || "<p class='small'>No senders in this history yet.</p>") +
+      "</div>";
+  }
+  if (chanPage === "blocked") {
+    const list = ((S.settings && S.settings.blockedSenders) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    return "<div class='pad detail'>" + back + "<h2>Blocked senders</h2>" +
+      (list.map((w) => "<div class='set-row'><b>" + esc(w) + "</b><button type='button' class='btn' data-unblock='" + esc(w) + "'>Unblock</button></div>").join("") || "<p class='small'>Nobody is blocked.</p>") +
+      "</div>";
+  }
+  const ch = ((S.radio && S.radio.channels) || []).find((c) => String(c.name || "").toLowerCase() === name.toLowerCase());
+  return "<div class='pad detail'><button type='button' class='btn' id='chanback'>Back</button>" +
+    "<div class='chan-hero'><span class='chan-ico lg' style='background:" + nameColor(name || "#") + "'>" + esc((name || "#").replace(/^#/, "").slice(0, 1).toUpperCase()) + "</span>" +
+    "<h2>" + esc(name || "Channel") + "</h2><p class='small'>" + esc(channelKindLabel(name)) + "</p>" +
+    "<div class='row'><span class='pill'>" + people.length + " participants</span><span class='pill'>" + msgs.length + " messages</span></div></div>" +
+    "<button type='button' class='set-row' data-pg='notify'>Notifications <span>" + ({ all: "All", mentions: "Mentions only", off: "Off" }[notifyMode(name)]) + " ›</span></button>" +
+    "<button type='button' class='set-row' data-pg='retain'>Message retention <span>" + esc(retainLabel(name)) + " ›</span></button>" +
+    "<button type='button' class='set-row' data-pg='people'>Participants <span>" + people.length + " ›</span></button>" +
+    "<button type='button' class='set-row' data-pg='blocked'>Blocked senders <span>›</span></button>" +
+    "<button type='button' class='set-row' id='chanrename'>Rename channel <span>›</span></button>" +
+    "<button type='button' class='set-row' id='chanshare'>Channel setup on this radio <span>›</span></button>" +
+    (ch ? "<p class='small'>Slot " + ch.idx + ". Secrets stay under Settings → Radio → Channels.</p>" : "") +
+    "<button type='button' class='set-row danger' id='chandrop'>Delete message history</button></div>";
+}
 function meshChats(r) {
   const wantCh = meshTab === "channels" || screen === "channels";
   const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs").filter((c) => !!c.channel === wantCh);
@@ -2960,16 +3104,14 @@ function meshChats(r) {
     const extra = hist.filter((m) => m && m.text && !have[m.text]);
     if (extra.length) raw = mergeMsgs(timeSort(raw.concat(extra), (m) => m.ts, "mesh-msgs"));
   }
+  if (wantCh) raw = raw.filter((m) => retainOk((conv && conv.title) || "", m.ts));
   meshShown = raw;
   const cut = unreadCut(openConv || "", raw);
   let divided = false;
   const msgs = raw.map((m) => {
     let div = "";
     if (!divided && !m.mine && Number(m.ts) > cut) { divided = true; div = "<div class='new-msgs'>New Messages</div>"; }
-    const copies = m.copies > 1 ? " · " + m.copies + " paths" : "";
-    return div + "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1'><div class='tx'><b>" + esc(m.who) +
-      "</b><div>" + esc(m.text) + "</div><div class='small msg-meta'>" + esc(msgMeta(m) + copies) +
-      (m.mine ? " · " + (["", "sending", "sent", "delivered", "failed"][m.status] || "") : "") + "</div></div></div>";
+    return div + bubbleHtml(m);
   }).join("");
   const shell = document.getElementById("msgs");
   const act = document.getElementById("msgact");
@@ -2981,20 +3123,95 @@ function meshChats(r) {
     return null;
   }
   const openTitle = (conv && conv.title) || "";
-  const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes(openTitle.toLowerCase());
+  if (wantCh && chanPage) return channelSettingsHtml(r, conv);
   const sideTools = "<div class='pad row tight'>" + sortButton("mesh-convs") +
     (wantCh ? "<label class='row'><input type='checkbox' id='pubstream'" + (publicStream ? " checked" : "") + "> Public stream</label>" : "") + "</div>";
-  const chanBtns = wantCh
-    ? "<button type='button' class='btn' id='mutechan'>" + (muted ? "Unmute alerts" : "Mute alerts") + "</button>" +
-      "<button type='button' class='btn' id='blockedbtn'>Blocked senders</button>"
-    : "";
+  const unreadOthers = convs.reduce((n, c) => n + (c.id === openConv ? 0 : (c.unread || 0)), 0);
+  const region = String((S && S.area) || "").split("·")[0].trim();
+  const head = wantCh
+    ? "<div class='chan-head'><button type='button' class='btn chat-back' id='chatback'>‹" + (unreadOthers ? "<span class='tag'>" + unreadOthers + "</span>" : "") + "</button>" +
+      "<span class='chan-ico' style='background:" + nameColor(openTitle || "#") + "'>" + esc((openTitle || "#").replace(/^#/, "").slice(0, 1).toUpperCase()) + "</span>" +
+      "<div class='chan-titles'><b class='who-open' data-who=''>" + esc(openTitle || "Channel") + "</b>" +
+      (region ? "<div class='small'>Region: " + esc(region) + "</div>" : "") + "</div>" +
+      "<button type='button' class='btn icon' id='chanmenu' title='Channel settings'>⋮</button></div>" +
+      "<div class='retain-row'><span class='pill'>" + esc(retainLabel(openTitle)) + "</span></div>"
+    : "<div class='chan-head'><button type='button' class='btn chat-back' id='chatback'>‹" + (unreadOthers ? "<span class='tag'>" + unreadOthers + "</span>" : "") + "</button>" +
+      "<button type='button' class='avatar who-open' data-who='" + esc(openTitle) + "' style='background:" + nameColor(openTitle || "?") + "'>" + esc(initials(openTitle)) + "</button>" +
+      "<div class='chan-titles'><b class='who-open' data-who='" + esc(openTitle) + "'>" + esc(openTitle || "Chat") + "</b></div>" +
+      "<button type='button' class='btn icon' id='chatinfo' title='Contact details'>i</button></div>";
   return "<div class='split" + (chatFocus ? " chat-open" : "") + "'><div class='side' id='meshside'>" + sideTools + side +
-    "</div><div class='thread'><div class='row pad tight'><button type='button' class='btn chat-back' id='chatback'>Back</button><b>" + esc(openTitle || (wantCh ? "Channel" : "Chat")) + "</b>" +
-    chanBtns + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+    "</div><div class='thread'>" + head + "<div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
     "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
+function contactDetailHtml(r, c) {
+  const types = ["", "companion", "repeater", "room", "sensor"];
+  const walked = c.pathLen < 0 ? [] : resolveHopWalk(c.route || []);
+  const radio = r || {};
+  let dist = "";
+  if (c.hasLoc && radio.hasLoc) dist = miles([Number(radio.lat), Number(radio.lon)], [Number(c.lat), Number(c.lon)]).toFixed(1) + " mi";
+  const conv = (radio.convs || []).find((x) => x.id === "d:" + String(c.key).slice(0, 12));
+  let snr = null, rssi = null;
+  ((conv && conv.msgs) || []).forEach((m) => { if (m.snr != null) snr = m.snr; if (m.rssi != null) rssi = m.rssi; });
+  const link = meshContactLink(c.name || "", c.key);
+  const rep = c.type === 2 || c.type === 3;
+  const tools = rep ? "<div class='card'><h2>Repeater</h2><div class='row'><input id='rpw' type='password' placeholder='Repeater password'><button class='btn' id='login'>Log in</button>" +
+    "<button class='btn' id='rstat'>Status</button><button class='btn' id='rneigh'>Neighbours</button><button class='btn' id='trace'>Trace</button></div>" +
+    "<form class='row' id='cli'><input name='cmd' placeholder='ver, clock, …'><button>Send</button></form></div>" : "";
+  return "<div class='pad detail'><button type='button' class='btn' id='detailback'>Back</button>" +
+    "<div class='chan-hero'><span class='chan-ico lg' style='background:" + nameColor(c.name || "?") + "'>" + esc(initials(c.name)) + "</span>" +
+    "<h2>" + esc(c.name || "Contact") + "</h2><p class='small'>" + esc(types[c.type] || "contact") + " · " + esc(piAgo(c.last)) + "</p></div>" +
+    "<div class='card'><div class='small'>Public key</div><div class='share-text' id='detailkey'>" + esc(c.key) + "</div><button type='button' class='btn' id='copykey'>Copy</button></div>" +
+    "<div class='card'><div class='small'>Share link</div><div class='share-text'>" + esc(link) + "</div>" +
+    "<button type='button' class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button></div>" +
+    "<div class='card'><div class='small'>Location</div><p>" + (c.hasLoc ? esc(Number(c.lat).toFixed(5) + ", " + Number(c.lon).toFixed(5)) : "No position") +
+    (dist ? " · " + dist + " from this radio" : "") + "</p>" +
+    (c.hasLoc ? "<button type='button' class='btn' id='showmap'>Show on map</button>" : "") +
+    (snr != null || rssi != null ? "<p class='small'>" + (snr != null ? Number(snr).toFixed(1) + " dB" : "") + (rssi != null ? " · " + rssi + " dBm" : "") + "</p>" : "") + "</div>" +
+    "<div class='card'><h2>Out path</h2><p class='small'>" + (c.routeHash ? c.routeHash + "-byte hashes" : "Path hash size follows the radio") + "</p>" +
+    (c.pathLen < 0 ? "<p>Flood</p>" : "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + "</span></li>").join("") + "</ol>") +
+    "<div class='row'><button class='btn' id='resetpath'>Reset path</button><button class='btn' id='setpath'>Set path</button>" +
+    "<button class='btn' id='discoverpath'>Discover path</button>" + (rep ? "<button class='btn' id='trace2'>Trace</button>" : "") + "</div></div>" +
+    "<div class='row'>" +
+    "<button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
+    "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
+    "<button class='btn' data-act='watch' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "' data-on='" + ((S.myNodes || []).some((n) => n.key === c.key) ? "0" : "1") + "'>" + ((S.myNodes || []).some((n) => n.key === c.key) ? "Unwatch" : "Watch") + "</button>" +
+    "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
+    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
+    "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div>" + tools +
+    (pathDialog ? pathDialogHtml(c) : "") + "</div>";
+}
+function pathDialogHtml(c) {
+  const reps = ((S.radio && S.radio.contacts) || []).filter((x) => (x.type === 2 || x.type === 3) && x.key !== c.key);
+  return "<div class='msg-sheet' id='pathdialog'><div class='msg-sheet-card'><div class='msg-act-bar'><b>Set path</b><button type='button' id='pathx'>×</button></div>" +
+    "<p class='small'>Hop prefixes must be " + hopBytes() + " bytes, in order from this radio.</p>" +
+    "<input id='pathhex' placeholder='Hex prefixes, comma-separated'>" +
+    "<div id='pathreps'>" + reps.slice(0, 20).map((x) => "<button type='button' class='btn' data-hop='" + esc(hopPrefix(x.key)) + "'>" + esc(x.name || x.key.slice(0, 8)) + "</button>").join(" ") + "</div>" +
+    "<div class='row'><button type='button' class='btn primary' id='pathsave'>Save path</button></div></div></div>";
+}
+function paintSender() {
+  let box = document.getElementById("sendersheet");
+  if (!senderSheet) { if (box) box.remove(); return; }
+  if (!box) { box = document.createElement("div"); box.id = "sendersheet"; box.className = "msg-sheet"; document.body.appendChild(box); }
+  const m = senderSheet.msg || {};
+  const hops = (m.paths && m.paths[0] && m.paths[0].hops) || [];
+  const walked = resolveHopWalk(hops);
+  box.innerHTML = "<div class='msg-sheet-card'><div class='msg-act-bar'><b>Sender</b><button type='button' id='senderx'>×</button></div>" +
+    "<h2>" + esc(senderSheet.who || "Unknown") + "</h2><p class='small'>Not in contacts" +
+    (hops[0] ? " · " + esc(hops[0]) : "") + " · " + esc(piAgo(m.ts)) + "</p>" +
+    "<p class='small'>" + (m.snr != null ? Number(m.snr).toFixed(1) + " dB · " : "") + (Number(m.hops) > 0 ? m.hops + " hops" : "") + "</p>" +
+    "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + "</span></li>").join("") + "</ol>" +
+    "<div class='row'><button type='button' class='btn' id='senderdraw'>Show on map</button><button type='button' class='btn' id='senderadd'>Add contact</button></div></div>";
+  box.querySelector("#senderx").onclick = () => { senderSheet = null; paintSender(); };
+  box.querySelector("#senderdraw").onclick = () => { drawMsgPath(m); senderSheet = null; paintSender(); };
+  box.querySelector("#senderadd").onclick = () => { senderSheet = null; paintSender(); addOpen = true; show("contacts"); };
+}
 function meshContacts(r) {
+  if (detailKey) {
+    const c = (r.contacts || []).find((x) => x.key === detailKey);
+    if (c) { pickedRepeater = c.key; return contactDetailHtml(r, c); }
+    detailKey = "";
+  }
   const now = (S && S.now) ? Number(S.now) : Date.now();
   const day = 86400000;
   const heardOk = (c) => {
@@ -3017,7 +3234,7 @@ function meshContacts(r) {
   const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => heardOk(c) && queryOk(c) && tabOk(c)).map((c) => {
     const open = rowMenuKey === c.key;
     const rep = c.type === 2 || c.type === 3;
-    return "<div class='contact'><div class='row'>" +
+    return "<div class='contact' data-key='" + esc(c.key) + "'><div class='row'>" +
       (manageOpen ? "<label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'></label>" : "") +
       "<button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button><b>" + esc(c.name) +
       "</b> <span class='small'>" + ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") +
@@ -3059,7 +3276,6 @@ function meshContacts(r) {
     "<div class='pop-anchor'><button type='button' class='btn' id='addtoggle'>Add contact</button>" + addContactForm() + "</div></div>" +
     watchAlert +
     "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts match.</div>") + "</div>" +
-    (repOpen ? "<div class='pad'><h2>Repeater</h2>" + meshRepeaters(r) + "</div>" : "") +
     "<div class='pad'><h2>Recently heard, not in contacts</h2><p class='small'>Adverts this radio heard that are not in its contact table.</p></div>" +
     "<div class='list' id='mcfound'>" + (found || "<div class='pad muted'>None right now.</div>") + "</div>";
 }
@@ -3460,6 +3676,58 @@ function wireMesh(r) {
   };
   const blocked = document.getElementById("blockedbtn");
   if (blocked) blocked.onclick = () => show("settings");
+  const menu = document.getElementById("chanmenu");
+  if (menu) menu.onclick = () => { chanPage = "settings"; renderMesh(); };
+  const info = document.getElementById("chatinfo");
+  if (info) info.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    if (conv && conv.key) { detailKey = conv.key; show("contacts"); }
+    else openPerson((conv && conv.title) || "");
+  };
+  document.querySelectorAll(".who-open").forEach((b) => b.onclick = (ev) => {
+    ev.stopPropagation();
+    const who = b.dataset.who || b.textContent || "";
+    if (!who || who === "Channel") return;
+    const row = b.closest("[data-msg]");
+    openPerson(who, row && row._msg);
+  });
+  const cback = document.getElementById("chanback");
+  if (cback) cback.onclick = () => { chanPage = chanPage === "settings" ? "" : "settings"; renderMesh(); };
+  document.querySelectorAll("[data-pg]").forEach((b) => b.onclick = () => { chanPage = b.dataset.pg; renderMesh(); });
+  document.querySelectorAll("[data-note]").forEach((b) => b.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    setNotify((conv && conv.title) || "", b.dataset.note);
+    renderMesh();
+  });
+  document.querySelectorAll("[data-keep]").forEach((b) => b.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    try { localStorage.setItem("meshtop-retain-" + String((conv && conv.title) || "").toLowerCase(), b.dataset.keep); } catch (e) {}
+    renderMesh();
+  });
+  document.querySelectorAll("[data-unblock]").forEach((b) => b.onclick = () => {
+    const name = b.dataset.unblock;
+    const cur = ((S.settings && S.settings.blockedSenders) || "").split(",").map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== name.toLowerCase());
+    if (!S.settings) S.settings = {};
+    S.settings.blockedSenders = cur.join(", ");
+    send({ op: "block", name: name, on: false });
+    renderMesh();
+  });
+  const rename = document.getElementById("chanrename");
+  if (rename) rename.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    const ch = ((S.radio && S.radio.channels) || []).find((c) => String(c.name || "").toLowerCase() === String((conv && conv.title) || "").toLowerCase());
+    const nm = (prompt("Channel name", (conv && conv.title) || "") || "").trim();
+    if (nm && ch) send({ op: "channel", action: "rename", idx: ch.idx, name: nm });
+  };
+  const share = document.getElementById("chanshare");
+  if (share) share.onclick = () => show("settings");
+  const drop = document.getElementById("chandrop");
+  if (drop) drop.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    if (!conv || !confirm("Delete this channel's message history on this Pi? The radio keeps its own copy.")) return;
+    send({ op: "dropChan", conv: conv.id, name: conv.title || "" });
+    chanPage = "";
+  };
   document.querySelectorAll("#ctabs button").forEach((b) => b.onclick = () => { contactTab = b.dataset.ctab; renderMesh(); });
   const manage = document.getElementById("mcmanage");
   if (manage) manage.onclick = () => { manageOpen = !manageOpen; if (manageOpen) addOpen = false; renderMesh(); };
@@ -3473,7 +3741,12 @@ function wireMesh(r) {
   };
   const qmin = document.getElementById("mcquietmin");
   if (qmin) qmin.onchange = () => send({ op: "settings", quietMin: Number(qmin.value) || 60 });
-  document.querySelectorAll("#meshcontacts button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll("#meshcontacts .contact").forEach((row) => row.onclick = (ev) => {
+    if (ev.target.closest("button, input, a, label")) return;
+    detailKey = row.dataset.key;
+    renderMesh();
+  });
+  document.querySelectorAll("#meshcontacts button, .detail button[data-act]").forEach((b) => b.onclick = () => {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
       openConv = "d:" + k.slice(0, 12);
@@ -3488,8 +3761,8 @@ function wireMesh(r) {
       send({ op: "mynode", key: k, name: b.dataset.name || "", on: on });
       toast(on ? "Watching " + (b.dataset.name || "contact") : "Stopped watching", "");
     } else if (b.dataset.act === "tools") {
-      if (repOpen && pickedRepeater === k) repOpen = false;
-      else { pickedRepeater = k; repOpen = true; }
+      detailKey = k;
+      pickedRepeater = k;
       renderMesh();
     } else if (b.dataset.act === "rename") {
       const nm = (prompt("Name for this contact:", b.dataset.name || "") || "").trim();
@@ -3516,6 +3789,48 @@ function wireMesh(r) {
       toast("Adding to contacts", "");
       renderMesh();
     }
+  });
+  const back = document.getElementById("detailback");
+  if (back) back.onclick = () => { detailKey = ""; pathDialog = false; renderMesh(); };
+  const copyk = document.getElementById("copykey");
+  if (copyk) copyk.onclick = () => {
+    const t = (document.getElementById("detailkey") || {}).textContent || "";
+    copyText(t).then(() => toast("Copied", ""));
+  };
+  const showm = document.getElementById("showmap");
+  if (showm) showm.onclick = () => {
+    const c = ((S.radio && S.radio.contacts) || []).find((x) => x.key === detailKey);
+    show("map");
+    if (c && c.hasLoc && map) {
+      map.setView([Number(c.lat), Number(c.lon)], Math.max(map.getZoom(), 12));
+      const m = nodeMarkers.get(c.key);
+      if (m && m.openPopup) m.openPopup();
+    }
+  };
+  const reset = document.getElementById("resetpath");
+  if (reset) reset.onclick = () => {
+    if (!confirm("Forget the saved route to this contact?")) return;
+    send({ op: "resetpath", key: detailKey });
+  };
+  const setp = document.getElementById("setpath");
+  if (setp) setp.onclick = () => { pathDialog = true; renderMesh(); };
+  const disc = document.getElementById("discoverpath");
+  if (disc) disc.onclick = () => { send({ op: "path", key: detailKey }); toast("Finding a route", ""); };
+  const tr2 = document.getElementById("trace2");
+  if (tr2) tr2.onclick = () => { pickedRepeater = detailKey; send({ op: "trace", key: detailKey }); toast("Tracing", ""); };
+  const pathx = document.getElementById("pathx");
+  if (pathx) pathx.onclick = () => { pathDialog = false; renderMesh(); };
+  const pathsave = document.getElementById("pathsave");
+  if (pathsave) pathsave.onclick = () => {
+    const hops = (document.getElementById("pathhex").value || "").split(/[\s,]+/).filter(Boolean);
+    send({ op: "setpath", key: detailKey, hops: hops });
+    pathDialog = false;
+    renderMesh();
+  };
+  document.querySelectorAll("#pathreps [data-hop]").forEach((b) => b.onclick = () => {
+    const box = document.getElementById("pathhex");
+    if (!box) return;
+    box.value = (box.value ? box.value.replace(/\s+$/, "") + ", " : "") + b.dataset.hop;
   });
   const mctype = document.getElementById("mctype");
   if (mctype) mctype.onchange = () => { meshCType = mctype.value; renderMesh(); };
@@ -4442,7 +4757,11 @@ window.addEventListener("hashchange", () => {
   const next = normalizeScreen((location.hash || "#map").slice(1));
   if (next !== screen) show(next);
 });
-document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
+  if (b.dataset.s === "contacts") detailKey = "";
+  if (b.dataset.s !== "channels") chanPage = "";
+  show(b.dataset.s);
+});
 const settingsBtn = document.getElementById("settingsbtn");
 if (settingsBtn) settingsBtn.onclick = () => show("settings");
 window.addEventListener("beforeunload", (ev) => {

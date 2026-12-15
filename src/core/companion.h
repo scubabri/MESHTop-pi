@@ -302,6 +302,8 @@ class Companion {
   void removeContact(const std::string &key);
   void addContact(const std::string &keyHex, const std::string &name, uint8_t type);  // ad-hoc add from a pasted key or shared link
   void resetPath(const std::string &key);
+  // Rewrite out_path_len and out_path on the contact record (CMD_ADD_UPDATE_CONTACT).
+  void setOutPath(const std::string &key, const std::vector<std::string> &hops);
   void shareContact(const std::string &key);
   void setFavorite(const std::string &key, bool fav);
   void login(const std::string &key, const std::string &password);

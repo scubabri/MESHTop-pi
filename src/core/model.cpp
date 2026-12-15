@@ -1043,7 +1043,8 @@ void Model::setMuted(const std::string &channel, bool muted) {
 }
 
 void Model::checkKeywords(const PacketIn &p) {
-  if (isMuted(p.channel)) return;
+  // "m:Name" in the mute list is mentions-only: keywords stay quiet, @mentions still alert.
+  if (isMuted(p.channel) || isMuted(std::string("m:") + p.channel)) return;
   auto kws = splitList(cfg.keywords);
   if (kws.empty()) return;
   std::string hay = lower(p.sender + " " + p.text);

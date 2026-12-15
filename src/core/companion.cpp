@@ -637,6 +637,54 @@ void Companion::removeContact(const std::string &key) {
     if (onChange) onChange();
   });
 }
+void Companion::setOutPath(const std::string &key, const std::vector<std::string> &hops) {
+  RContact *c = contactByPrefix(key);
+  if (!c || c->raw.size() < 1 + PUB_KEY + 3 + MAX_PATH) {
+    toast(false, "That contact isn't on the radio");
+    return;
+  }
+  int hsz = pathHashKnown ? pathHashMode + 1 : 1;
+  if (hsz < 1) hsz = 1;
+  if (hsz > 3) hsz = 3;
+  if ((int)hops.size() * hsz > MAX_PATH) {
+    toast(false, "That path is too long");
+    return;
+  }
+  std::vector<uint8_t> bytes;
+  for (auto &h0 : hops) {
+    std::string hex;
+    for (char ch : h0) {
+      if (ch == ' ' || ch == ',') continue;
+      if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+      if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+        toast(false, "Hop prefixes are hex");
+        return;
+      }
+      hex.push_back(ch);
+    }
+    if ((int)hex.size() != hsz * 2) {
+      toast(false, "Each hop must be " + std::to_string(hsz) + " bytes");
+      return;
+    }
+    for (int i = 0; i < hsz; i++) bytes.push_back((uint8_t)strtoul(hex.substr((size_t)i * 2, 2).c_str(), nullptr, 16));
+  }
+  std::vector<uint8_t> f(c->raw.begin(), c->raw.end());
+  f[0] = CMD_ADD_UPDATE_CONTACT;
+  uint8_t pl = hops.empty() ? 0xFF : (uint8_t)(((hsz - 1) << 6) | ((int)hops.size() & 63));
+  f[1 + PUB_KEY + 2] = pl;
+  for (int i = 0; i < MAX_PATH; i++) f[1 + PUB_KEY + 3 + i] = i < (int)bytes.size() ? bytes[i] : 0;
+  std::string nk = c->key.str();
+  simple(std::move(f), hops.empty() ? "Path cleared" : "Path saved", "Couldn't save the path", [this, nk, pl, bytes]() {
+    if (RContact *cc = contactByPrefix(nk)) {
+      cc->pathLen = pl == 0xFF ? -1 : (pl & 63);
+      if ((int)cc->raw.size() >= 1 + PUB_KEY + 3 + MAX_PATH) {
+        cc->raw[1 + PUB_KEY + 2] = pl;
+        for (int i = 0; i < MAX_PATH; i++) cc->raw[1 + PUB_KEY + 3 + i] = i < (int)bytes.size() ? bytes[i] : 0;
+      }
+    }
+    if (onChange) onChange();
+  });
+}
 void Companion::resetPath(const std::string &key) {
   std::vector<uint8_t> f = {CMD_RESET_PATH};
   putKey(f, key);
