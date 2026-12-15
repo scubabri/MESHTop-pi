@@ -324,6 +324,18 @@ class Companion {
   SendTrace lastSend;
   void noteDemoChannel(int idx, const std::string &name, RMsg m);
   void sendAdvert(bool flood = true);
+  // Flood scope applied on the next flood send. mode 0 sends nothing (firmware
+  // has no scope commands). 1 clears the per-send override. 2 sets a 16-byte
+  // transport key. 3 forces unscoped (firmware code 12+; older code clears).
+  // scoped is true when that flood will carry a named region, so the text cap drops.
+  void setFloodDefault(int mode, const uint8_t *key, bool scoped);
+  void setChannelScope(const std::string &channelName, int mode, const uint8_t *key, bool scoped);
+  void clearChannelScopes();
+  // CMD_SET_DEFAULT_FLOOD_SCOPE (63). Firmware code 11+ stores this on the radio.
+  bool setDeviceFloodScope(const std::string &name, const uint8_t *key, bool present);
+  void requestDeviceFloodScope();
+  // Name the radio reported, without a leading '#'. present is false when it has none.
+  std::function<void(const std::string &name, bool present)> onDeviceScope;
   void syncNow();
   Conv *conv(const std::string &id);
   Conv &openDm(const RContact &c);  // creates the conversation if needed
@@ -426,6 +438,15 @@ class Companion {
   int64_t lastBatt_ = 0, lastSync_ = 0;
   std::vector<RContact> pendingContacts_;
 
+  struct ScopeUse {
+    int mode = 0;
+    bool scoped = false;
+    uint8_t key[16] = {};
+  };
+  ScopeUse floodDefault_{};
+  std::map<std::string, ScopeUse> channelScope_;
+  void queueScope(const ScopeUse &u);
+  ScopeUse scopeFor(bool channel, const std::string &name) const;
   void queue(Cmd c);
   uint32_t postSeq_ = 1;
   RMsg *msgByPost(const std::string &convId, uint32_t post);

@@ -29,6 +29,10 @@ class FakeRadio {
   int dmScript = 0;
   int lastChIdx = -1;   // channel index on the last CMD_SEND_CHANNEL_TXT_MSG
   int lastChLen = 0;
+  std::vector<uint8_t> lastScope;  // last CMD_SET_FLOOD_SCOPE_KEY
+  std::string defaultScopeName;
+  uint8_t defaultScopeKey[16] = {};
+  bool defaultScopeSet = false;
   int dmAckFrom = 2;
   int dmEstMs = 4000;
 

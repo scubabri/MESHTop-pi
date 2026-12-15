@@ -292,6 +292,7 @@ select option, select optgroup { background: #0c1218; color: var(--text); }
 form.grid select,
 form.grid textarea,
 form.grid input:not([type="checkbox"]):not([type="radio"]),
+.composer input { flex: 1 1 auto; min-width: 0; width: auto; }
 .composer input,
 .composer textarea,
 form.row input,
@@ -301,6 +302,7 @@ form.row textarea,
 .login select {
   width: 100%;
 }
+.composer input { flex: 1 1 auto; min-width: 0; width: auto; }
 #pathhash select, #rdhash { min-width: 16em; }
 .set-sec h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .set-sec .unsaved, .set-sec .need-tag { font-size: 12px; font-weight: 650; color: var(--amber); }
@@ -410,7 +412,26 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 .trace-ol { margin: 6px 0; padding-left: 1.2em; }
 .trace-ol .bad { color: var(--red); }
 .map-tools-btn { display: none; }
-.chan-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.chan-head { position: relative; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.chan-pop {
+  position: absolute; right: 8px; top: 46px; z-index: 8;
+  background: #141c26; border: 1px solid var(--line); border-radius: 10px;
+  min-width: 220px; padding: 6px; box-shadow: 0 8px 24px #000a;
+}
+.chan-pop .menu-item {
+  display: block; width: 100%; text-align: left; background: transparent; color: var(--text);
+  border: 0; padding: 8px 10px; border-radius: 8px; cursor: pointer;
+}
+.chan-pop .menu-item:hover { background: #1c2836; }
+.chan-pop .menu-item.on { color: var(--amber); }
+.chan-pop .menu-item:disabled { opacity: 0.55; cursor: default; }
+.scope-note { padding: 2px 10px 8px; }
+.region-codes { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.region-codes .chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+  background: #1b2633; border: 1px solid var(--line); border-radius: 999px;
+}
+.say-count { flex: 0 0 auto; align-self: center; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chan-titles { flex: 1; min-width: 0; }
 .chan-titles b { display: block; }
 .chan-ico {

@@ -61,6 +61,9 @@ bool save(const PiCfg &c) {
   putBool(o, "demo", s.demo);
   putStr(o, "mutedChannels", s.mutedChannels);
   putStr(o, "blockedSenders", s.blockedSenders);
+  putStr(o, "regionCodes", s.regionCodes);
+  putStr(o, "regionDefault", s.regionDefault);
+  putStr(o, "regionChannels", s.regionChannels);
   putStr(o, "tz", c.tz);
   putStr(o, "listen", c.listen);
   putInt(o, "port", c.port);
@@ -168,6 +171,9 @@ bool load(PiCfg &c) {
   if (j.find("demo")) s.demo = j.boolv("demo", s.demo);
   if (j.find("mutedChannels")) s.mutedChannels = j.strv("mutedChannels");
   if (j.find("blockedSenders")) s.blockedSenders = j.strv("blockedSenders");
+  if (j.find("regionCodes")) s.regionCodes = j.strv("regionCodes");
+  if (j.find("regionDefault")) s.regionDefault = j.strv("regionDefault");
+  if (j.find("regionChannels")) s.regionChannels = j.strv("regionChannels");
   if (j.find("tz")) c.tz = j.strv("tz", c.tz);
   if (j.find("listen")) c.listen = j.strv("listen", c.listen);
   if (j.find("port")) c.port = j.intv("port", c.port);

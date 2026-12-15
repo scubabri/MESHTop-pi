@@ -42,6 +42,14 @@ enum : uint8_t {
   CMD_SEND_CONTROL_DATA = 55,  // v8+
   CMD_GET_STATS = 56,          // v8+, second byte = stats type
   CMD_SET_PATH_HASH_MODE = 61, // [61, 0, mode]; mode 0/1/2 = 1/2/3-byte path hashes. MyMesh.cpp (companion 1.14+, FIRMWARE_VER_CODE 10)
+  // Per-send flood scope. [54,0,key16] sets, [54,0] clears (firmware code 8+).
+  // [54,1] forces this send unscoped (firmware code 12+).
+  CMD_SET_FLOOD_SCOPE_KEY = 54,
+  // Radio's stored default. [63][name 31][key 16], or [63] to clear. Read with 64.
+  // Firmware code 11+ (companion 1.15). Reply is RESP_CODE_DEFAULT_FLOOD_SCOPE (28).
+  CMD_SET_DEFAULT_FLOOD_SCOPE = 63,
+  CMD_GET_DEFAULT_FLOOD_SCOPE = 64,
+  RESP_DEFAULT_FLOOD_SCOPE = 28,
   // MyMesh.cpp: bitmask then optional max hops. Response RESP_CODE_AUTOADD_CONFIG (25) is config, max hops.
   CMD_SET_AUTOADD_CONFIG = 58,
   CMD_GET_AUTOADD_CONFIG = 59,
@@ -111,6 +119,11 @@ static void put32(std::vector<uint8_t> &v, uint32_t x) {
 static void putStr(std::vector<uint8_t> &v, const std::string &s, size_t fixed) {
   for (size_t i = 0; i < fixed; i++) v.push_back(i < s.size() ? (uint8_t)s[i] : 0);
 }
+static std::string lowerName(std::string s) {
+  for (char &c : s)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return s;
+}
 static std::string cstr(const uint8_t *p, size_t max) {
   size_t n = 0;
   while (n < max && p[n]) n++;
@@ -153,6 +166,66 @@ void Companion::setState(RadioState s, const std::string &msg) {
 void Companion::queue(Cmd c) {
   outbox_.push_back(std::move(c));
   pump();
+}
+void Companion::setFloodDefault(int mode, const uint8_t *key, bool scoped) {
+  floodDefault_.mode = mode;
+  floodDefault_.scoped = scoped && mode != 0;
+  if (key) memcpy(floodDefault_.key, key, 16);
+  else memset(floodDefault_.key, 0, 16);
+}
+void Companion::setChannelScope(const std::string &channelName, int mode, const uint8_t *key, bool scoped) {
+  std::string k = lowerName(channelName);
+  if (k.empty()) return;
+  if (mode <= 0) {
+    channelScope_.erase(k);
+    return;
+  }
+  ScopeUse u;
+  u.mode = mode;
+  u.scoped = scoped;
+  if (key) memcpy(u.key, key, 16);
+  channelScope_[k] = u;
+}
+void Companion::clearChannelScopes() { channelScope_.clear(); }
+Companion::ScopeUse Companion::scopeFor(bool channel, const std::string &name) const {
+  if (channel) {
+    auto it = channelScope_.find(lowerName(name));
+    if (it != channelScope_.end()) return it->second;
+  }
+  return floodDefault_;
+}
+void Companion::queueScope(const ScopeUse &u) {
+  if (u.mode <= 0 || fwCode < 8) return;
+  int mode = u.mode;
+  if (mode == 3 && fwCode < 12) mode = 1;
+  Cmd c;
+  c.kind = K_SIMPLE;
+  if (mode == 2) {
+    c.bytes = {CMD_SET_FLOOD_SCOPE_KEY, 0};
+    c.bytes.insert(c.bytes.end(), u.key, u.key + 16);
+  } else if (mode == 3) {
+    c.bytes = {CMD_SET_FLOOD_SCOPE_KEY, 1};
+  } else {
+    c.bytes = {CMD_SET_FLOOD_SCOPE_KEY, 0};
+  }
+  queue(std::move(c));
+}
+bool Companion::setDeviceFloodScope(const std::string &name, const uint8_t *key, bool present) {
+  if (fwCode < 11 || (state != R_READY && state != R_SYNCING)) return false;
+  std::vector<uint8_t> f = {CMD_SET_DEFAULT_FLOOD_SCOPE};
+  if (present && !name.empty() && name != "*" && name.size() < 31 && key) {
+    for (int i = 0; i < 31; i++) f.push_back(i < (int)name.size() ? (uint8_t)name[i] : 0);
+    f.insert(f.end(), key, key + 16);
+  }
+  simple(std::move(f), "", "");
+  return true;
+}
+void Companion::requestDeviceFloodScope() {
+  if (fwCode < 11 || (state != R_READY && state != R_SYNCING)) return;
+  Cmd c;
+  c.kind = K_SIMPLE;
+  c.bytes = {CMD_GET_DEFAULT_FLOOD_SCOPE};
+  queue(std::move(c));
 }
 void Companion::simple(std::vector<uint8_t> bytes, const std::string &ok, const std::string &err, std::function<void()> onOk) {
   if (state != R_READY && state != R_SYNCING) {
@@ -529,6 +602,7 @@ void Companion::queueDm(Conv &c, RMsg &m) {
   bool hasPath = ct && ct->pathLen >= 0;
   bool last = m.tries + 1 >= max;
   bool flood = !hasPath || last;
+  if (flood) queueScope(floodDefault_);
   if (flood && ct && ct->pathLen >= 0) {
     std::vector<uint8_t> f = {CMD_RESET_PATH};
     putKey(f, ct->key.str());
@@ -589,7 +663,9 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
     note(text0.empty() ? "empty" : "no-conv", -1, convId, convId.size() > 1 && convId[0] == 'c');
     return false;
   }
-  std::string text = text0.substr(0, 150);
+  ScopeUse scope = scopeFor(c->isChannel, c->title);
+  bool shorten = c->isChannel ? scope.scoped : floodDefault_.scoped;
+  std::string text = text0.substr(0, shorten ? 140 : 150);
   uint32_t ts = (uint32_t)(now() / 1000);
   RMsg m;
   m.who = selfName.empty() ? "me" : selfName;
@@ -611,6 +687,7 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
     note("queued", -1, c->title.empty() ? convId : c->title, false);
     return true;
   }
+  queueScope(scope);
   Cmd cmd;
   cmd.convId = convId;
   cmd.msgIndex = c->msgs.size() - 1;
@@ -665,6 +742,7 @@ void Companion::noteDemoChannel(int idx, const std::string &name, RMsg m) {
   addIncoming(channelConv(idx, name), m);
 }
 void Companion::sendAdvert(bool flood) {
+  if (flood) queueScope(floodDefault_);
   simple({CMD_SEND_SELF_ADVERT, (uint8_t)(flood ? 1 : 0)},
          flood ? "Hello sent across the mesh (through repeaters)" : "Hello sent to radios in direct range", "Couldn't send the hello");
 }
@@ -2032,6 +2110,16 @@ void Companion::frame(const uint8_t *d, size_t n) {
   if (!expecting) return;
 
   switch (code) {
+    case RESP_DEFAULT_FLOOD_SCOPE: {
+      if (outbox_.empty() || outbox_.front().bytes.empty() || outbox_.front().bytes[0] != CMD_GET_DEFAULT_FLOOD_SCOPE) break;
+      std::string name;
+      bool present = n >= 1 + 31 && d[1] != 0;
+      if (present) name = cstr(d + 1, 31);
+      done();
+      if (onDeviceScope) onDeviceScope(name, present && !name.empty());
+      if (onChange) onChange();
+      break;
+    }
     case RESP_DEVICE_INFO:
       if (n >= 2) fwCode = d[1];
       if (n >= 3 && d[2] > 0) maxContacts = std::min(350, (int)d[2] * 2);
@@ -2054,6 +2142,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       promoteLink();
       if (fwCode > 0 && fwCode < 10) autoaddUnsupported = true;
       else if (fwCode >= 10) requestAutoAdd();
+      if (fwCode >= 11) requestDeviceFloodScope();
       done();
       if (onChange) onChange();
       break;

@@ -171,6 +171,12 @@ struct Settings {
   bool demo = false;
   std::string mutedChannels;  // comma list of channel names that never alert (CoreScope chatter and your radio alike)
   std::string blockedSenders; // comma list of sender names hidden in Chatter and Mesh on every browser
+  // Flood region scopes (MeshCore transport codes). Codes are lowercase.
+  // "*" is unscoped. regionDefault "" is None. regionChannels is name=code pairs
+  // separated by '|'; a missing name follows regionDefault.
+  std::string regionCodes = "*,imw,ut,wf,wd-ut";
+  std::string regionDefault;
+  std::string regionChannels;
 };
 
 double milesBetween(const LatLon &a, const LatLon &b);

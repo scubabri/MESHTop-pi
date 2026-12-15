@@ -364,6 +364,43 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
       }
       return;
     }
+    case 54: {  // CMD_SET_FLOOD_SCOPE_KEY. Code 8+. [54,1] is code 12+.
+      if (fwCode < 8 || c.size() < 2 || (c[1] != 0 && c[1] != 1)) r = {1, 1};
+      else if (c[1] == 1 && fwCode < 12) r = {1, 6};
+      else if (c[1] == 0 && c.size() != 2 && c.size() < 18) r = {1, 1};
+      else {
+        lastScope = c;
+        r = {0};
+      }
+      break;
+    }
+    case 63: {  // CMD_SET_DEFAULT_FLOOD_SCOPE. Code 11+.
+      if (fwCode < 11) r = {1, 6};
+      else if (c.size() >= 1 + 31 + 16) {
+        defaultScopeName.clear();
+        for (int i = 0; i < 31 && c[1 + i]; i++) defaultScopeName.push_back((char)c[1 + i]);
+        memcpy(defaultScopeKey, c.data() + 1 + 31, 16);
+        defaultScopeSet = !defaultScopeName.empty();
+        r = {0};
+      } else {
+        defaultScopeName.clear();
+        memset(defaultScopeKey, 0, 16);
+        defaultScopeSet = false;
+        r = {0};
+      }
+      break;
+    }
+    case 64: {  // CMD_GET_DEFAULT_FLOOD_SCOPE
+      if (fwCode < 11) r = {1, 6};
+      else {
+        r = {28};
+        if (defaultScopeSet) {
+          for (int i = 0; i < 31; i++) r.push_back(i < (int)defaultScopeName.size() ? (uint8_t)defaultScopeName[i] : 0);
+          r.insert(r.end(), defaultScopeKey, defaultScopeKey + 16);
+        }
+      }
+      break;
+    }
     case 6:
     case 7:
     case 8:

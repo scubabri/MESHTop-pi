@@ -10,6 +10,7 @@
 #include "app/radio_bridge.h"
 #include "core/companion.h"
 #include "core/model.h"
+#include "core/sha256.h"
 #include "ws_queue.hpp"
 
 #include <pty.h>
@@ -1708,6 +1709,77 @@ static void testDemoHttp() {
   t.join();
 }
 
+static void testFloodScope() {
+  st::Companion radio;
+  FakeRadio fake;
+  fake.fwCode = 12;
+  fake.fwVersion = "v1.15.0";
+  std::vector<std::vector<uint8_t>> sent;
+  radio.nowMs = [] { return (int64_t)1700000000000LL; };
+  radio.clockValid = [] { return true; };
+  radio.write = [&](const std::vector<uint8_t> &f) {
+    sent.push_back(f);
+    fake.write(f);
+  };
+  auto drain = [&] {
+    std::vector<uint8_t> fr;
+    for (int pass = 0; pass < 8; pass++) {
+      int g = 0;
+      while (fake.take(fr) && g++ < 400) radio.frame(fr.data(), fr.size());
+    }
+  };
+  fake.arm([] { return (int64_t)1700000000000LL; });
+  radio.connected();
+  drain();
+  CHECK(radio.fwCode == 12);
+  uint8_t key[16];
+  st::hashtagKey("#ut", key);
+  radio.setFloodDefault(1, nullptr, false);
+  radio.setChannelScope("Public", 2, key, true);
+  size_t at = sent.size();
+  CHECK(radio.sendText("c:0", std::string(160, 'a')));
+  drain();
+  bool sawKey = false, sawSend = false, keyBeforeSend = false;
+  for (size_t i = at; i < sent.size(); i++) {
+    const auto &f = sent[i];
+    if (f.size() == 18 && f[0] == 54 && f[1] == 0 && memcmp(f.data() + 2, key, 16) == 0) {
+      sawKey = true;
+      for (size_t j = i + 1; j < sent.size(); j++)
+        if (!sent[j].empty() && sent[j][0] == 3) keyBeforeSend = true;
+    }
+    if (!f.empty() && f[0] == 3) sawSend = true;
+  }
+  CHECK(sawKey);
+  CHECK(sawSend);
+  CHECK(keyBeforeSend);
+  st::Conv *pub = radio.conv("c:0");
+  CHECK(pub && !pub->msgs.empty() && pub->msgs.back().text.size() == 140);
+  CHECK(radio.setDeviceFloodScope("ut", key, true));
+  drain();
+  CHECK(fake.defaultScopeSet);
+  CHECK(fake.defaultScopeName == "ut");
+  CHECK(memcmp(fake.defaultScopeKey, key, 16) == 0);
+  at = sent.size();
+  radio.setChannelScope("Public", 3, nullptr, false);
+  CHECK(radio.sendText("c:0", "unscoped"));
+  drain();
+  bool forced = false;
+  for (size_t i = at; i < sent.size(); i++) {
+    const auto &f = sent[i];
+    if (f.size() == 2 && f[0] == 54 && f[1] == 1) forced = true;
+  }
+  CHECK(forced);
+  radio.fwCode = 7;
+  at = sent.size();
+  radio.setChannelScope("Public", 2, key, true);
+  CHECK(radio.sendText("c:0", "old firmware"));
+  drain();
+  bool leaked = false;
+  for (size_t i = at; i < sent.size(); i++)
+    if (!sent[i].empty() && sent[i][0] == 54) leaked = true;
+  CHECK(!leaked);
+}
+
 int main() {
   testPathLines();
   testJson();
@@ -1730,6 +1802,7 @@ int main() {
   testFakeRadio();
   testSerialHandshakeLeavesConnecting();
   testPathHashMode();
+  testFloodScope();
   testPrivacyGate();
   testSerialPty();
   testDemoHttp();

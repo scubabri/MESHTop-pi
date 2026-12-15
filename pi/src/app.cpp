@@ -16,6 +16,7 @@
 #include "app/radio_bridge.h"
 #include "core/chatlog.h"
 #include "core/companion.h"
+#include "core/sha256.h"
 
 #include <csignal>
 
@@ -27,6 +28,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <map>
 #include <unordered_set>
 #include <vector>
 #include <cstdio>
@@ -273,6 +276,9 @@ static Json settingsJson() {
   o["demo"] = Json::boolean(s.demo);
   o["mutedChannels"] = Json::str(s.mutedChannels);
   o["blockedSenders"] = Json::str(s.blockedSenders);
+  o["regionCodes"] = Json::str(s.regionCodes);
+  o["regionDefault"] = Json::str(s.regionDefault);
+  o["regionChannels"] = Json::str(s.regionChannels);
   o["tz"] = Json::str(cfg.tz);
   o["listen"] = Json::str(cfg.listen);
   o["port"] = Json::integer(cfg.port);
@@ -1609,6 +1615,154 @@ static void wxPump(int64_t now) {
   else weather::noteResult(true, "sent");
 }
 
+static std::string normRegion(std::string s) {
+  while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+  while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+  if (!s.empty() && s[0] == '#') s.erase(s.begin());
+  for (char &c : s)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  if (s == "*") return s;
+  if (s.empty() || s.size() > 30) return "";
+  if (s.front() == '-' || s.back() == '-') return "";
+  for (char c : s) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    if (!ok) return "";
+  }
+  return s;
+}
+static std::vector<std::string> splitCodes(const std::string &s) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char ch : s) {
+    if (ch == ',') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else if (ch != ' ') cur.push_back((char)std::tolower((unsigned char)ch));
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+static std::string joinCodes(const std::vector<std::string> &v) {
+  std::string o;
+  for (auto &c : v) {
+    if (!o.empty()) o.push_back(',');
+    o += c;
+  }
+  return o;
+}
+static std::map<std::string, std::string> regionMap(const std::string &s) {
+  std::map<std::string, std::string> m;
+  size_t i = 0;
+  while (i < s.size()) {
+    size_t bar = s.find('|', i);
+    std::string part = s.substr(i, bar == std::string::npos ? std::string::npos : bar - i);
+    i = bar == std::string::npos ? s.size() : bar + 1;
+    auto eq = part.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    m[part.substr(0, eq)] = part.substr(eq + 1);
+  }
+  return m;
+}
+static std::string regionJoin(const std::map<std::string, std::string> &m) {
+  std::string o;
+  for (auto &kv : m) {
+    if (!o.empty()) o.push_back('|');
+    o += kv.first;
+    o.push_back('=');
+    o += kv.second;
+  }
+  return o;
+}
+static bool knownCode(const std::string &code) {
+  if (code.empty() || code == "*") return code == "*";
+  for (auto &c : splitCodes(cfg.s.regionCodes))
+    if (c == code) return true;
+  return false;
+}
+static void ensureCode(const std::string &code) {
+  if (code.empty() || code == "*") return;
+  auto codes = splitCodes(cfg.s.regionCodes);
+  for (auto &c : codes)
+    if (c == code) return;
+  codes.push_back(code);
+  cfg.s.regionCodes = joinCodes(codes);
+}
+static void regionKey(const std::string &code, uint8_t key[16]) { st::hashtagKey("#" + code, key); }
+static void planForCode(const std::string &code, bool followDefault, int &mode, uint8_t key[16], bool &scoped) {
+  mode = 0;
+  scoped = false;
+  memset(key, 0, 16);
+  if (radio.fwCode < 8) return;
+  const std::string &d = cfg.s.regionDefault;
+  bool defNamed = !d.empty() && d != "*";
+  if (followDefault) {
+    if (radio.fwCode >= 11) {
+      if (d == "*") {
+        mode = radio.fwCode >= 12 ? 3 : 1;
+        scoped = false;
+      } else {
+        mode = 1;
+        scoped = defNamed;
+      }
+      return;
+    }
+    if (d.empty() || d == "*") {
+      mode = 1;
+      return;
+    }
+    mode = 2;
+    scoped = true;
+    regionKey(d, key);
+    return;
+  }
+  if (code.empty() || code == "*") {
+    if (code == "*" && radio.fwCode >= 12 && defNamed) {
+      mode = 3;
+      return;
+    }
+    if (code == "*" && radio.fwCode >= 11 && radio.fwCode < 12 && defNamed) {
+      mode = 1;
+      scoped = true;
+      return;
+    }
+    mode = 1;
+    return;
+  }
+  mode = 2;
+  scoped = true;
+  regionKey(code, key);
+}
+static void syncFloodPlans() {
+  int mode = 0;
+  uint8_t key[16];
+  bool scoped = false;
+  planForCode("", true, mode, key, scoped);
+  radio.setFloodDefault(mode, key, scoped);
+  radio.clearChannelScopes();
+  for (auto &kv : regionMap(cfg.s.regionChannels)) {
+    planForCode(kv.second, false, mode, key, scoped);
+    radio.setChannelScope(kv.first, mode, key, scoped);
+  }
+}
+static void pushDeviceDefault() {
+  if (radio.fwCode < 11) return;
+  const std::string &d = cfg.s.regionDefault;
+  if (d.empty() || d == "*") {
+    radio.setDeviceFloodScope("", nullptr, false);
+    return;
+  }
+  uint8_t key[16];
+  regionKey(d, key);
+  radio.setDeviceFloodScope(d, key, true);
+}
+static void rememberRegions() {
+  model.cfg.regionCodes = cfg.s.regionCodes;
+  model.cfg.regionDefault = cfg.s.regionDefault;
+  model.cfg.regionChannels = cfg.s.regionChannels;
+  saveAll();
+  syncFloodPlans();
+}
+
 static void handleCmd(const Json &j) {
   std::string op = j.strv("op");
   if (op == "hb") return;
@@ -1827,7 +1981,74 @@ static void handleCmd(const Json &j) {
     if (!radio.renameContact(j.strv("key"), j.strv("name"))) toast(false, "Couldn't rename that contact");
     return;
   }
+  if (op == "region") {
+    if (radio.fwCode < 8) {
+      toast(false, "This radio's firmware does not support region scopes");
+      return;
+    }
+    std::string action = j.strv("action");
+    if (action == "add") {
+      std::string code = normRegion(j.strv("code"));
+      if (code.empty()) {
+        toast(false, "Region codes are lowercase letters, numbers, and hyphens");
+        return;
+      }
+      ensureCode(code);
+      rememberRegions();
+      toast(true, "Added region " + code);
+      return;
+    }
+    if (action == "remove") {
+      std::string code = normRegion(j.strv("code"));
+      auto codes = splitCodes(cfg.s.regionCodes);
+      codes.erase(std::remove(codes.begin(), codes.end(), code), codes.end());
+      if (code != "*") cfg.s.regionCodes = joinCodes(codes);
+      if (cfg.s.regionDefault == code) cfg.s.regionDefault.clear();
+      auto ch = regionMap(cfg.s.regionChannels);
+      for (auto it = ch.begin(); it != ch.end();) {
+        if (it->second == code) it = ch.erase(it);
+        else ++it;
+      }
+      cfg.s.regionChannels = regionJoin(ch);
+      rememberRegions();
+      if (cfg.s.regionDefault.empty()) pushDeviceDefault();
+      toast(true, "Removed region " + code);
+      return;
+    }
+    if (action == "default") {
+      std::string code = j.strv("code");
+      if (!code.empty()) code = normRegion(code);
+      if (!code.empty() && code != "*" && !knownCode(code)) {
+        toast(false, "That region is not in the list");
+        return;
+      }
+      cfg.s.regionDefault = code;
+      rememberRegions();
+      pushDeviceDefault();
+      toast(true, code.empty() ? "Default region cleared" : code == "*" ? "Floods are unscoped" : "Default region is " + code);
+      return;
+    }
+    if (action == "channel") {
+      std::string name = j.strv("name");
+      std::string code = j.strv("code");
+      if (!code.empty()) code = normRegion(code);
+      if (name.empty()) return;
+      if (!code.empty() && code != "*" && !knownCode(code)) {
+        toast(false, "That region is not in the list");
+        return;
+      }
+      auto ch = regionMap(cfg.s.regionChannels);
+      if (code.empty()) ch.erase(name);
+      else ch[name] = code;
+      cfg.s.regionChannels = regionJoin(ch);
+      rememberRegions();
+      toast(true, code.empty() ? name + " follows the default region" : code == "*" ? name + " is unscoped" : name + " region is " + code);
+      return;
+    }
+    return;
+  }
   if (op == "send") {
+    syncFloodPlans();
     std::string id = j.strv("conv");
     if (id.empty() && !j.strv("key").empty()) {
       if (st::RContact *c = radio.contactByPrefix(j.strv("key"))) {
@@ -1860,6 +2081,7 @@ static void handleCmd(const Json &j) {
     return;
   }
   if (op == "advert") {
+    syncFloodPlans();
     radio.sendAdvert(j.boolv("flood", true));
     return;
   }
@@ -2652,6 +2874,23 @@ int run(const Options &opt) {
   radio.log = [](const std::string &m) { std::fprintf(stderr, "%s\n", m.c_str()); };
   radio.write = radioWrite;
   radio.onResult = [](bool ok, const std::string &t) { toast(ok, t); };
+  radio.onDeviceScope = [](const std::string &name, bool present) {
+    static bool busy = false;
+    if (busy) return;
+    busy = true;
+    if (present) {
+      std::string code = normRegion(name);
+      if (!code.empty() && code != "*") {
+        ensureCode(code);
+        cfg.s.regionDefault = code;
+        rememberRegions();
+      }
+    } else if (!cfg.s.regionDefault.empty() && cfg.s.regionDefault != "*") {
+      pushDeviceDefault();
+      syncFloodPlans();
+    }
+    busy = false;
+  };
   radio.onStore = [](const st::Conv &c, const st::RMsg &m) {
     if (!model.cfg.chatsToSd || radio.selfKey.empty()) return;
     store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(chatLineFrom(c, m, false)));
@@ -2796,6 +3035,11 @@ int run(const Options &opt) {
         std::fprintf(stderr, "[radio] %d channel%s:", (int)radio.channels.size(), radio.channels.size() == 1 ? "" : "s");
         for (auto &c : radio.channels) std::fprintf(stderr, " [%d] %s", c.idx, c.name.c_str());
         std::fprintf(stderr, "\n");
+      }
+      static int scopeFwSeen = -1;
+      if (radio.fwCode != scopeFwSeen) {
+        scopeFwSeen = radio.fwCode;
+        syncFloodPlans();
       }
       if ((cfg.transport == "auto" || cfg.transport.empty()) && usingBle && !linkUp && !model.cfg.demo) {
         auto found = seriallink::candidates(cfg.serialDevice);

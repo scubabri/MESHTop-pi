@@ -27,6 +27,8 @@ let tracePick = null;
 let traceNote = "";
 let detailKey = "";
 let chanPage = "";
+let chanMenuOpen = false;
+let scopePickOpen = false;
 let pathDialog = false;
 let senderSheet = null;
 let traceHist = [];
@@ -3592,7 +3594,7 @@ function renderChatter() {
   const radioConv = radioCh && ((S.radio.convs) || []).find((c) => c.channel && c.id === "c:" + radioCh.idx);
   const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => bubbleHtml(m, true)).join("");
   const composer = "<div class='chat-foot'>" + (radioCh
-    ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
+    ? "<form class='composer' id='chatsay'>" + composerFields(textMaxFor(radioCh.name, true), "Send on " + esc(radioCh.name)) + "<button>Send</button></form>" +
       (mine ? "<div class='pad chat-note'>" + mine + "</div>" : "")
     : "<div class='pad small chat-note'>This channel is not on the radio, so a message from here would not go out. Add it under Settings → Radio, or send a direct message from Mesh → Chats.</div>") + "</div>";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes((openChan || "").toLowerCase());
@@ -3649,6 +3651,7 @@ function wireChatter(shown) {
     renderChatter();
   };
   const say = document.getElementById("chatsay");
+  wireComposer(say);
   if (say) say.onsubmit = (ev) => {
     ev.preventDefault();
     const text = new FormData(say).get("text");
@@ -3899,6 +3902,93 @@ function channelSettingsHtml(r, conv) {
     (ch ? "<p class='small'>Slot " + ch.idx + ". Secrets stay under Settings → Radio → Channels.</p>" : "") +
     "<button type='button' class='set-row danger' id='chandrop'>Delete message history</button></div>";
 }
+function regionCodes() {
+  const raw = S && S.settings ? S.settings.regionCodes : "";
+  if (raw == null) return ["*", "imw", "ut", "wf", "wd-ut"];
+  return String(raw).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+}
+function regionSupported() {
+  const r = (S && S.radio) || {};
+  return radioLinked(r) && (Number(r.fwCode) || 0) >= 8;
+}
+function channelScopeSetting(name) {
+  const raw = (S && S.settings && S.settings.regionChannels) || "";
+  const want = String(name || "").toLowerCase();
+  let found = null;
+  String(raw).split("|").forEach((part) => {
+    const i = part.indexOf("=");
+    if (i <= 0) return;
+    if (part.slice(0, i).toLowerCase() === want) found = part.slice(i + 1).toLowerCase();
+  });
+  return found;
+}
+function effectiveScope(name) {
+  const set = channelScopeSetting(name);
+  if (set === "*") return "";
+  if (set) return set;
+  const d = (S && S.settings && S.settings.regionDefault) || "";
+  if (!d || d === "*") return "";
+  return String(d).toLowerCase();
+}
+function textMaxFor(name, channel) {
+  if (channel) return effectiveScope(name) ? 140 : 150;
+  const d = (S && S.settings && S.settings.regionDefault) || "";
+  return d && d !== "*" ? 140 : 150;
+}
+function composerFields(max, placeholder) {
+  return "<input name='text' maxlength='" + max + "' placeholder='" + placeholder + "' autocomplete='off' data-max='" + max + "'>" +
+    "<span class='say-count' data-saycount>0/" + max + "</span>";
+}
+function wireComposer(form) {
+  if (!form) return;
+  const input = form.querySelector("input[name=text]");
+  const count = form.querySelector("[data-saycount]");
+  if (!input || input.dataset.counted) return;
+  input.dataset.counted = "1";
+  const paint = () => {
+    const max = Number(input.getAttribute("maxlength")) || 150;
+    if (input.value.length > max) input.value = input.value.slice(0, max);
+    if (count) count.textContent = input.value.length + "/" + max;
+  };
+  input.addEventListener("input", paint);
+  paint();
+}
+function regionNote() {
+  const r = (S && S.radio) || {};
+  const fw = Number(r.fwCode) || 0;
+  if (!radioLinked(r)) return "Connect the companion radio. These controls stay off until it reports a firmware that understands region scopes.";
+  if (fw > 0 && fw < 8) return "This radio's firmware does not support region scopes. Nothing is sent.";
+  if (fw >= 12) return "Stored on the radio when you pick a default. A channel can override it. * is unscoped. Firmware code " + fw + ".";
+  if (fw >= 11) return "The default is stored on the radio. Forcing one channel unscoped while a default is set needs firmware code 12. Firmware code " + fw + ".";
+  return "Firmware code " + fw + " is older than 1.15, so the default stays on the Pi and is applied to each flood. It is not stored on the radio.";
+}
+function scopeChoices(current, includeFollow) {
+  const codes = regionCodes().filter((c) => c !== "*");
+  const rows = [];
+  if (includeFollow) rows.push(["", "Follow default"]);
+  rows.push(["*", "Unscoped"]);
+  codes.forEach((c) => rows.push([c, c]));
+  return rows.map((row) => {
+    const on = (current || "") === row[0] || (!current && row[0] === "" && includeFollow);
+    return "<button type='button' class='menu-item" + (on ? " on" : "") + "' data-scope='" + esc(row[0]) + "'>" + esc(row[1]) + "</button>";
+  }).join("");
+}
+function regionSettingsCard() {
+  const ok = regionSupported();
+  const cur = (S.settings && S.settings.regionDefault) || "";
+  const codes = regionCodes();
+  const opts = "<option value=''" + (cur ? "" : " selected") + ">None</option><option value='*'" + (cur === "*" ? " selected" : "") + ">Unscoped</option>" +
+    codes.filter((c) => c !== "*").map((c) => "<option value='" + esc(c) + "'" + (cur === c ? " selected" : "") + ">" + esc(c) + "</option>").join("");
+  const chips = codes.map((c) => "<span class='chip'>" + esc(c) +
+    (ok && c !== "" ? " <button type='button' class='btn act' data-rmregion='" + esc(c) + "'>Remove</button>" : "") + "</span>").join("");
+  return "<section class='card set-sec' id='sec-region'><h2>Region scope</h2>" +
+    "<p class='small'>Flood region for channels that don't set their own, and for the first direct message to a contact. Codes are lowercase. * is unscoped. This is not the map area.</p>" +
+    "<p class='small'>" + esc(regionNote()) + "</p>" +
+    "<label>Default<select id='regiondefault'" + (ok ? "" : " disabled") + ">" + opts + "</select></label>" +
+    "<div class='region-codes'>" + (chips || "<span class='small'>No codes yet.</span>") + "</div>" +
+    "<form id='regionadd' class='row'><input name='code' placeholder='Add a code' maxlength='30'" + (ok ? "" : " disabled") + ">" +
+    "<button type='submit' class='btn act'" + (ok ? "" : " disabled") + ">Add</button></form></section>";
+}
 function meshChats(r) {
   const wantCh = meshTab === "channels" || screen === "channels";
   const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs").filter((c) => !!c.channel === wantCh);
@@ -3944,13 +4034,22 @@ function meshChats(r) {
   const sideTools = "<div class='pad row tight'>" + sortButton("mesh-convs") +
     (wantCh ? "<label class='row'><input type='checkbox' id='pubstream'" + (publicStream ? " checked" : "") + "> Public stream</label>" : "") + "</div>";
   const unreadOthers = convs.reduce((n, c) => n + (c.id === openConv ? 0 : (c.unread || 0)), 0);
-  const region = String((S && S.area) || "").split("·")[0].trim();
+  const scopeCode = wantCh ? effectiveScope(openTitle) : "";
+  const sayMax = textMaxFor(openTitle, wantCh);
+  const scopeMenu = chanMenuOpen && wantCh
+    ? "<div class='chan-pop' id='chanpop'><button type='button' class='menu-item' id='chanpages'>Channel settings</button>" +
+      "<button type='button' class='menu-item' id='chanscope'" + (regionSupported() ? "" : " disabled") + ">Set Region Scope</button>" +
+      (regionSupported() ? "" : "<p class='small scope-note'>" + esc(regionNote()) + "</p>") +
+      (scopePickOpen && regionSupported()
+        ? "<div class='scope-pick'>" + scopeChoices(channelScopeSetting(openTitle) || "", true) + "</div>"
+        : "") + "</div>"
+    : "";
   const head = wantCh
     ? "<div class='chan-head'><button type='button' class='btn chat-back' id='chatback'>‹" + (unreadOthers ? "<span class='tag'>" + unreadOthers + "</span>" : "") + "</button>" +
       "<span class='chan-ico' style='background:" + nameColor(openTitle || "#") + "'>" + esc((openTitle || "#").replace(/^#/, "").slice(0, 1).toUpperCase()) + "</span>" +
       "<div class='chan-titles'><b class='who-open' data-who=''>" + esc(openTitle || "Channel") + "</b>" +
-      (region ? "<div class='small'>Region: " + esc(region) + "</div>" : "") + "</div>" +
-      "<button type='button' class='btn icon' id='chanmenu' title='Channel settings'>⋮</button></div>" +
+      (scopeCode ? "<div class='small' id='chanregion'>Region: " + esc(scopeCode) + "</div>" : "") + "</div>" +
+      "<button type='button' class='btn icon' id='chanmenu' title='Channel settings'>⋮</button>" + scopeMenu + "</div>" +
       "<div class='retain-row'><span class='pill'>" + esc(retainLabel(openTitle)) + "</span></div>"
     : "<div class='chan-head'><button type='button' class='btn chat-back' id='chatback'>‹" + (unreadOthers ? "<span class='tag'>" + unreadOthers + "</span>" : "") + "</button>" +
       "<button type='button' class='avatar who-open' data-who='" + esc(openTitle) + "' style='background:" + nameColor(openTitle || "?") + "'>" + esc(initials(openTitle)) + "</button>" +
@@ -3959,7 +4058,7 @@ function meshChats(r) {
       "<button type='button' class='btn icon' id='chatinfo' title='Contact details'>i</button></div>";
   return "<div class='split" + (chatFocus ? " chat-open" : "") + "'><div class='side' id='meshside'>" + sideTools + side +
     "</div><div class='thread'>" + head + "<div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
-    "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
+    "</div><form class='composer' id='say'>" + composerFields(sayMax, "Message") + "<button>Send</button></form>" +
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
 function contactDetailHtml(r, c) {
@@ -4590,7 +4689,35 @@ function wireMesh(r) {
   const blocked = document.getElementById("blockedbtn");
   if (blocked) blocked.onclick = () => show("settings");
   const menu = document.getElementById("chanmenu");
-  if (menu) menu.onclick = () => { chanPage = "settings"; renderMesh(); };
+  if (menu) menu.onclick = (ev) => {
+    ev.stopPropagation();
+    chanMenuOpen = !chanMenuOpen;
+    if (!chanMenuOpen) scopePickOpen = false;
+    renderMesh();
+  };
+  const pages = document.getElementById("chanpages");
+  if (pages) pages.onclick = () => { chanMenuOpen = false; scopePickOpen = false; chanPage = "settings"; renderMesh(); };
+  const scopeBtn = document.getElementById("chanscope");
+  if (scopeBtn) scopeBtn.onclick = () => {
+    if (!regionSupported()) return;
+    scopePickOpen = !scopePickOpen;
+    renderMesh();
+  };
+  document.querySelectorAll("#chanpop [data-scope]").forEach((b) => b.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    const name = (conv && conv.title) || "";
+    if (!name) return;
+    const code = b.dataset.scope || "";
+    const parts = String((S.settings && S.settings.regionChannels) || "").split("|").filter((p) => p && p.slice(0, p.indexOf("=")).toLowerCase() !== name.toLowerCase());
+    if (code) parts.push(name + "=" + code);
+    if (!S.settings) S.settings = {};
+    S.settings.regionChannels = parts.join("|");
+    send({ op: "region", action: "channel", name: name, code: code });
+    chanMenuOpen = false;
+    scopePickOpen = false;
+    renderMesh();
+  });
+  wireComposer(document.getElementById("say"));
   const info = document.getElementById("chatinfo");
   if (info) info.onclick = () => {
     const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
@@ -5177,6 +5304,7 @@ function renderSettings() {
     "<div class='row'><button type='button' class='btn act' id='rdnear'>Hello nearby (zero hop)</button>" +
     "<button type='button' class='btn act' id='rdflood'>Hello everywhere (flood)</button></div>" +
     myShareHtml(r) + "</section>" +
+    regionSettingsCard() +
     contactCard(r, saveRow, head) +
     "<section class='card set-sec' id='sec-lora' data-sec='lora'>" + head("lora", "LoRa") +
     "<p class='small'>Everyone nearby has to use the same region, or you will not hear each other. A preset fills the numbers. Save is what sends them to the radio.</p>" +
@@ -5270,6 +5398,31 @@ function renderSettings() {
   bindSection(document.getElementById("form-link"), (v) => {
     savePi({ transport: v.transport, serialDevice: v.serialDevice, radioName: v.radioName });
   });
+  const regionSel = document.getElementById("regiondefault");
+  if (regionSel && !regionSel.disabled) regionSel.onchange = () => {
+    if (!S.settings) S.settings = {};
+    S.settings.regionDefault = regionSel.value;
+    send({ op: "region", action: "default", code: regionSel.value });
+  };
+  document.querySelectorAll("[data-rmregion]").forEach((b) => b.onclick = () => {
+    const code = b.dataset.rmregion;
+    if (!S.settings) S.settings = {};
+    S.settings.regionCodes = regionCodes().filter((c) => c !== code).join(",");
+    if ((S.settings.regionDefault || "") === code) S.settings.regionDefault = "";
+    send({ op: "region", action: "remove", code: code });
+    renderSettings();
+  });
+  const regionAdd = document.getElementById("regionadd");
+  if (regionAdd) regionAdd.onsubmit = (ev) => {
+    ev.preventDefault();
+    const code = String(new FormData(regionAdd).get("code") || "").trim().toLowerCase().replace(/^#/, "");
+    if (!code) return;
+    send({ op: "region", action: "add", code: code });
+    if (!S.settings) S.settings = {};
+    const have = regionCodes();
+    if (have.indexOf(code) < 0) S.settings.regionCodes = have.concat([code]).join(",");
+    renderSettings();
+  };
   bindSection(document.getElementById("form-identity"), (v) => {
     if (blank(v.selfName)) { noteSection("identity", "The radio needs a name", false); return false; }
     const cur = S.radio || {};
