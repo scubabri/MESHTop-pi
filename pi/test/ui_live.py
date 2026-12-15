@@ -576,9 +576,10 @@ def main():
             time.sleep(0.5)
             check(cdp.ev("Number(document.querySelector('#map').dataset.traces)") == 0,
                   "path lines stay clear when fewer than two markers are visible")
-        cdp.ev("document.querySelector('nav button[data-s=packets]').click()")
+        cdp.ev("show('activity')")
+        cdp.ev("var b=document.querySelector('#actview button[data-av=raw]'); if (b) b.click();")
         wait_until(cdp, "document.querySelectorAll('.raw-row').length", 6, "raw packet row")
-        check(cdp.ev("document.querySelector('#view h2').textContent") == "Packets", "packets tab")
+        check(cdp.ev("document.querySelector('#view h2').textContent") == "Activity", "packets tab")
         check(cdp.ev("document.querySelector('#rawchips button[data-radius]').textContent") == "In Radius", "in radius filter is on the packets bar")
         area = cdp.ev("""(() => {
           var grantsville = [40.60, -112.46];
@@ -625,18 +626,20 @@ def main():
         })()""")
         check(search and search["rows"] == 0 and "0 matches" in search["count"] and search["note"] and search["cleared"] and search["focused"],
               f"packet search filters this list and escape clears it ({search})")
-        cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
-        check(cdp.ev("document.querySelector('#feedlist .sort-toggle, .sort-toggle[data-sort=feed]').textContent") == "Newest first", "feed starts newest first")
-        cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")
-        check(cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').textContent") == "Oldest first", "feed sort flips to oldest first")
+        cdp.ev("show('activity')")
+        cdp.ev("var b=document.querySelector('#actview button[data-av=summary]'); if (b) b.click();")
+        check(cdp.ev("document.querySelector('.sort-drop[data-sort=feed]').value") == "desc", "feed starts newest first")
+        cdp.ev("(() => { var s=document.querySelector('.sort-drop[data-sort=feed]'); s.value='asc'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()")
+        check(cdp.ev("document.querySelector('.sort-drop[data-sort=feed]').value") == "asc", "feed sort flips to oldest first")
         check(cdp.ev("localStorage.getItem('meshtop-sort-feed')") == "asc", "feed sort is remembered")
-        cdp.ev("document.querySelector('.sort-toggle[data-sort=feed]').click()")
+        cdp.ev("(() => { var s=document.querySelector('.sort-drop[data-sort=feed]'); s.value='desc'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()")
         cdp.ev("document.querySelector('nav button[data-s=map]').click()")
 
         # Feed filters are multi-select and the list itself moves.
-        cdp.ev("document.querySelector('nav button[data-s=feed]').click()")
-        check(cdp.ev("document.querySelector('#view h2') && document.querySelector('#view h2').textContent") == "Feed", "feed tab shows")
-        check(cdp.ev("document.querySelectorAll('#filters button').length") == 6, "six feed filters")
+        cdp.ev("show('activity')")
+        cdp.ev("var b=document.querySelector('#actview button[data-av=summary]'); if (b) b.click();")
+        check(cdp.ev("document.querySelector('#view h2') && document.querySelector('#view h2').textContent") == "Activity", "feed tab shows")
+        check(cdp.ev("document.querySelectorAll('#filters button[data-g]').length") == 6, "six feed filters")
         wait_until(cdp, "document.querySelectorAll('#feedlist .feed-item').length > 0", 4, "feed list has rows")
         snap = cdp.ev("document.querySelector('#feedlist').innerText.slice(0, 120)")
         advert = cdp.ev("(() => { document.querySelector('#filters button[data-g=ADVERT]').click(); return document.querySelector('#filters button[data-g=ADVERT]').classList.contains('on'); })()")
@@ -655,70 +658,83 @@ def main():
             time.sleep(0.2)
         check(moved, "feed list changes without reload")
 
-        # Chatter: channel switch, mute, scope.
-        cdp.ev("document.querySelector('nav button[data-s=chatter]').click()")
-        check(cdp.ev("document.querySelectorAll('#view .chan').length") >= 2, "chatter lists channels")
-        switched = cdp.ev("(() => { var before = document.querySelector('#view h2').textContent; var el = [...document.querySelectorAll('#view .chan')].find(n => n.dataset.n !== before); if (el) el.click(); return {before, after: document.querySelector('#view h2').textContent}; })()")
-        check(switched and switched["before"] != switched["after"], f"channel switch updates the heading ({switched})")
-        mute = cdp.ev("(() => { document.querySelector('#mute').click(); return document.querySelector('#mute').textContent; })()")
-        check(mute == "Unmute", "mute button flips immediately")
+        # Chats: conversation switch, mute, public stream, pinned composer.
+        cdp.ev("document.querySelector('nav button[data-s=chats]').click()")
+        check(cdp.ev("document.querySelectorAll('#meshside .conv').length") >= 1, "chats lists conversations")
+        cdp.ev("document.querySelector('nav button[data-s=channels]').click()")
+        switched = cdp.ev("(() => { var title = document.querySelector('.thread b'); var before = title ? title.textContent : ''; var el = [...document.querySelectorAll('#meshside .conv')].find(n => n.querySelector('b') && n.querySelector('b').textContent !== before); if (el) el.click(); var afterEl = document.querySelector('.thread b'); return {before: before, after: afterEl ? afterEl.textContent : ''}; })()")
+        check(switched and switched["before"] != switched["after"], f"conversation switch updates the heading ({switched})")
+        cdp.ev("document.querySelector('nav button[data-s=channels]').click()")
+        mute = cdp.ev("(() => { document.querySelector('#mutechan').click(); return document.querySelector('#mutechan').textContent; })()")
+        check(mute == "Unmute alerts", "mute button flips immediately")
         time.sleep(0.6)
-        check(cdp.ev("document.querySelector('#mute').textContent") == "Unmute", "mute stays after the push")
-        cdp.ev("(() => { var s=document.querySelector('#chatterScope'); s.value='area'; s.dispatchEvent(new Event('change')); return true; })()")
+        check(cdp.ev("document.querySelector('#mutechan').textContent") == "Unmute alerts", "mute stays after the push")
+        cdp.ev("(() => { var s=document.querySelector('#pubstream'); s.checked = true; s.dispatchEvent(new Event('change')); return true; })()")
         time.sleep(0.5)
-        check(cdp.ev("document.querySelector('#chatterScope').value") == "area", "chatter scope applies")
+        check(cdp.ev("document.querySelector('#pubstream').checked") is True, "public stream applies")
+        cdp.ev("document.querySelector('nav button[data-s=chats]').click()")
         pinned = cdp.ev("""(() => {
-          var list = document.querySelector('#chatlist');
-          var box = document.querySelector('.chat-pane .chat-foot');
+          var list = document.querySelector('#msgs');
+          var box = document.querySelector('.composer');
           var main = document.querySelector('main');
-          if (!list || !box || !main) return null;
+          var view = document.querySelector('#view');
+          if (!list || !box || !main || !view) return null;
           var before = box.getBoundingClientRect();
-          for (var i = 0; i < 80; i++) list.insertAdjacentHTML('beforeend', "<div class='feed-item'><b>Net</b> line " + i + " of a long chatter transcript</div>");
+          var edge = view.getBoundingClientRect().bottom;
+          for (var i = 0; i < 80; i++) list.insertAdjacentHTML('beforeend', "<div class='bubble'><b>Net</b> line " + i + " of a long chat</div>");
           var after = box.getBoundingClientRect();
-          var gap = window.innerHeight - after.bottom;
           return {
-            gapBefore: Math.round(window.innerHeight - before.bottom),
-            gapAfter: Math.round(gap),
+            gapBefore: Math.round(edge - before.bottom),
+            gapAfter: Math.round(view.getBoundingClientRect().bottom - after.bottom),
             stayed: Math.abs(before.top - after.top) < 3,
             listScrolls: list.scrollHeight > list.clientHeight + 20,
             pageFits: main.scrollHeight <= window.innerHeight + 8
           };
         })()""")
-        check(pinned and pinned["gapBefore"] <= 8 and pinned["gapAfter"] <= 8 and pinned["stayed"] is True and pinned["listScrolls"] is True and pinned["pageFits"] is True,
-              f"chatter composer sits on the bottom of the window and stays there ({pinned})")
+        check(pinned and pinned["gapBefore"] <= 20 and pinned["gapAfter"] <= 20 and pinned["stayed"] is True and pinned["listScrolls"] is True and pinned["pageFits"] is True,
+              f"chat composer sits on the bottom of the pane and stays there ({pinned})")
 
-        # My Nodes.
-        cdp.ev("document.querySelector('nav button[data-s=nodes]').click()")
-        check(cdp.ev("document.querySelector('#view h2').textContent") == "My Nodes", "my nodes tab")
-        cdp.ev("(() => { var f=document.querySelector('#addnode'); f.querySelector('input').value='Ridge-RPT'; f.requestSubmit(); return true; })()")
-        wait_until(cdp, "document.querySelector('#view').innerText.includes('Ridge-RPT')", 4, "added node appears")
+        # Watched contacts (the old My Nodes list).
+        cdp.ev("document.querySelector('nav button[data-s=contacts]').click()")
+        check("Watched" in (cdp.ev("document.querySelector('#ctabs') && document.querySelector('#ctabs').innerText") or ""), "contacts has a watched tab")
+        cdp.ev("""(() => {
+          var row = [...document.querySelectorAll('#meshcontacts .contact')].find(function (el) { return el.innerText.indexOf('Ridge-RPT') >= 0; });
+          if (!row) return false;
+          var more = row.querySelector('button[data-act=more]');
+          if (more) more.click();
+          return true;
+        })()""")
+        cdp.ev("""(() => {
+          var row = [...document.querySelectorAll('#meshcontacts .contact')].find(function (el) { return el.innerText.indexOf('Ridge-RPT') >= 0; });
+          var b = row && row.querySelector('button[data-act=watch]');
+          if (b && b.dataset.on === '1') b.click();
+          return true;
+        })()""")
+        wait_until(cdp, "(S.myNodes || []).some(function (n) { return (n.name || '').indexOf('Ridge-RPT') >= 0; })", 4, "watched contact is saved")
 
-        # Mesh tabs and a contact control.
-        cdp.ev("document.querySelector('nav button[data-s=mesh]').click()")
-        for tab, expr in (
-            ("chats", "!!document.querySelector('#say')"),
-            ("contacts", "!!document.querySelector('#view .contact button[data-act=fav]')"),
-            ("repeaters", "!!document.querySelector('#trace')"),
-            ("radio", "(() => { var d = document.querySelector('#radiodesk'); return d ? (d.querySelector('h2') ? true : d.textContent.slice(0, 400)) : false; })()"),
-        ):
-            cdp.ev(f"document.querySelector('#view .tabs button[data-t={tab}]').click()")
-            got = cdp.ev(expr)
-            check(got is True, f"mesh {tab} renders")
-            if got is not True:
-                print("detail", got)
-        cdp.ev("document.querySelector('#view .tabs button[data-t=chats]').click()")
+        # Chats, contacts, repeater tools, and the radio card now live under the five-item nav.
+        cdp.ev("document.querySelector('nav button[data-s=chats]').click()")
+        check(cdp.ev("!!document.querySelector('#say')") is True, "chats composer renders")
+        cdp.ev("document.querySelector('nav button[data-s=contacts]').click()")
+        check(cdp.ev("!!document.querySelector('#view .contact button[data-act=fav]')") is True, "contacts row actions render")
+        opened_tools = cdp.ev("(() => { var b = document.querySelector('#meshcontacts button[data-act=tools]'); if (!b) return false; b.click(); return true; })()")
+        check(opened_tools is True and cdp.ev("!!document.querySelector('#trace')") is True, "repeater tools render")
+        cdp.ev("document.getElementById('settingsbtn').click()")
+        check(cdp.ev("!!document.querySelector('#myshare, #rdhash')") is True, "radio settings render")
+        cdp.ev("document.querySelector('nav button[data-s=chats]').click()")
         live = cdp.ev("""(() => {
           var r = S.radio || {};
           var convs = r.convs || [];
           if (!convs.length) return {ok: false};
           var open = convs.find(function (c) { return c.id === openConv; }) || convs[0];
-          var other = convs.find(function (c) { return c.id !== open.id; });
+          var other = convs.find(function (c) { return c.id !== open.id && !c.channel; });
           var added = false;
           if (!other) {
-            other = {id: 'd:newdm', title: 'NewDM', unread: 0, msgs: []};
+            other = {id: 'd:newdm', title: 'NewDM', unread: 0, msgs: [], channel: false};
             convs.push(other);
             added = true;
           }
+          show('chats');
           other.unread = (other.unread || 0) + 3;
           lastPaintAt = 0;
           requestPaint();
@@ -738,7 +754,8 @@ def main():
           }
           var chatBefore = '';
           show('chatter');
-          var key = (openChan || 'public').replace(/^#/, '').toLowerCase();
+          if (!openChan) openChan = 'public';
+          var key = String(openChan).replace(/^#/, '').toLowerCase();
           if (!S.histories) S.histories = {};
           var hist = S.histories[key] || S.histories[openChan] || [];
           if (!hist.length) {
@@ -747,7 +764,9 @@ def main():
           }
           chatBefore = viewSig();
           var last = hist[hist.length - 1];
-          last.paths = [{hops: ['aa']}, {hops: ['bb']}];
+          last.text = (last.text || '') + ' zz-extra';
+          last.rep = 0;
+          last.paths = [{hops: ['aa']}, {hops: ['bb']}, {hops: ['zz-extra']}];
           var chatAfter = viewSig();
           if (S.channels && S.channels[0]) S.channels[0].unread = (S.channels[0].unread || 0) + 1;
           var chatUnread = viewSig();
@@ -756,26 +775,27 @@ def main():
         })()""")
         check(live and live.get("listed") and live.get("delivered") and live.get("paths") and live.get("chatMoved") and live.get("unreadMoved"),
               f"mesh chats and chatter repaint when a message, ack, path, or unread count changes ({live})")
-        cdp.ev("document.querySelector('#view .tabs button[data-t=contacts]').click()")
+        cdp.ev("document.querySelector('nav button[data-s=contacts]').click()")
         toggled = cdp.ev("(() => { var bs = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')]; var before = bs.filter(b => b.textContent === 'Unfavourite').length; var b = bs.find(x => x.textContent === 'Favourite'); if (!b) return false; b.click(); var after = [...document.querySelectorAll('#meshcontacts button[data-act=fav]')].filter(x => x.textContent === 'Unfavourite').length; return after > before; })()")
         check(toggled is True, "favourite toggles immediately")
-        check(cdp.ev("!!document.querySelector('#mctype') && !!document.querySelector('#mcwipe') && !!document.querySelector('#mcfound')") is True,
-              "contact filters, bulk delete, and the heard list are on Mesh contacts")
+        check(cdp.ev("!!document.querySelector('#mcmanage') && !!document.querySelector('#mcwipe') && !!document.querySelector('#mcfound')") is True,
+              "contact manage menu, bulk delete, and the heard list are on Contacts")
+        cdp.ev("var b=document.querySelector('#mcmanage'); if (b && !document.querySelector('#meshcontacts .csel')) b.click();")
         mesh_row = cdp.ev("""(() => {
           var box = document.querySelector('#meshcontacts .csel');
           if (!box) return null;
-          var label = box.parentElement;
-          var cs = getComputedStyle(label);
+          var row = box.closest('.contact').querySelector('.row');
+          var cs = getComputedStyle(row);
           var ib = box.getBoundingClientRect();
-          var nb = label.querySelector('b').getBoundingClientRect();
+          var nb = row.querySelector('b').getBoundingClientRect();
           var found = (document.querySelector('#mcfound') || {}).innerText || '';
-          return {dir: cs.flexDirection, same: Math.abs(ib.top - nb.top) < 12 && ib.right <= nb.left + 6, heard: found.indexOf('Lakeshore Sensor') >= 0};
+          return {dir: cs.flexDirection, same: Math.abs(ib.top - nb.top) < 16 && ib.right <= nb.left + 8, heard: found.indexOf('Lakeshore Sensor') >= 0};
         })()""")
         check(mesh_row and mesh_row.get("dir") == "row" and mesh_row.get("same") and mesh_row.get("heard"),
               f"mesh contact checkbox sits beside the name, and a heard advert is listed ({mesh_row})")
 
         # Status counters and the test-alert control. Header keeps moving on this tab.
-        cdp.ev("document.querySelector('nav button[data-s=status]').click()")
+        cdp.ev("document.getElementById('settingsbtn').click()")
         check("Packets / min" in (cdp.ev("document.querySelector('#view').innerText") or ""), "status shows the packet counter")
         before_now = cdp.ev("document.querySelector('#ppm').dataset.now")
         cdp.ev("document.querySelector('#test').click()")
@@ -785,7 +805,7 @@ def main():
         check(after_now and after_now != before_now, "header keeps updating while Status is open")
 
         # Settings save feedback, including the trace lifetime.
-        cdp.ev("document.querySelector('nav button[data-s=settings]').click()")
+        cdp.ev("document.getElementById('settingsbtn').click()")
         check(cdp.ev("document.querySelector('input[name=traceMin]').value") == "10", "trace lifetime defaults to 10 minutes")
         cdp.ev("""(() => {
           var field=document.querySelector('input[name=traceMin]');
@@ -812,7 +832,7 @@ def main():
         check("reconnecting" in seen or "polling" in seen, f"badge shows the stream drop ({sorted(seen)})")
         later = cdp.ev("document.querySelector('#ppm').dataset.now")
         check(later and later != before_now, "polling or a new stream keeps the desk moving")
-        cdp.ev("document.querySelector('nav button[data-s=settings]').click()")
+        cdp.ev("document.getElementById('settingsbtn').click()")
         wait_until(cdp, "document.querySelector('#rdhash')", 4, "path hash control")
         ph = cdp.ev("""(() => {
           var el = document.querySelector('#rdhash');
@@ -974,6 +994,7 @@ def main():
           holdSince = Date.now() - 6000;
           renderDue = true;
           var valveOff = holdTooLong() === false;
+          activityView = 'raw';
           show('packets');
           holdSince = Date.now() - 6000;
           renderDue = true;

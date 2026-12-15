@@ -649,6 +649,9 @@ static Json radioJson() {
   tr["target"] = Json::str(radio.trace.target);
   tr["viaSaved"] = Json::boolean(radio.trace.viaSaved);
   tr["heardHops"] = Json::integer(radio.trace.heardHops);
+  tr["started"] = Json::integer(radio.trace.started);
+  tr["turnAt"] = Json::integer(radio.trace.turnAt);
+  tr["finalSnr"] = Json::num(radio.trace.finalSnr);
   Json route = Json::arr();
   for (auto &h : radio.trace.route) route.push(Json::str(h));
   tr["route"] = std::move(route);
@@ -1484,6 +1487,15 @@ static void handleCmd(const Json &j) {
   }
   if (op == "trace") {
     if (!radio.traceRoute(j.strv("key"))) toast(false, "Can't trace that contact");
+    return;
+  }
+  if (op == "tracepath") {
+    std::vector<std::string> hops;
+    const Json *a = j.find("hops");
+    if (a && a->isArr())
+      for (auto &x : a->a)
+        if (x.isStr() && !x.s.empty()) hops.push_back(x.s);
+    if (!radio.traceHops(hops)) toast(false, radio.trace.note.empty() ? "Can't trace that route" : radio.trace.note);
     return;
   }
   if (op == "discover") {

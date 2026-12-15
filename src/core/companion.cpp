@@ -864,6 +864,30 @@ bool Companion::traceRoute(const std::string &key) {
   return true;
 }
 
+bool Companion::traceHops(const std::vector<std::string> &hops) {
+  trace = TraceRun();
+  if (state != R_READY || hops.empty()) {
+    trace.failed = trace.done = true;
+    trace.note = hops.empty() ? "Add at least one repeater." : "The radio isn't ready.";
+    if (onChange) onChange();
+    return false;
+  }
+  int width = 1;
+  if (!hops[0].empty()) width = (int)(hops[0].size() / 2);
+  if (width < 1) width = 1;
+  if (width > 2) width = 2;  // the trace flags only carry a 1- or 2-byte hash
+  TraceTry way;
+  way.route = hops;
+  way.turnAt = (int)hops.size() - 1;
+  if (hops.size() > 1)
+    for (int i = (int)hops.size() - 2; i >= 0; --i) way.route.push_back(hops[i]);
+  way.width = width;
+  way.viaSaved = true;
+  trace.target = hops.back();
+  sendTrace(way);
+  return true;
+}
+
 bool Companion::heardDirectly(const std::string &full) {
   if (full.size() < 12) return false;
   int64_t t = now();

@@ -361,7 +361,7 @@ static std::string normType(const std::string &t) {
     u.push_back((char)c);
   }
   if (u == "ADVERT" || u == "ADVERTISEMENT") return "ADVERT";
-  if (u == "GRP_TXT" || u == "GRPTXT" || u == "GROUPTEXT" || u == "GROUP_TEXT" || u == "CHANNELTEXT") return "GRP_TXT";
+  if (u == "GRP_TXT" || u == "GRPTXT" || u == "GROUPTEXT" || u == "GROUP_TEXT" || u == "CHANNELTEXT" || u == "CHAN") return "GRP_TXT";
   if (u == "TXT_MSG" || u == "TXTMSG" || u == "TEXTMESSAGE" || u == "TEXT_MESSAGE") return "TXT_MSG";
   if (u == "TRACE") return "TRACE";
   if (u == "PATH") return "PATH";
@@ -479,7 +479,7 @@ void Model::handlePacket(const PacketIn &p) {
   }
 
   std::string label;
-  Group g = groupOfType(p.typeName, label);
+  Group g = groupOfType(normType(p.typeName), label);
 
   // Path hashes are the first 1-3 bytes of a key, so several nodes can share one. A radio
   // hear is still only the 50 km walk from this radio. The drawn radio path also keeps a hop
@@ -808,11 +808,28 @@ void Model::handlePacket(const PacketIn &p) {
   for (auto &pt : pts) r.pts.push_back(pt.ll);
   Node *sender = senderKey.empty() ? nullptr : findKey(senderKey);
   r.who = !p.name.empty() ? p.name : (sender ? sender->name.str() : "");
-  if (p.typeName == "GRP_TXT") {
-    r.who = !p.sender.empty() ? p.sender : (!r.who.empty() ? r.who : (!p.channel.empty() ? p.channel : "channel"));
+  if (normType(p.typeName) == "GRP_TXT") {
+    std::string senderName = p.sender;
+    std::string body = p.text;
+    if (senderName.empty()) {
+      size_t colon = body.find(": ");
+      if (colon != std::string::npos && colon > 0 && colon < 48) {
+        senderName = body.substr(0, colon);
+        body = body.substr(colon + 2);
+      }
+    } else if (body.size() > senderName.size() + 2 && body.compare(0, senderName.size(), senderName) == 0 &&
+               body.compare(senderName.size(), 2, ": ") == 0) {
+      body = body.substr(senderName.size() + 2);
+    }
     std::string ch = p.channel;
     if (!ch.empty() && ch[0] != '#') ch = "#" + ch;
-    r.txt = ch + (p.text.empty() ? "" : ": " + p.text.substr(0, 90));
+    if (ch == "#public") ch = "#Public";
+    if (!senderName.empty()) r.who = senderName;
+    else if (!ch.empty()) r.who = ch;
+    else if (r.who.empty()) r.who = "channel";
+    if (!ch.empty() && !body.empty()) r.txt = ch + ": " + body.substr(0, 90);
+    else if (!ch.empty()) r.txt = ch;
+    else r.txt = body.substr(0, 90);
   }
   if (r.who.empty()) {
     Node *first = findKey(pts[0].key);

@@ -4,13 +4,13 @@ let S = null;
 let nodes = [];
 function normalizeScreen(name) {
   const alias = {
-    chatter: "chats", mesh: "chats",
+    chatter: "channels", mesh: "chats",
     nodes: "contacts",
     feed: "activity", packets: "activity",
     status: "settings"
   };
   const n = alias[name] || name || "map";
-  return ["chats", "contacts", "map", "activity", "settings"].indexOf(n) >= 0 ? n : "map";
+  return ["chats", "contacts", "channels", "map", "tools", "activity", "settings"].indexOf(n) >= 0 ? n : "map";
 }
 let screen = normalizeScreen((location.hash || "#map").slice(1));
 let activityView = "summary";
@@ -22,8 +22,14 @@ let toastedUpTo = 0;
 let primedToasts = false;
 let meshTab = "chats";
 let publicStream = false;
+let chatFocus = false;
+let tracePick = null;
+let traceHist = [];
+try { traceHist = JSON.parse(localStorage.getItem("meshtop-traces") || "[]") || []; } catch (e) { traceHist = []; }
+let toolPick = "";
 let contactTab = "all";
 let manageOpen = false;
+let addOpen = false;
 let rowMenuKey = "";
 let repOpen = false;
 let meshCType = "all";
@@ -49,7 +55,17 @@ let nodeClearWant = null; // null: follow the server. A number: the clear we ask
 var liveMenuOpen = false;
 var liveChOpen = false;
 var liveChQuery = "";
+var livePanelOpen = true;
+function narrowMap() { return window.innerWidth < 700; }
+function loadLivePanel() {
+  try {
+    const v = localStorage.getItem("meshtop-live-panel");
+    if (v === "0" || v === "1") return v === "1";
+  } catch (e) {}
+  return !narrowMap();
+}
 try { liveMenuOpen = localStorage.getItem("meshtop-live-menu") === "1"; } catch (e) {}
+try { livePanelOpen = loadLivePanel(); } catch (e) {}
 const LIVE_NAMED = ["advert", "channel", "direct", "data", "path", "ack"];
 const LIVE_LABEL = { advert: "Advert", channel: "Channel", direct: "Direct", data: "Data", path: "Path/Trace", ack: "Ack" };
 let rawLog = [];
@@ -317,7 +333,13 @@ function viewSig() {
   if (screen === "nodes") {
     return ["nodes", (S.myNodes || []).map((n) => n.key + ":" + n.status + ":" + n.last).join(",")].join("|");
   }
-  if (screen === "mesh" || screen === "chats" || screen === "contacts") {
+  if (screen === "tools") {
+    const t = (S.radio && S.radio.trace) || {};
+    const p = (S.radio && S.radio.path) || {};
+    return ["tools", toolPick, tracePick ? 1 : 0, t.waiting ? 1 : 0, t.done ? 1 : 0, t.failed ? 1 : 0,
+      (t.route || []).join(","), (t.snrs || []).join(","), t.note || "", t.heardHops || 0, p.waiting ? 1 : 0, p.done ? 1 : 0, p.note || ""].join("|");
+  }
+  if (screen === "mesh" || screen === "chats" || screen === "channels" || screen === "contacts") {
     const convs = (r.convs || []).map((c) => {
       const msgs = c.msgs || [];
       const last = msgs.length ? msgs[msgs.length - 1] : null;
@@ -529,7 +551,7 @@ function renderPackets() {
     follow();
     return;
   }
-  $("#view").innerHTML = "<div class='pad'><h2>Activity</h2>" + activityBar() + "<p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
+  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + "<p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
     sortButton("packets") + searchBox + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
@@ -600,14 +622,38 @@ function wirePacketSearch() {
     renderPackets();
   });
 }
+function syncPane() {
+  const wrap = document.getElementById("mapwrap");
+  const view = document.getElementById("view");
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.s === screen || (screen === "activity" && b.dataset.s === "tools")));
+  const gear = document.getElementById("settingsbtn");
+  if (gear) gear.classList.toggle("on", screen === "settings");
+  if (screen === "map") {
+    if (wrap) wrap.classList.remove("hidden");
+    if (view) view.classList.add("hidden");
+  } else {
+    if (wrap) wrap.classList.add("hidden");
+    if (view) view.classList.remove("hidden");
+  }
+}
 function render() {
   if (!S) return;
+  noteTraceResult();
+  syncPane();
   const kept = captureFocus();
   const view = document.getElementById("view");
-  if (view) view.classList.toggle("chat-screen", screen === "chats" || screen === "chatter");
+  if (view) {
+    const chatting = screen === "chats" || screen === "channels" || screen === "chatter";
+    view.classList.toggle("chat-screen", chatting);
+    view.classList.toggle("chat-open", !!(chatFocus && chatting));
+  }
   if (screen === "map") renderMap();
-  else if (screen === "chats" || screen === "chatter") { meshTab = "chats"; renderMesh(); }
+  else if (screen === "chats" || screen === "channels" || screen === "chatter") {
+    meshTab = (screen === "channels" || screen === "chatter") ? "channels" : "chats";
+    renderMesh();
+  }
   else if (screen === "contacts" || screen === "nodes") { meshTab = "contacts"; renderMesh(); }
+  else if (screen === "tools") renderTools();
   else if (screen === "activity" || screen === "packets") {
     if (activityView === "summary") renderFeed();
     else if (!rawPaused) renderPackets();
@@ -651,7 +697,8 @@ function ensureMap() {
   const ClearCtl = L.Control.extend({
     onAdd: function () {
       const box = L.DomUtil.create("div", "map-clear");
-      box.innerHTML = "<button type='button' id='clearTraces' class='clear-traces' title='Hide path lines already on the map'>Clear traces</button>" +
+      box.innerHTML = "<button type='button' id='maptools' class='clear-traces map-tools-btn' title='Tools'>Tools</button>" +
+        "<button type='button' id='clearTraces' class='clear-traces' title='Hide path lines already on the map'>Clear traces</button>" +
         "<button type='button' id='clearNodes' class='clear-traces' title='Hide every node now. A node comes back only when that node itself is heard after this click.'>Clear nodes</button>" +
         "<button type='button' id='showNodes' class='clear-traces' title='Show every node again'>Show all</button>";
       L.DomEvent.disableClickPropagation(box);
@@ -660,6 +707,10 @@ function ensureMap() {
         if (!id) return;
         L.DomEvent.stop(ev);
         const now = (S && S.now) ? Number(S.now) : Date.now();
+        if (id === "maptools") {
+          show("tools");
+          return;
+        }
         if (id === "clearTraces") {
           traceClearAt = now;
           if (S) S.traceClearAt = traceClearAt;
@@ -707,7 +758,17 @@ function wakeMap() {
   setTimeout(fix, 50);
   setTimeout(fix, 250);
 }
-window.addEventListener("resize", () => { if (map && screen === "map") map.invalidateSize({ pan: false }); });
+window.addEventListener("resize", () => {
+  if (map && screen === "map") {
+    map.invalidateSize({ pan: false });
+    let chosen = "";
+    try { chosen = localStorage.getItem("meshtop-live-panel") || ""; } catch (e) {}
+    if (!chosen && narrowMap() && livePanelOpen) {
+      livePanelOpen = false;
+      refreshMapLive();
+    }
+  }
+});
 function defaultLiveFilter() {
   const types = {};
   for (const k of LIVE_NAMED) types[k] = true;
@@ -1174,15 +1235,18 @@ function refreshMapLive() {
   drawStreaks();
   const feed = document.getElementById("mapfeed");
   if (feed) {
-    feed.classList.toggle("menu-open", !!liveMenuOpen);
-    feed.classList.toggle("ch-open", !!liveMenuOpen && !!liveChOpen);
+    const panelClosed = narrowMap() && !livePanelOpen;
+    feed.classList.toggle("panel-closed", panelClosed);
+    feed.classList.toggle("under-filter", !!(mapF && mapF.open));
+    feed.classList.toggle("menu-open", !!liveMenuOpen && !panelClosed);
+    feed.classList.toggle("ch-open", !!liveMenuOpen && !!liveChOpen && !panelClosed);
     const wrap = document.getElementById("mapwrap");
     if (wrap) wrap.classList.toggle("menu-open", !!liveMenuOpen);
     // Keep the Live button and the filter controls. Replacing them on a packet tick ate the click.
     let body = feed.querySelector(".map-feed-body");
     let toggle = document.getElementById("feedtoggle");
     if (!body || !toggle || !document.getElementById("livefilter")) {
-      feed.innerHTML = "<button type='button' id='feedtoggle' class='feed-toggle'></button><div class='map-feed-body'>" +
+      feed.innerHTML = "<div class='feed-head'><button type='button' id='feedtoggle' class='feed-toggle'></button><button type='button' id='liveactivity' class='feed-act'>Open in Activity</button><button type='button' id='feedhide' class='feed-hide'>Hide</button></div><div class='map-feed-body'>" +
         "<div class='live-pop' id='livefilter'>" +
         "<div class='live-tools'><span class='live-k'>Types</span><button type='button' data-act='types-all'>All</button><button type='button' data-act='types-none'>None</button></div>" +
         "<div class='live-chips' id='livetypes'></div>" +
@@ -1200,12 +1264,31 @@ function refreshMapLive() {
         "</div><div id='liverows'></div></div>";
       toggle = document.getElementById("feedtoggle");
       if (toggle) toggle.onclick = () => {
+        if (narrowMap() && !livePanelOpen) {
+          livePanelOpen = true;
+          try { localStorage.setItem("meshtop-live-panel", "1"); } catch (e) {}
+          refreshMapLive();
+          return;
+        }
         setLiveMenu(!liveMenuOpen);
         refreshMapLive();
       };
+      const hide = document.getElementById("feedhide");
+      if (hide) hide.onclick = () => {
+        livePanelOpen = false;
+        setLiveMenu(false);
+        try { localStorage.setItem("meshtop-live-panel", "0"); } catch (e) {}
+        refreshMapLive();
+      };
+      const act = document.getElementById("liveactivity");
+      if (act) act.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        show("activity");
+      };
       wireLiveFilter();
     }
-    if (toggle) toggle.textContent = liveHeader();
+    if (toggle) toggle.textContent = (narrowMap() && !livePanelOpen) ? "Live ▾" : liveHeader();
     const src = document.getElementById("livesrc");
     if (src) src.querySelectorAll("[data-src]").forEach((b) => b.classList.toggle("on", b.dataset.src === (liveF.source || "both")));
     const rad = document.getElementById("liveradius");
@@ -1223,6 +1306,7 @@ function renderMap() {
   ensureMap();
   setTiles();
   refreshMapLive();
+  paintTracePick();
 }
 let tileStyle = "";
 function setTiles() {
@@ -1366,6 +1450,8 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     m = L.marker(ll, { icon: markerIcon(iconHtml), keyboard: true }).bindPopup(html, popupOpts);
     m._meshHtml = html;
     m._meshIcon = iconHtml;
+    m._meshKey = key;
+    m.on("click", () => onTraceMarker(m._meshKey));
     m.addTo(layer);
     markers.set(key, m);
     return;
@@ -1600,6 +1686,8 @@ function paintFilter() {
   const types = [["companion", "Companion"], ["repeater", "Repeater"], ["room", "Room"], ["sensor", "Sensor"], ["observer", "Observer"], ["unknown", "?"]];
   const heard = [["all", "Any time"], ["15m", "15 min"], ["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"]];
   el.classList.toggle("open", !!mapF.open);
+  const feed = document.getElementById("mapfeed");
+  if (feed) feed.classList.toggle("under-filter", !!mapF.open);
   el.innerHTML = "<button type='button' id='mapfilterbtn'>" + (mapF.open ? "Filter ▴" : "Filter ▾") + "</button>" +
     "<div class='body'>" +
     "<div class='map-legend kinds'>" + types.map(([k, lab]) => "<button type='button' data-kind='" + k + "' class='leg-row" + (mapF.types[k] !== false ? " on" : "") + "'>" + badge(k, k === "companion" ? "Ada" : "") + "<span>" + lab + "</span></button>").join("") + "</div>" +
@@ -1693,11 +1781,16 @@ function drawNodes() {
     if (hit) hits.push(ll);
     const dist = miles(center, ll).toFixed(1);
     const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
+    let icon = badge(kind, name, hit, mode === "scope", mode === "path");
+    if (tracePick) {
+      const n = tracePick.hops.findIndex((h) => h.key === key);
+      if (n >= 0) icon = "<span class='trace-pin'>" + icon + "<b>" + (n + 1) + "</b></span>";
+    }
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true," +
       ((S.myNodes || []).some((n) => n.key === key) ? "false" : "true") + ")\">" +
       ((S.myNodes || []).some((n) => n.key === key) ? "Unwatch" : "Watch") + "</button>";
-    keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope", mode === "path"), html);
+    keepMarker(nodeMarkers, layerNodes, key, ll, icon, html);
   }
   const self = selfRadio();
   let haveSelf = false;
@@ -1770,7 +1863,9 @@ function paintMapStat() {
   const nodesN = nodeMarkers.size + obsMarkers.size;
   const linesN = drawnPaths();
   const seen = S.linesSeen || 0, miss = S.linesUnresolved || 0;
-  stat.textContent = nodesN + " nodes · " + linesN + (linesN === 1 ? " path · " : " paths · ") + seen + " pkts · " + miss + " no position";
+  stat.textContent = narrowMap()
+    ? (nodesN + " nodes · " + linesN + (linesN === 1 ? " path" : " paths"))
+    : (nodesN + " nodes · " + linesN + (linesN === 1 ? " path · " : " paths · ") + seen + " pkts · " + miss + " no position");
 }
 function traceVisible(r) {
   const geom = r && ((r.legs && r.legs.length >= 2) || (r.pts && r.pts.length >= 2));
@@ -2306,9 +2401,39 @@ function listFollow(id, newestAtEnd, view) {
     else box.scrollTop = top;
   };
 }
+function channelHeadline(r) {
+  let who = String((r && r.who) || "").trim();
+  let txt = String((r && r.txt) || "").trim();
+  if (who.toLowerCase() === "channel") who = "";
+  let name = "";
+  const tagged = txt.match(/^(#[^\s:]+)\s*:\s*([\s\S]*)$/);
+  if (tagged) {
+    name = tagged[1];
+    txt = tagged[2].trim();
+  } else if (/^#[^\s:]+$/.test(txt)) {
+    name = txt;
+    txt = "";
+  }
+  if (who && txt.indexOf(who + ": ") === 0) txt = txt.slice(who.length + 2).trim();
+  if (!who) {
+    const cut = txt.indexOf(": ");
+    if (cut > 0 && cut < 48 && txt.slice(0, cut).indexOf("#") < 0) {
+      who = txt.slice(0, cut).trim();
+      txt = txt.slice(cut + 2).trim();
+    }
+  }
+  const snippet = txt.length > 90 ? txt.slice(0, 90) : txt;
+  if (who && name) return who + " " + name + (snippet ? ": " + snippet : "");
+  if (who) return who + (snippet ? ": " + snippet : "");
+  if (name) return name + (snippet ? ": " + snippet : "");
+  return snippet;
+}
 function feedRow(r) {
+  const channel = String((r && r.group) || "") === "CHANNEL" || String((r && r.label) || "") === "CHANNEL";
+  const title = channel ? (channelHeadline(r) || r.who || "—") : (r.who || "—");
+  const side = channel ? "" : (" <span class='small'>" + esc(r.txt || "") + "</span>");
   return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
-    "<b>" + esc(r.who || "—") + "</b> <span class='small'>" + esc(r.txt || "") + "</span>" +
+    "<b>" + esc(title) + "</b>" + side +
     "<div class='small'>" + esc(r.obs || "") + (r.snr != null ? " · " + Number(r.snr).toFixed(1) + " dB" : "") +
     " · " + (r.hops >= 0 ? r.hops + " hops" : "") + " · " + ago(r.ts) + "</div></div>";
 }
@@ -2322,6 +2447,8 @@ function wireActivityBar() {
     activityView = b.dataset.av === "summary" ? "summary" : "raw";
     render();
   });
+  const back = document.getElementById("actback");
+  if (back) back.onclick = () => show("tools");
 }
 function renderFeed() {
   const names = ["ADVERT", "CHANNEL", "DM", "TRACE", "PATH", "CONTROL"];
@@ -2340,7 +2467,7 @@ function renderFeed() {
   }), (r) => r.ts, "feed");
   const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
     ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
-  $("#view").innerHTML = "<div class='pad'><h2>Activity</h2>" + activityBar() + "<div class='row'><div class='chips row' id='filters'>" + srcs + chips + "</div>" + sortButton("feed") +
+  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + "<div class='row'><div class='chips row' id='filters'>" + srcs + chips + "</div>" + sortButton("feed") +
     "<label class='raw-search'>Search<input id='rawq' type='search' value='" + esc(rawQuery) + "' placeholder='Name, channel, text' autocomplete='off'></label></div></div><div class='list' id='feedlist'>" + rows + "</div>";
   follow();
   wireActivityBar();
@@ -2727,11 +2854,11 @@ function renderMesh() {
   const followContacts = listFollow("meshcontacts", sortPref("mesh-contacts") === "asc", "mesh-contacts");
   const r = S.radio || {};
   if (meshTab === "radio") meshTab = "chats";
-  const bare = screen === "chats" || screen === "contacts" || screen === "chatter" || screen === "nodes";
+  const bare = screen === "chats" || screen === "channels" || screen === "contacts" || screen === "chatter" || screen === "nodes";
   const tabs = bare ? "" : ["chats", "contacts", "repeaters"].map((t) =>
     "<button data-t='" + t + "' class='" + (meshTab === t ? "on" : "") + "'>" + t[0].toUpperCase() + t.slice(1) + "</button>").join("");
   let body = "";
-  if (meshTab === "chats") {
+  if (meshTab === "chats" || meshTab === "channels") {
     body = meshChats(r);
     if (body == null) { wireMesh(r); return; }
   } else if (meshTab === "contacts") body = meshContacts(r);
@@ -2743,7 +2870,7 @@ function renderMesh() {
   const savedShare = (meshTab !== "chats" && meshTab !== "contacts" && meshTab !== "repeaters") ? takeShareNode(r) : null;
   $("#view").innerHTML = (tabs ? "<div class='tabs'>" + tabs + "</div>" : "") + body;
   putShareNode(savedShare);
-  if (meshTab === "chats") {
+  if (meshTab === "chats" || meshTab === "channels") {
     const rows = document.querySelectorAll("#msgs [data-msg]");
     rows.forEach((el, i) => { el._msg = meshShown[i]; });
     wireMsgRows(document.getElementById("msgs"));
@@ -2778,8 +2905,8 @@ function parseContactInput(raw) {
   return null;
 }
 function addContactForm() {
-  return "<form class='pad row' id='addcontact'><input name='k' placeholder='Paste a public key or a meshcore://contact/add link' autocomplete='off'><button>Add</button></form>" +
-    "<div class='pad row'><button type='button' class='btn' id='qrscan'>Scan QR code</button></div>";
+  return "<div class='manage-pop' id='addpop'" + (addOpen ? "" : " hidden") + "><form class='row' id='addcontact'><input name='k' placeholder='Paste a public key or a meshcore://contact/add link' autocomplete='off'><button>Add</button></form>" +
+    "<button type='button' class='btn' id='qrscan'>Scan QR code</button></div>";
 }
 function scanContactQR() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("This browser can't open the camera", ""); return; }
@@ -2817,8 +2944,9 @@ function scanContactQR() {
 }
 
 function meshChats(r) {
-  const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs");
-  if (!openConv && convs[0]) openConv = convs[0].id;
+  const wantCh = meshTab === "channels" || screen === "channels";
+  const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs").filter((c) => !!c.channel === wantCh);
+  if (!convs.some((c) => c.id === openConv)) openConv = convs[0] ? convs[0].id : "";
   const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
     "</b>" + (c.channel ? " <span class='small'>channel</span>" : " <span class='small'>direct</span>") +
     (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
@@ -2845,7 +2973,7 @@ function meshChats(r) {
   }).join("");
   const shell = document.getElementById("msgs");
   const act = document.getElementById("msgact");
-  if (shell && act && msgAct && !act.hidden && meshTab === "chats") {
+  if (shell && act && msgAct && !act.hidden && (meshTab === "chats" || meshTab === "channels")) {
     shell.innerHTML = msgs || "<div class='muted'>Pick a chat.</div>";
     const rows = shell.querySelectorAll("[data-msg]");
     rows.forEach((el, i) => { el._msg = raw[i]; });
@@ -2854,11 +2982,15 @@ function meshChats(r) {
   }
   const openTitle = (conv && conv.title) || "";
   const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes(openTitle.toLowerCase());
-  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") +
-    "<label class='row'><input type='checkbox' id='pubstream'" + (publicStream ? " checked" : "") + "> Public stream</label></div>" + side +
-    "</div><div class='thread'><div class='row pad'><b>" + esc(openTitle || "Chat") + "</b>" +
-    "<button type='button' class='btn' id='mutechan'>" + (muted ? "Unmute alerts" : "Mute alerts") + "</button>" +
-    "<button type='button' class='btn' id='blockedbtn'>Blocked senders</button></div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+  const sideTools = "<div class='pad row tight'>" + sortButton("mesh-convs") +
+    (wantCh ? "<label class='row'><input type='checkbox' id='pubstream'" + (publicStream ? " checked" : "") + "> Public stream</label>" : "") + "</div>";
+  const chanBtns = wantCh
+    ? "<button type='button' class='btn' id='mutechan'>" + (muted ? "Unmute alerts" : "Mute alerts") + "</button>" +
+      "<button type='button' class='btn' id='blockedbtn'>Blocked senders</button>"
+    : "";
+  return "<div class='split" + (chatFocus ? " chat-open" : "") + "'><div class='side' id='meshside'>" + sideTools + side +
+    "</div><div class='thread'><div class='row pad tight'><button type='button' class='btn chat-back' id='chatback'>Back</button><b>" + esc(openTitle || (wantCh ? "Channel" : "Chat")) + "</b>" +
+    chanBtns + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
     "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
@@ -2885,7 +3017,9 @@ function meshContacts(r) {
   const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => heardOk(c) && queryOk(c) && tabOk(c)).map((c) => {
     const open = rowMenuKey === c.key;
     const rep = c.type === 2 || c.type === 3;
-    return "<div class='contact'><div class='row'><button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button><b>" + esc(c.name) +
+    return "<div class='contact'><div class='row'>" +
+      (manageOpen ? "<label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'></label>" : "") +
+      "<button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button><b>" + esc(c.name) +
       "</b> <span class='small'>" + ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") +
       (watched(c.key) ? " · watched" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
       (c.last ? " · " + ago(c.last) : " · never heard") + "</span>" +
@@ -2908,16 +3042,22 @@ function meshContacts(r) {
   const tabs = [["all", "All"], ["fav", "Favourites"], ["rep", "Repeaters"], ["watch", "Watched"]].map(([v, lab]) =>
     "<button type='button' data-ctab='" + v + "'" + (contactTab === v ? " class='on'" : "") + ">" + lab + "</button>").join("");
   const quietOn = !!(S.settings && S.settings.alertMyNodes);
-  return addContactForm() + "<div class='pad row' id='ctabs'>" + tabs + "</div>" +
-    "<div class='pad row'>" + sortButton("mesh-contacts") +
-    "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
-    "<input id='mcsearch' type='search' placeholder='Search name or key' value='" + esc(meshCQuery) + "' style='flex:1;min-width:9em'></div>" +
-    "<div class='pad row'><label class='row'><input type='checkbox' id='mcquiet'" + (quietOn ? " checked" : "") + "> Alert when watched contacts go quiet</label>" +
-    "<label>Quiet after (minutes)<input id='mcquietmin' type='number' value='" + esc((S.settings && S.settings.quietMin) || 60) + "' style='width:5em'></label>" +
-    "<button type='button' class='btn' id='mcmanage'>Manage</button></div>" +
-    "<div class='pad row' id='mcmanagebox'" + (manageOpen ? "" : " hidden") + "><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
+  const watchAlert = contactTab === "watch"
+    ? "<div class='contact-bar'><label class='row'><input type='checkbox' id='mcquiet'" + (quietOn ? " checked" : "") + "> Alert when watched contacts go quiet</label>" +
+      "<label class='row'>Quiet after <input id='mcquietmin' type='number' value='" + esc((S.settings && S.settings.quietMin) || 60) + "' style='width:5em'> minutes</label></div>"
+    : "";
+  return "<div class='contact-bar'>" +
+    "<div class='tabs' id='ctabs'>" + tabs + "</div>" +
+    "<input id='mcsearch' type='search' placeholder='Search name or key' value='" + esc(meshCQuery) + "'>" +
+    sortButton("mesh-contacts") +
+    "<label class='row'>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+    "<span class='grow'></span>" +
+    "<div class='pop-anchor'><button type='button' class='btn' id='mcmanage'>Manage</button>" +
+    "<div class='manage-pop' id='mcmanagebox'" + (manageOpen ? "" : " hidden") + "><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
     "<label class='row'>Not heard in <input id='mcdays' type='number' min='1' value='30' style='width:4em'> days <button type='button' class='btn' id='mcstale'>Delete non-favourites</button></label>" +
-    "<button type='button' class='btn' id='mcwipe'>Remove all non-favourite contacts</button></div>" +
+    "<button type='button' class='btn' id='mcwipe'>Remove all non-favourite contacts</button></div></div>" +
+    "<div class='pop-anchor'><button type='button' class='btn' id='addtoggle'>Add contact</button>" + addContactForm() + "</div></div>" +
+    watchAlert +
     "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts match.</div>") + "</div>" +
     (repOpen ? "<div class='pad'><h2>Repeater</h2>" + meshRepeaters(r) + "</div>" : "") +
     "<div class='pad'><h2>Recently heard, not in contacts</h2><p class='small'>Adverts this radio heard that are not in its contact table.</p></div>" +
@@ -3280,9 +3420,12 @@ function meshRadio(r) { return radioDesk(r); }
 function wireMesh(r) {
   $("#view").querySelectorAll(".conv").forEach((el) => el.onclick = () => {
     openConv = el.dataset.id;
+    chatFocus = true;
     send({ op: "markread", conv: openConv });
     renderMesh();
   });
+  const chatBack = document.getElementById("chatback");
+  if (chatBack) chatBack.onclick = () => { chatFocus = false; renderMesh(); };
   const qrbtn = document.getElementById("qrscan");
   if (qrbtn) qrbtn.onclick = scanContactQR;
   const addf = document.getElementById("addcontact");
@@ -3319,7 +3462,9 @@ function wireMesh(r) {
   if (blocked) blocked.onclick = () => show("settings");
   document.querySelectorAll("#ctabs button").forEach((b) => b.onclick = () => { contactTab = b.dataset.ctab; renderMesh(); });
   const manage = document.getElementById("mcmanage");
-  if (manage) manage.onclick = () => { manageOpen = !manageOpen; renderMesh(); };
+  if (manage) manage.onclick = () => { manageOpen = !manageOpen; if (manageOpen) addOpen = false; renderMesh(); };
+  const addBtn = document.getElementById("addtoggle");
+  if (addBtn) addBtn.onclick = () => { addOpen = !addOpen; if (addOpen) manageOpen = false; renderMesh(); };
   const quiet = document.getElementById("mcquiet");
   if (quiet) quiet.onchange = () => {
     if (!S.settings) S.settings = {};
@@ -3332,6 +3477,7 @@ function wireMesh(r) {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
       openConv = "d:" + k.slice(0, 12);
+      chatFocus = true;
       send({ op: "opendm", key: k });
       show("chats");
     } else if (b.dataset.act === "more") {
@@ -4042,13 +4188,243 @@ function renderSettings() {
   applyRequirements();
 }
 
+const HOP_MI = 50 / 1.609344;
+function hopBytes() {
+  const n = Number(S && S.radio && S.radio.pathHashBytes) || 1;
+  return n < 1 ? 1 : n > 3 ? 3 : n;
+}
+function hopPrefix(key) {
+  const n = Math.min(hopBytes(), 2);
+  return String(key || "").slice(0, n * 2).toLowerCase();
+}
+function resolveHopWalk(prefixes) {
+  const radio = (S && S.radio) || {};
+  let at = radio.hasLoc ? [Number(radio.lat), Number(radio.lon)] : ((S && S.center) || null);
+  const nodes = ((radio.contacts) || []).filter((c) => c.hasLoc && c.key);
+  return (prefixes || []).map((pref) => {
+    const p = String(pref || "").toLowerCase();
+    if (!at || !p) return { pref: p, label: p || "??", dash: true };
+    const hits = nodes.filter((n) => String(n.key).toLowerCase().indexOf(p) === 0 && miles(at, [Number(n.lat), Number(n.lon)]) <= HOP_MI);
+    if (hits.length === 1) {
+      at = [Number(hits[0].lat), Number(hits[0].lon)];
+      return { pref: p, label: hits[0].name || p, key: hits[0].key, at: at.slice(), dash: false };
+    }
+    if (hits.length > 1) return { pref: p, label: "?? (ambiguous)", dash: true };
+    return { pref: p, label: p, dash: true };
+  });
+}
+function saveTraceHist(entry) {
+  traceHist = [entry].concat(traceHist.filter((h) => h.at !== entry.at)).slice(0, 8);
+  try { localStorage.setItem("meshtop-traces", JSON.stringify(traceHist)); } catch (e) {}
+}
+let seenTraceAt = 0;
+function noteTraceResult() {
+  const t = S && S.radio && S.radio.trace;
+  if (!t || t.waiting || (!t.done && !t.failed)) return;
+  const at = Number(t.started) || 0;
+  if (!at || at === seenTraceAt) return;
+  seenTraceAt = at;
+  saveTraceHist({ at: at, route: (t.route || []).slice(), failed: !!t.failed, note: t.note || "", snrs: t.snrs || [], heardHops: t.heardHops || 0, turnAt: t.turnAt || 0, finalSnr: t.finalSnr });
+}
+function repeaters() {
+  return ((S && S.radio && S.radio.contacts) || []).filter((c) => c.type === 2 || c.type === 3);
+}
+function startTraceMap() {
+  tracePick = { hops: [] };
+  show("map");
+  paintTracePick();
+  drawNodes();
+}
+function addTraceHop(c) {
+  if (!tracePick || !c) return;
+  if (c.type !== 2 && c.type !== 3) { toast("Trace follows repeaters", c.name || ""); return; }
+  if (tracePick.hops.some((h) => h.key === c.key)) return;
+  tracePick.hops.push({ key: c.key, name: c.name || c.key.slice(0, 8), prefix: hopPrefix(c.key), lat: c.lat, lon: c.lon });
+  paintTracePick();
+  drawNodes();
+}
+function onTraceMarker(key) {
+  if (!tracePick) return;
+  const c = ((S.radio && S.radio.contacts) || []).find((x) => x.key === key);
+  const m = nodeMarkers.get(key);
+  if (m && m.closePopup) m.closePopup();
+  if (c) addTraceHop(c);
+}
+function runTrace(hops) {
+  const list = (hops || []).map((h) => String(h).trim().toLowerCase()).filter(Boolean);
+  if (!list.length) { toast("Add at least one repeater", ""); return; }
+  const width = Math.min(hopBytes(), 2) * 2;
+  for (const h of list) {
+    if (!/^[0-9a-f]+$/.test(h) || h.length !== width) {
+      toast("Each hop must be " + (width / 2) + " bytes of hex", h);
+      return;
+    }
+  }
+  send({ op: "tracepath", hops: list });
+  tracePick = null;
+  show("tools");
+}
+function paintTracePick() {
+  const wrap = document.getElementById("mapwrap");
+  let el = document.getElementById("tracepick");
+  if (window.tracePreview && map) { map.removeLayer(window.tracePreview); window.tracePreview = null; }
+  if (!tracePick || !wrap) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "tracepick";
+    el.className = "trace-pick card";
+    wrap.appendChild(el);
+  }
+  const hops = tracePick.hops;
+  el.innerHTML = "<b>Trace · map</b><p class='small'>Click repeaters in order. " + hops.length + " hop" + (hops.length === 1 ? "" : "s") + ".</p>" +
+    "<ol class='trace-ol'>" + hops.map((h) => "<li>" + esc(h.name) + " <span class='small'>" + esc(h.prefix) + "</span></li>").join("") + "</ol>" +
+    "<div class='row'><button type='button' class='btn' id='traceundo'>Undo</button><button type='button' class='btn' id='traceclear'>Clear</button>" +
+    "<button type='button' class='btn primary' id='tracerun'>Run Trace</button><button type='button' class='btn' id='tracemanual'>Manual</button></div>";
+  el.querySelector("#traceundo").onclick = () => { tracePick.hops.pop(); paintTracePick(); drawNodes(); };
+  el.querySelector("#traceclear").onclick = () => { tracePick.hops = []; paintTracePick(); drawNodes(); };
+  el.querySelector("#tracerun").onclick = () => runTrace(hops.map((h) => h.prefix));
+  el.querySelector("#tracemanual").onclick = () => { tracePick = null; toolPick = "manual"; show("tools"); };
+  if (map && hops.length) {
+    const radio = S.radio || {};
+    const pts = [];
+    if (radio.hasLoc) pts.push([Number(radio.lat), Number(radio.lon)]);
+    hops.forEach((h) => { if (h.lat || h.lon) pts.push([Number(h.lat), Number(h.lon)]); });
+    if (pts.length >= 2) {
+      window.tracePreview = L.polyline(pts, { color: "#e6b15a", weight: 3, dashArray: "6 4" }).addTo(map);
+    }
+  }
+}
+function traceResultHtml(t) {
+  if (!t) return "";
+  const route = t.route || [];
+  const turn = Number(t.turnAt) || 0;
+  const out = route.slice(0, turn + 1);
+  const resolved = resolveHopWalk(out);
+  const snrs = t.snrs || [];
+  const failedAt = t.failed ? Math.min(out.length, Number(t.heardHops) || 0) : -1;
+  const rows = resolved.map((h, i) => {
+    const inn = snrs[i];
+    const outS = snrs[i + 1] != null ? snrs[i + 1] : (i === resolved.length - 1 ? t.finalSnr : null);
+    const bad = failedAt === i;
+    return "<li" + (bad ? " class='bad'" : "") + ">" + esc(h.label) +
+      " <span class='small'>" + esc(h.pref) + (inn != null ? " · SNR in " + Number(inn).toFixed(1) + " dB" : "") +
+      (outS != null ? " · SNR out " + Number(outS).toFixed(1) + " dB" : "") +
+      (bad ? " · no reply" : "") + "</span></li>";
+  }).join("");
+  const ms = t.started && t.done && !t.waiting ? "" : "";
+  const rtt = (t.started && (t.done || t.failed) && S && S.now) ? Math.max(0, Math.round((Number(S.now) - Number(t.started)) / 100) / 10) + " s" : "";
+  return "<div class='card'><b>" + (t.failed ? "Trace timed out" : t.waiting ? "Tracing…" : "Trace result") + "</b>" +
+    (t.note ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
+    (rtt ? "<p class='small'>Round trip " + esc(rtt) + "</p>" : "") +
+    "<ol class='trace-ol'>" + rows + "</ol></div>";
+}
+function renderTools() {
+  noteTraceResult();
+  const reps = repeaters();
+  const q = (toolPick === "find" || toolPick === "discover") ? "" : "";
+  const pick = (toolPick === "find" || toolPick === "discover")
+    ? "<div class='card'><b>" + (toolPick === "find" ? "Find route" : "Discover path") + "</b><p class='small'>Choose a contact. The radio searches for a route.</p>" +
+      "<input id='toolq' type='search' placeholder='Search contacts'>" +
+      "<div id='toolcontacts' class='list'></div></div>"
+    : "";
+  const manual = toolPick === "manual"
+    ? "<div class='card'><b>Trace · manual</b><p class='small'>Hop prefixes are " + hopBytes() + " bytes. The trace uses the first " + Math.min(hopBytes(), 2) + ".</p>" +
+      "<input id='tracehex' placeholder='Hex prefixes, comma-separated'>" +
+      "<input id='tracerepq' type='search' placeholder='Search repeaters'>" +
+      "<div id='tracereps'></div><ol id='tracelist' class='trace-ol'></ol>" +
+      "<div class='row'><button type='button' class='btn primary' id='tracerun2'>Run Trace</button><button type='button' class='btn' id='tracemap'>Map mode</button></div></div>"
+    : "";
+  const t = (S.radio && S.radio.trace) || {};
+  const live = (t.waiting || t.done || t.failed) ? traceResultHtml(t) : "";
+  const hist = traceHist.map((h) => "<button type='button' class='tool-card' data-rerun='" + esc((h.route || []).slice(0, (h.turnAt || 0) + 1).join(",")) + "'><b>Trace</b><span class='small'>" +
+    esc((h.route || []).slice(0, 4).join(" ")) + (h.failed ? " · no reply" : "") + "</span></button>").join("");
+  const path = (S.radio && S.radio.path) || {};
+  const pathNote = path.waiting ? "Looking for a route…" : (path.done ? (path.note || ((path.out || []).join(" → ") || "No route")) : "");
+  $("#view").innerHTML = "<div class='pad'><h2>Tools</h2><p class='small'>Map tools. Trace, the packet list, and path search.</p>" +
+    "<div class='tool-grid'>" +
+    "<button type='button' class='tool-card' data-tool='trace-map'><b>Trace</b><span class='small'>Map mode — click repeaters in order</span></button>" +
+    "<button type='button' class='tool-card' data-tool='trace-manual'><b>Trace</b><span class='small'>Manual mode — prefixes or a list</span></button>" +
+    "<button type='button' class='tool-card' data-tool='activity'><b>Activity</b><span class='small'>Packet summary and raw log</span></button>" +
+    "<button type='button' class='tool-card' data-tool='find'><b>Find route</b><span class='small'>Ask the mesh for a path to a contact</span></button>" +
+    "<button type='button' class='tool-card' data-tool='who'><b>Who can hear me?</b><span class='small'>Repeaters in direct range</span></button>" +
+    "<button type='button' class='tool-card' data-tool='discover'><b>Discover path to a contact</b><span class='small'>Path discovery for one contact</span></button>" +
+    "</div>" + pick + manual + live +
+    (pathNote ? "<div class='card'><b>Path search</b><p class='small'>" + esc(pathNote) + "</p></div>" : "") +
+    "<h2>Recent traces</h2>" + (hist || "<p class='small'>None yet.</p>") + "</div>";
+  document.querySelectorAll("[data-tool]").forEach((b) => b.onclick = () => {
+    const k = b.dataset.tool;
+    if (k === "trace-map") startTraceMap();
+    else if (k === "trace-manual") { toolPick = "manual"; renderTools(); }
+    else if (k === "activity") show("activity");
+    else if (k === "who") { send({ op: "discover" }); toast("Asking who can hear this radio", ""); }
+    else { toolPick = k; renderTools(); }
+  });
+  document.querySelectorAll("[data-rerun]").forEach((b) => b.onclick = () => {
+    const hops = (b.dataset.rerun || "").split(",").filter(Boolean);
+    runTrace(hops);
+  });
+  const fillContacts = () => {
+    const box = document.getElementById("toolcontacts");
+    const qel = document.getElementById("toolq");
+    if (!box) return;
+    const qv = (qel && qel.value || "").trim().toLowerCase();
+    const list = ((S.radio && S.radio.contacts) || []).filter((c) => !qv || String(c.name || "").toLowerCase().indexOf(qv) >= 0);
+    box.innerHTML = list.slice(0, 40).map((c) => "<button type='button' class='tool-card' data-k='" + esc(c.key) + "'><b>" + esc(c.name || c.key.slice(0, 8)) + "</b></button>").join("");
+    box.querySelectorAll("[data-k]").forEach((b) => b.onclick = () => {
+      send({ op: "path", key: b.dataset.k });
+      toast(toolPick === "find" ? "Finding a route" : "Discovering a path", "");
+      toolPick = "";
+    });
+  };
+  const tq = document.getElementById("toolq");
+  if (tq) { tq.oninput = fillContacts; fillContacts(); }
+  if (toolPick === "manual") wireManualTrace(reps);
+}
+function wireManualTrace(reps) {
+  const chosen = [];
+  const list = document.getElementById("tracelist");
+  const paint = () => {
+    if (!list) return;
+    list.innerHTML = chosen.map((h, i) => "<li>" + esc(h.name) + " <span class='small'>" + esc(h.prefix) + "</span> " +
+      "<button type='button' data-up='" + i + "'>Up</button> <button type='button' data-x='" + i + "'>Remove</button></li>").join("");
+    list.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => {
+      const i = Number(b.dataset.up);
+      if (i > 0) { const x = chosen[i - 1]; chosen[i - 1] = chosen[i]; chosen[i] = x; paint(); }
+    });
+    list.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => { chosen.splice(Number(b.dataset.x), 1); paint(); });
+  };
+  const box = document.getElementById("tracereps");
+  const q = document.getElementById("tracerepq");
+  const fill = () => {
+    if (!box) return;
+    const qv = (q && q.value || "").trim().toLowerCase();
+    box.innerHTML = reps.filter((c) => !qv || String(c.name || "").toLowerCase().indexOf(qv) >= 0).slice(0, 30).map((c) =>
+      "<button type='button' class='btn' data-add='" + esc(c.key) + "'>" + esc(c.name || c.key.slice(0, 8)) + "</button>").join(" ");
+    box.querySelectorAll("[data-add]").forEach((b) => b.onclick = () => {
+      const c = reps.find((x) => x.key === b.dataset.add);
+      if (!c || chosen.some((h) => h.key === c.key)) return;
+      chosen.push({ key: c.key, name: c.name || c.key.slice(0, 8), prefix: hopPrefix(c.key) });
+      paint();
+    });
+  };
+  if (q) q.oninput = fill;
+  fill();
+  const run = document.getElementById("tracerun2");
+  if (run) run.onclick = () => {
+    const typed = (document.getElementById("tracehex").value || "").split(/[\s,]+/).filter(Boolean);
+    runTrace(typed.length ? typed : chosen.map((h) => h.prefix));
+  };
+  const mapb = document.getElementById("tracemap");
+  if (mapb) mapb.onclick = () => startTraceMap();
+}
+
 function show(name) {
   if (screen === "settings" && name !== "settings" && document.querySelector(".set-sec.dirty")) {
     if (!confirm("Settings has unsaved changes. Leave without saving?")) return;
   }
   screen = name;
   history.replaceState(null, "", "#" + name);
-  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.s === name));
+  syncPane();
   const wrap = document.getElementById("mapwrap");
   const view = document.getElementById("view");
   if (name === "map") {
@@ -4062,7 +4438,13 @@ function show(name) {
     render();
   }
 }
+window.addEventListener("hashchange", () => {
+  const next = normalizeScreen((location.hash || "#map").slice(1));
+  if (next !== screen) show(next);
+});
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => show(b.dataset.s));
+const settingsBtn = document.getElementById("settingsbtn");
+if (settingsBtn) settingsBtn.onclick = () => show("settings");
 window.addEventListener("beforeunload", (ev) => {
   if (!document.querySelector(".set-sec.dirty")) return;
   ev.preventDefault();

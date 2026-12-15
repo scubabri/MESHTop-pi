@@ -634,18 +634,33 @@ static void onPacketText(const std::string &text) {
   if ((!pl || !pl->isObj()) && data->find("decoded_json") && data->find("decoded_json")->isStr()) {
     if (Json::parse(data->find("decoded_json")->s, decodedStr) && decodedStr.isObj()) pl = &decodedStr;
   }
-  if (pl && pl->isObj()) {
-    p.pubKey = js(*pl, "pubKey");
-    p.name = js(*pl, "name");
-    p.channel = js(*pl, "channel");
-    p.sender = js(*pl, "sender");
-    p.text = js(*pl, "text");
-    double la = jn(*pl, "lat"), lo = jn(*pl, "lon");
-    if (!std::isnan(la) && validLL(la, lo)) {
-      p.hasLoc = true;
-      p.lat = la;
-      p.lon = lo;
+  auto takePayload = [&](const Json &src) {
+    if (p.pubKey.empty()) p.pubKey = js(src, "pubKey");
+    if (p.name.empty()) p.name = js(src, "name");
+    if (p.channel.empty()) p.channel = js(src, "channel");
+    if (p.sender.empty()) p.sender = js(src, "sender");
+    if (p.text.empty()) p.text = js(src, "text");
+    if (!p.hasLoc) {
+      double la = jn(src, "lat"), lo = jn(src, "lon");
+      if (!std::isnan(la) && validLL(la, lo)) {
+        p.hasLoc = true;
+        p.lat = la;
+        p.lon = lo;
+      }
     }
+    if (p.typeName.empty() || p.typeName == "UNKNOWN" || p.typeName == "GRP_TXT") {
+      std::string kind = js(src, "type");
+      if (kind == "CHAN") p.typeName = "GRP_TXT";
+    }
+  };
+  if (pl && pl->isObj()) {
+    takePayload(*pl);
+    const Json *inner = pl->find("payload");
+    if (inner && inner->isObj() && p.channel.empty() && p.text.empty()) takePayload(*inner);
+  }
+  if (p.channel.empty() && p.text.empty() && data->find("decoded_json") && data->find("decoded_json")->isStr()) {
+    Json decodedStr;
+    if (Json::parse(data->find("decoded_json")->s, decodedStr) && decodedStr.isObj()) takePayload(decodedStr);
   }
   double rssi = jn(*data, "rssi");
   if (!std::isnan(rssi)) {
