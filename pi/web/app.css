@@ -64,9 +64,9 @@ body.path-view .map-clear { visibility: hidden; }
 }
 .path-banner .path-banner-text { flex: 1 1 180px; font-size: 13px; }
 .hop-badge, .path-end, .path-arrow {
-  background: #1a1408; color: #ffb020; border: 1px solid #ffb020; border-radius: 8px;
-  padding: 2px 6px; font-size: 12px; font-weight: 700; white-space: nowrap;
-  box-shadow: 0 1px 4px #000a;
+  background: #1a1408; color: #ffb020; border: 1px solid #ffb020; border-radius: 7px;
+  padding: 1px 4px; font-size: 10px; font-weight: 650; white-space: nowrap;
+  box-shadow: 0 1px 3px #000a;
 }
 .path-end.you { background: #10281d; color: #3dbe7a; border-color: #3dbe7a; }
 .hop-badge.gap { border-style: dashed; color: #e8eef6; }

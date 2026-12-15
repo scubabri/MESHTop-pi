@@ -3112,39 +3112,105 @@ function hopCandidates() {
   });
   return out;
 }
+function prefixMatch(key, pref) {
+  const k = String(key || "").toLowerCase();
+  const p = String(pref || "").toLowerCase();
+  if (!p || p.length % 2 !== 0) return false;
+  return k.slice(0, p.length) === p;
+}
+function hopKm(a, b) {
+  if (!a || !b) return Infinity;
+  return miles(a, b) * 1.609344;
+}
+function slotFrom(n, pref, from) {
+  const at = [Number(n.lat), Number(n.lon)];
+  return {
+    pref: pref, name: n.name, dash: false, at: at, km: from ? hopKm(from, at) : null, key: n.key, names: [],
+    role: n.role || "", radioAt: n.radioAt || 0, dirSeen: n.dirSeen || 0
+  };
+}
+function blankHop(pref, names) {
+  return { pref: pref, name: "", dash: true, at: null, km: null, ambiguous: !!(names && names.length), names: names || [] };
+}
+function outAndBack(prev, cand, next) {
+  const ab = hopKm(prev, next);
+  if (ab > 4) return false;
+  return hopKm(prev, cand) > 25 && hopKm(cand, next) > 25;
+}
 function resolveOrdered(prefixes, inbound) {
   const pool = hopCandidates();
   const list = (prefixes || []).map((p) => String(p || "").toLowerCase()).filter(Boolean);
-  const slots = list.map((p) => ({ pref: p, name: "", dash: true, at: null, km: null, names: [] }));
+  const slots = list.map((p) => blankHop(p));
+  const used = new Set();
   let at = radioPoint();
   let anchorOk = !!at;
   const order = [];
   for (let i = 0; i < list.length; i++) order.push(inbound ? list.length - 1 - i : i);
   order.forEach((i) => {
     const p = list[i];
-    const all = pool.filter((n) => n.key.indexOf(p) === 0);
-    const near = anchorOk && at ? all.filter((n) => n.hasLoc && miles(at, [n.lat, n.lon]) <= HOP_MI) : [];
-    if (near.length === 1) {
-      const km = miles(at, [near[0].lat, near[0].lon]) * 1.609344;
-      slots[i] = { pref: p, name: near[0].name, dash: false, at: [near[0].lat, near[0].lon], km: km, key: near[0].key, names: [], role: near[0].role || "", radioAt: near[0].radioAt || 0, dirSeen: near[0].dirSeen || 0 };
+    const all = pool.filter((n) => prefixMatch(n.key, p));
+    const located = anchorOk && at ? all.filter((n) => n.hasLoc && hopKm(at, [n.lat, n.lon]) <= 50) : [];
+    const fresh = located.filter((n) => !used.has(n.key));
+    if (fresh.length === 1) {
+      slots[i] = slotFrom(fresh[0], p, at);
+      used.add(fresh[0].key);
       at = slots[i].at.slice();
       anchorOk = true;
       return;
     }
-    const names = (near.length > 1 ? near : all).slice(0, 3).map((n) => n.name).filter(Boolean);
-    if (near.length > 1 || all.length > 1) {
-      slots[i] = { pref: p, name: "", dash: true, at: null, km: null, ambiguous: true, names: names };
+    if (located.length && !fresh.length) {
+      slots[i] = blankHop(p, located.slice(0, 3).map((n) => n.name).filter(Boolean));
+      return;
+    }
+    const names = (located.length > 1 ? located : all).slice(0, 3).map((n) => n.name).filter(Boolean);
+    if (located.length > 1 || all.length > 1) {
+      slots[i] = blankHop(p, names);
       anchorOk = false;
       return;
     }
-    if (all.length === 1 && !all[0].hasLoc) {
-      slots[i] = { pref: p, name: all[0].name, dash: true, at: null, km: null, noLoc: true, names: [], role: all[0].role || "", radioAt: all[0].radioAt || 0, dirSeen: all[0].dirSeen || 0 };
+    if (all.length === 1 && !all[0].hasLoc && !used.has(all[0].key)) {
+      slots[i] = { pref: p, name: all[0].name, dash: true, at: null, km: null, noLoc: true, names: [], key: all[0].key, role: all[0].role || "", radioAt: all[0].radioAt || 0, dirSeen: all[0].dirSeen || 0 };
+      used.add(all[0].key);
       anchorOk = false;
       return;
     }
-    slots[i] = { pref: p, name: "", dash: true, at: null, km: null, names: [] };
+    slots[i] = blankHop(p);
     anchorOk = false;
   });
+  const you = radioPoint();
+  const before = inbound ? null : you;
+  const after = inbound ? you : null;
+  const side = (i, dir, endPt) => {
+    for (let j = i + dir; j >= 0 && j < slots.length; j += dir) {
+      if (slots[j].at && !slots[j].dash && slots[j].key) return slots[j].at;
+    }
+    return endPt;
+  };
+  for (let i = 0; i < slots.length; i++) {
+    const prev = side(i, -1, before);
+    const next = side(i, 1, after);
+    if (!prev || !next) continue;
+    const opts = pool.filter((n) => {
+      if (!n.hasLoc || !prefixMatch(n.key, slots[i].pref)) return false;
+      const pt = [n.lat, n.lon];
+      if (hopKm(pt, prev) > 50 || hopKm(pt, next) > 50) return false;
+      if (outAndBack(prev, pt, next)) return false;
+      const owner = slots.findIndex((s) => s.key === n.key && !s.dash);
+      return owner < 0 || owner === i;
+    });
+    const cur = slots[i];
+    const curOk = cur.at && cur.key && !cur.dash && opts.some((n) => n.key === cur.key);
+    if (curOk) continue;
+    if (opts.length === 1) {
+      if (cur.key && cur.key !== opts[0].key) used.delete(cur.key);
+      slots[i] = slotFrom(opts[0], slots[i].pref, prev);
+      used.add(opts[0].key);
+    } else if (cur.at) {
+      if (cur.key) used.delete(cur.key);
+      const names = opts.slice(0, 3).map((n) => n.name).filter(Boolean);
+      slots[i] = blankHop(slots[i].pref, names);
+    }
+  }
   return slots;
 }
 function hopRow(h) {
@@ -3238,7 +3304,6 @@ function enterPathView(spec) {
     resolved.forEach((h, i) => items.push({ kind: "hop", n: i + 1, label: h.dash ? "??" : (h.name || h.pref), at: h.at, dash: h.dash, pref: h.pref }));
     items.push({ kind: "end", label: who, at: senderAt, dash: !senderAt });
   }
-  fillGapPoints(items);
   const bytes = spec.hashBytes || (hops[0] ? Math.round(String(hops[0]).length / 2) : 0);
   const chain = items.map((it) => it.kind === "hop" ? (it.n + " " + it.label) : it.label).join(" → ");
   const bannerText = (spec.kind || "Message path") + ": " + chain + " · " + resolved.length + " hop" + (resolved.length === 1 ? "" : "s") + (bytes ? " · " + bytes + "-byte" : "");
@@ -3276,23 +3341,44 @@ function enterPathView(spec) {
     }
     clearPathLayer();
     const group = L.layerGroup();
-    for (let i = 0; i < items.length - 1; i++) {
-      const a = items[i], b = items[i + 1];
-      if (!a.at || !b.at) continue;
-      const dashed = a.dash || b.dash || a.gap || b.gap;
-      L.polyline([a.at, b.at], { color: "#ffb020", weight: 7, opacity: 1, dashArray: dashed ? "12 8" : null, pane: "pathfocus", interactive: false, className: "path-focus-line" }).addTo(group);
-      const mid = [a.at[0] + (b.at[0] - a.at[0]) * 0.62, a.at[1] + (b.at[1] - a.at[1]) * 0.62];
-      const deg = bearingDeg(a.at, b.at);
-      L.marker(mid, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-arrow-wrap", html: "<div class='path-arrow' style='transform:rotate(" + deg.toFixed(0) + "deg)'>▲</div>", iconSize: [16, 16], iconAnchor: [8, 8] }) }).addTo(group);
-    }
+    const known = [];
+    let run = 0;
+    const flushRun = (nextAt) => {
+      const prev = known.length ? known[known.length - 1] : null;
+      if (run && prev && prev.at && nextAt) {
+        const mid = [prev.at[0] + (nextAt[0] - prev.at[0]) * 0.5, prev.at[1] + (nextAt[1] - prev.at[1]) * 0.5];
+        L.polyline([prev.at, nextAt], { color: "#ffb020", weight: 1.5, opacity: 0.55, dashArray: "5 6", pane: "pathfocus", interactive: false, className: "path-focus-line gap" }).addTo(group);
+        const deg = bearingDeg(prev.at, nextAt);
+        L.marker(mid, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-arrow-wrap", html: "<div class='path-arrow' style='transform:rotate(" + deg.toFixed(0) + "deg)'>▲</div>", iconSize: [12, 12], iconAnchor: [6, 6] }) }).addTo(group);
+        L.marker(mid, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "hop-badge-wrap", html: "<div class='hop-badge gap'>" + run + " unknown hop" + (run === 1 ? "" : "s") + "</div>", iconSize: [8, 8], iconAnchor: [4, 16] }) }).addTo(group);
+      }
+      run = 0;
+    };
     items.forEach((it) => {
-      if (!it.at) return;
+      const knownHop = it.kind === "hop" && it.at && !it.dash;
+      const knownEnd = it.kind !== "hop" && it.at;
+      if (knownHop || knownEnd) {
+        const hadRun = run > 0;
+        flushRun(it.at);
+        const prev = known.length ? known[known.length - 1] : null;
+        if (!hadRun && prev && prev.at && hopKm(prev.at, it.at) >= 0.05) {
+          L.polyline([prev.at, it.at], { color: "#ffb020", weight: 2.5, opacity: 0.8, pane: "pathfocus", interactive: false, className: "path-focus-line" }).addTo(group);
+          const mid = [prev.at[0] + (it.at[0] - prev.at[0]) * 0.62, prev.at[1] + (it.at[1] - prev.at[1]) * 0.62];
+          const deg = bearingDeg(prev.at, it.at);
+          L.marker(mid, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-arrow-wrap", html: "<div class='path-arrow' style='transform:rotate(" + deg.toFixed(0) + "deg)'>▲</div>", iconSize: [12, 12], iconAnchor: [6, 6] }) }).addTo(group);
+        }
+        known.push(it);
+        return;
+      }
+      if (it.kind === "hop") run++;
+    });
+    flushRun(null);
+    known.forEach((it) => {
       if (it.kind === "hop") {
-        const cls = it.dash || it.gap ? "hop-badge gap" : "hop-badge";
-        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "hop-badge-wrap", html: "<div class='" + cls + "'>" + it.n + " " + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 22] }) }).addTo(group);
+        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "hop-badge-wrap", html: "<div class='hop-badge'>" + it.n + " " + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 14] }) }).addTo(group);
       } else {
         const cls = it.kind === "you" ? "path-end you" : "path-end";
-        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-end-wrap", html: "<div class='" + cls + "'>" + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 22] }) }).addTo(group);
+        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-end-wrap", html: "<div class='" + cls + "'>" + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 14] }) }).addTo(group);
       }
     });
     group.addTo(map);
