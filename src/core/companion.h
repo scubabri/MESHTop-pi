@@ -314,8 +314,9 @@ class Companion {
   PathDiscovery pathDisc;
   // trace the route to a repeater (along its stored route, then mirrored back to you)
   bool traceRoute(const std::string &key);
-  // CMD_SEND_TRACE_PATH along an explicit hop list (out, then mirrored back).
-  bool traceHops(const std::vector<std::string> &hops);
+  // CMD_SEND_TRACE_PATH. bytes is 1, 2, or 3 (0 = take it from the hop text).
+  // mirror adds the return trip; a pasted round-trip is sent as given.
+  bool traceHops(const std::vector<std::string> &hops, int bytes = 0, bool mirror = true);
   // your radio's counters (three small requests); results land in `stats`
   void requestStats();
   // ask every repeater/sensor in direct range to answer; results arrive in `discovery` for 20 s

@@ -311,16 +311,38 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 }
 .tool-card:hover { border-color: var(--amber); }
 .trace-pick {
-  position: absolute; left: 12px; bottom: 16px; z-index: 500; width: min(360px, calc(100% - 24px));
-  padding: 10px 12px;
+  position: absolute; left: 56px; top: 52px; z-index: 800; width: min(640px, calc(100% - 180px));
+  padding: 8px 10px; pointer-events: auto;
+}
+.hop-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; margin-bottom: 8px; }
+.hop-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: #3a2c12; color: var(--amber); border: 1px solid var(--amber); border-radius: 999px; padding: 2px 8px;
+}
+.hop-chip button { background: transparent; border: 0; color: var(--text); padding: 0 0 0 4px; font-size: 14px; }
+.hop-chip.dashed { background: transparent; color: var(--muted); border-style: dashed; }
+#hashsize button.on { border-color: var(--amber); color: var(--amber); }
+#tracehex { width: 100%; min-height: 4.5em; }
+.hop-arrow { color: var(--muted); }
+.leaflet-marker-icon.node-pin { overflow: visible; }
+.node-badge { position: relative; }
+.node-badge.trace-on {
+  background: #e6b15a !important;
+  box-shadow: 0 0 0 3px #e6b15a, 0 0 0 6px #141c26;
+}
+.node-badge .trace-num {
+  position: absolute; top: -6px; right: -6px; z-index: 2;
+  background: #e6b15a; color: #1a1204; border-radius: 99px;
+  min-width: 16px; height: 16px; font-size: 11px; font-weight: 700; font-style: normal;
+  display: flex; align-items: center; justify-content: center;
+}
+.node-badge.trace-start { box-shadow: 0 0 0 3px #39d0ff; }
+.node-badge.trace-start::after {
+  content: "Start"; position: absolute; left: 50%; top: calc(100% + 2px); transform: translateX(-50%);
+  color: #39d0ff; font-size: 10px; font-weight: 700; letter-spacing: .04em; white-space: nowrap;
 }
 .trace-ol { margin: 6px 0; padding-left: 1.2em; }
 .trace-ol .bad { color: var(--red); }
-.trace-pin { position: relative; display: inline-block; }
-.trace-pin > b {
-  position: absolute; top: -6px; right: -6px; background: var(--amber); color: #1a1204;
-  border-radius: 99px; min-width: 16px; height: 16px; font-size: 11px; line-height: 16px; text-align: center;
-}
 .map-tools-btn { display: none; }
 .chan-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .chan-titles { flex: 1; min-width: 0; }
@@ -529,6 +551,7 @@ dd { margin: 0; }
   .map-feed { top: 126px; max-height: min(36vh, calc(100% - 140px)); }
   .map-feed:not(.menu-open) { max-height: min(32vh, calc(100% - 100px)); }
   #toasts { top: auto; bottom: 66px; right: 8px; left: 8px; max-width: none; }
+  .trace-pick { top: auto; bottom: 72px; left: 8px; right: 8px; width: auto; }
   .savebar { bottom: 66px; }
   .toast { max-width: none; }
   dl { grid-template-columns: 1fr; }

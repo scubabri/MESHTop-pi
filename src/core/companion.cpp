@@ -912,7 +912,7 @@ bool Companion::traceRoute(const std::string &key) {
   return true;
 }
 
-bool Companion::traceHops(const std::vector<std::string> &hops) {
+bool Companion::traceHops(const std::vector<std::string> &hops, int bytes, bool mirror) {
   trace = TraceRun();
   if (state != R_READY || hops.empty()) {
     trace.failed = trace.done = true;
@@ -920,14 +920,23 @@ bool Companion::traceHops(const std::vector<std::string> &hops) {
     if (onChange) onChange();
     return false;
   }
-  int width = 1;
-  if (!hops[0].empty()) width = (int)(hops[0].size() / 2);
+  int width = bytes;
+  if (width < 1 || width > 3) width = hops[0].empty() ? 1 : (int)(hops[0].size() / 2);
   if (width < 1) width = 1;
-  if (width > 2) width = 2;  // the trace flags only carry a 1- or 2-byte hash
+  if (width > 3) width = 3;
+  for (auto &h : hops) {
+    if ((int)h.size() != width * 2) {
+      trace.failed = trace.done = true;
+      trace.note = "Each hop must be " + std::to_string(width) + " bytes";
+      if (onChange) onChange();
+      return false;
+    }
+  }
   TraceTry way;
   way.route = hops;
   way.turnAt = (int)hops.size() - 1;
-  if (hops.size() > 1)
+  if (!mirror && hops.size() >= 3 && hops.front() == hops.back()) way.turnAt = (int)hops.size() / 2;
+  if (mirror && hops.size() > 1)
     for (int i = (int)hops.size() - 2; i >= 0; --i) way.route.push_back(hops[i]);
   way.width = width;
   way.viaSaved = true;
@@ -1013,7 +1022,8 @@ void Companion::sendTrace(const TraceTry &way) {
   cmd.bytes = {CMD_SEND_TRACE_PATH};
   for (int i = 0; i < 4; i++) cmd.bytes.push_back((uint8_t)(trace.tag >> (8 * i)));
   for (int i = 0; i < 4; i++) cmd.bytes.push_back(0);  // auth code (unused for public traces)
-  cmd.bytes.push_back(width == 2 ? 1 : 0);              // flags: log2 hash width
+  // Same codes as path hash mode: 0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes.
+  cmd.bytes.push_back(width <= 1 ? 0 : width == 2 ? 1 : 2);
   std::string shown;
   for (auto &h : route) {
     for (size_t i = 0; i + 1 < h.size(); i += 2) cmd.bytes.push_back((uint8_t)strtol(h.substr(i, 2).c_str(), nullptr, 16));
@@ -1579,7 +1589,9 @@ void Companion::frame(const uint8_t *d, size_t n) {
       if (n < 12) return;
       uint8_t plen = d[2], sz = d[3] & 3;
       uint32_t tag = u32(d + 4);
-      int hops = plen >> sz;
+      int hashSize = (int)sz + 1;  // 1, 2, or 3 bytes, matching the path hash mode
+      if (hashSize > 3) hashSize = 3;
+      int hops = hashSize ? (int)plen / hashSize : 0;
       if (!trace.waiting || tag != trace.tag || n < (size_t)(12 + plen + hops + 1)) return;
       trace.snrs.clear();
       for (int i = 0; i < hops; i++) trace.snrs.push_back((int8_t)d[12 + plen + i] / 4.0f);

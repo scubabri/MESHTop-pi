@@ -1506,7 +1506,8 @@ static void handleCmd(const Json &j) {
     if (a && a->isArr())
       for (auto &x : a->a)
         if (x.isStr() && !x.s.empty()) hops.push_back(x.s);
-    if (!radio.traceHops(hops)) toast(false, radio.trace.note.empty() ? "Can't trace that route" : radio.trace.note);
+    if (!radio.traceHops(hops, j.intv("bytes", 0), j.boolv("mirror", true)))
+      toast(false, radio.trace.note.empty() ? "Can't trace that route" : radio.trace.note);
     return;
   }
   if (op == "discover") {

@@ -224,6 +224,30 @@ def main():
         check(cdp.ev("!!document.querySelector('.leaflet-popup-content')") is True, "node popup stays open across updates")
         cdp.ev("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true}))")
         check(cdp.ev("(() => { var open = false; nodeMarkers.forEach(function (m) { if (m.isPopupOpen && m.isPopupOpen()) open = true; }); return open; })()") is False, "esc closes the popup")
+        picked = cdp.ev("""(() => {
+          tracePick = {hops: []};
+          paintTracePick();
+          var n = (nodes || []).find(function (x) { return x[2] === 'repeater' && nodeMarkers.get(x[0]); });
+          if (!n) return {missing: true};
+          onTraceMarker(n[0]);
+          var badge = document.querySelector('.node-badge.trace-on .trace-num');
+          var once = {num: badge && badge.textContent, hops: tracePick.hops.length};
+          onTraceMarker(n[0]);
+          var gone = !document.querySelector('.node-badge.trace-on') && tracePick.hops.length === 0;
+          tracePick = null;
+          paintTracePick();
+          drawNodes();
+          var one = parseTracePaste('3d,3f,6f,97,0f,e3,f3,e3,0f,97,6f,3f,3d');
+          var two = parseTracePaste('3d92,3f89,6fe4,97e7,e351,97e7,6fe4,3f89,3d92');
+          var three = parseTracePaste('3d92a1,3f8902,6fe403,97e704,e35105,97e704,6fe403,3f8902,3d92a1');
+          var mixed = parseTracePaste('3d,3d92');
+          var spaced = parseTracePaste('3D\\n3f 6f');
+          return {missing: false, once: once, gone: gone, one: one.hops.length, two: two.hops.length, three: three.hops.length, mixed: mixed.error || '', spaced: spaced.hops.length};
+        })()""")
+        check(picked and not picked.get("missing") and picked.get("once", {}).get("num") == "1" and picked.get("once", {}).get("hops") == 1 and picked.get("gone") is True,
+              f"trace map click selects a repeater and a second click clears it ({picked})")
+        check(picked and picked.get("one") == 13 and picked.get("two") == 9 and picked.get("three") == 9 and picked.get("mixed") and picked.get("spaced") == 3,
+              f"pasted 1-byte, 2-byte, and 3-byte traces parse ({picked})")
         check(cdp.ev("!!document.querySelector('#mapfilter')") is True, "map filter panel")
         zoom = cdp.ev("""(() => {
           var before = map.getZoom();

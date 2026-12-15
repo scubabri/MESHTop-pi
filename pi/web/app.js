@@ -24,6 +24,7 @@ let meshTab = "chats";
 let publicStream = false;
 let chatFocus = false;
 let tracePick = null;
+let traceNote = "";
 let detailKey = "";
 let chanPage = "";
 let pathDialog = false;
@@ -1455,7 +1456,11 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     m._meshHtml = html;
     m._meshIcon = iconHtml;
     m._meshKey = key;
-    m.on("click", () => onTraceMarker(m._meshKey));
+    m.on("click", () => {
+      if (!tracePick) return;
+      m.closePopup();
+      onTraceMarker(m._meshKey);
+    });
     m.addTo(layer);
     markers.set(key, m);
     return;
@@ -1786,10 +1791,7 @@ function drawNodes() {
     const dist = miles(center, ll).toFixed(1);
     const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
     let icon = badge(kind, name, hit, mode === "scope", mode === "path");
-    if (tracePick) {
-      const n = tracePick.hops.findIndex((h) => h.key === key);
-      if (n >= 0) icon = "<span class='trace-pin'>" + icon + "<b>" + (n + 1) + "</b></span>";
-    }
+    icon = traceMarkIcon(icon, key);
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
       "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true," +
       ((S.myNodes || []).some((n) => n.key === key) ? "false" : "true") + ")\">" +
@@ -1806,7 +1808,7 @@ function drawNodes() {
     if (ll) {
       const name = self.selfName || "Your radio";
       const html = "<b>" + esc(name) + "</b><br>companion";
-      keepMarker(nodeMarkers, layerNodes, self.selfKey, ll, badge("companion", name, false), html);
+      keepMarker(nodeMarkers, layerNodes, self.selfKey, ll, traceMarkIcon(badge("companion", name, false), self.selfKey), html);
       seen.add(self.selfKey);
       rememberShown(self.selfKey, ll);
     }
@@ -4508,9 +4510,61 @@ function hopBytes() {
   const n = Number(S && S.radio && S.radio.pathHashBytes) || 1;
   return n < 1 ? 1 : n > 3 ? 3 : n;
 }
-function hopPrefix(key) {
-  const n = Math.min(hopBytes(), 2);
+function hopPrefix(key, bytes) {
+  let n = bytes == null ? hopBytes() : Number(bytes);
+  if (!(n >= 1)) n = 1;
+  if (n > 3) n = 3;
   return String(key || "").slice(0, n * 2).toLowerCase();
+}
+function traceCandidates() {
+  const out = [];
+  const seen = {};
+  const add = (key, name, lat, lon) => {
+    const id = String(key || "").toLowerCase();
+    if (!id || seen[id] || !finiteLL([lat, lon])) return;
+    seen[id] = 1;
+    out.push({ key: key, name: name || id.slice(0, 8), lat: Number(lat), lon: Number(lon) });
+  };
+  (nodes || []).forEach((n) => {
+    const kind = stationKind(n[2]);
+    if (kind === "repeater" || kind === "room") add(n[0], n[1], n[3], n[4]);
+  });
+  ((S.radio && S.radio.contacts) || []).forEach((c) => {
+    if (c.type === 2 || c.type === 3) add(c.key, c.name, c.lat, c.lon);
+  });
+  return out;
+}
+function resolveTracePrefixes(prefs) {
+  const radio = (S && S.radio) || {};
+  let at = radio.hasLoc && finiteLL([radio.lat, radio.lon]) ? [Number(radio.lat), Number(radio.lon)]
+    : (S && S.center && finiteLL(S.center) ? [Number(S.center[0]), Number(S.center[1])] : null);
+  const known = traceCandidates();
+  return (prefs || []).map((pref) => {
+    const p = String(pref || "").toLowerCase();
+    const miss = { pref: p, label: "?? " + p, dash: true, key: "", lat: null, lon: null };
+    if (!at || !p) return miss;
+    const hits = known.filter((n) => String(n.key).toLowerCase().indexOf(p) === 0 && miles(at, [n.lat, n.lon]) <= HOP_MI);
+    if (hits.length !== 1) return miss;
+    at = [hits[0].lat, hits[0].lon];
+    return { pref: p, label: hits[0].name || p, dash: false, key: hits[0].key, lat: hits[0].lat, lon: hits[0].lon };
+  });
+}
+function parseTracePaste(text, overrideBytes) {
+  const raw = String(text || "").split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!raw.length) return { hops: [], bytes: overrideBytes || 0, error: "" };
+  let size = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i];
+    if (!/^[0-9a-f]+$/.test(t) || (t.length !== 2 && t.length !== 4 && t.length !== 6))
+      return { hops: [], bytes: 0, error: "Each hop is 2, 4, or 6 hex characters (" + t + ")" };
+    const b = t.length / 2;
+    if (!size) size = b;
+    else if (b !== size) return { hops: [], bytes: 0, error: "Mixed hash sizes. Use all 1-byte, all 2-byte, or all 3-byte." };
+  }
+  const force = Number(overrideBytes) || 0;
+  if (force && force !== size)
+    return { hops: [], bytes: size, error: "That paste is " + size + "-byte, but " + force + "-byte is selected." };
+  return { hops: resolveTracePrefixes(raw), bytes: size, error: "" };
 }
 function resolveHopWalk(prefixes) {
   const radio = (S && S.radio) || {};
@@ -4550,32 +4604,66 @@ function startTraceMap() {
   paintTracePick();
   drawNodes();
 }
-function addTraceHop(c) {
-  if (!tracePick || !c) return;
-  if (c.type !== 2 && c.type !== 3) { toast("Trace follows repeaters", c.name || ""); return; }
-  if (tracePick.hops.some((h) => h.key === c.key)) return;
-  tracePick.hops.push({ key: c.key, name: c.name || c.key.slice(0, 8), prefix: hopPrefix(c.key), lat: c.lat, lon: c.lon });
-  paintTracePick();
-  drawNodes();
+function traceMarkIcon(icon, key) {
+  if (!tracePick) return icon;
+  if (isSelfKey(key)) return icon.replace("node-badge", "node-badge trace-start");
+  const n = tracePick.hops.findIndex((h) => String(h.key).toLowerCase() === String(key).toLowerCase());
+  if (n < 0) return icon;
+  return icon.replace("node-badge", "node-badge trace-on").replace("</span>", "<i class='trace-num'>" + (n + 1) + "</i></span>");
+}
+function mapNode(key) {
+  const k = String(key || "").toLowerCase();
+  const n = (nodes || []).find((x) => String(x[0] || "").toLowerCase() === k);
+  if (!n) return null;
+  return { key: n[0], name: n[1] || String(n[0]).slice(0, 8), role: n[2] || "", lat: Number(n[3]), lon: Number(n[4]), kind: stationKind(n[2]) };
 }
 function onTraceMarker(key) {
   if (!tracePick) return;
-  const c = ((S.radio && S.radio.contacts) || []).find((x) => x.key === key);
-  const m = nodeMarkers.get(key);
-  if (m && m.closePopup) m.closePopup();
-  if (c) addTraceHop(c);
+  if (isSelfKey(key)) return;
+  const node = mapNode(key);
+  const contact = ((S.radio && S.radio.contacts) || []).find((x) => String(x.key).toLowerCase() === String(key).toLowerCase());
+  const kind = node ? node.kind : (contact ? stationKind(["", "companion", "repeater", "room", "sensor"][contact.type] || "") : "unknown");
+  const name = (node && node.name) || (contact && contact.name) || "Node";
+  if (kind !== "repeater" && kind !== "room") {
+    traceNote = "Only repeaters and room servers can relay a trace";
+    toast(traceNote, "");
+    paintTracePick();
+    return;
+  }
+  const rec = {
+    key: (node && node.key) || contact.key,
+    name: name,
+    prefix: hopPrefix((node && node.key) || contact.key),
+    lat: node ? node.lat : Number(contact.lat),
+    lon: node ? node.lon : Number(contact.lon)
+  };
+  const i = tracePick.hops.findIndex((h) => String(h.key).toLowerCase() === String(rec.key).toLowerCase());
+  if (i >= 0) {
+    tracePick.hops.splice(i, 1);
+    traceNote = "Removed " + rec.name;
+    toast(traceNote, "");
+  } else {
+    tracePick.hops.push(rec);
+    traceNote = "Added " + rec.name + " as hop " + tracePick.hops.length;
+    toast(traceNote, "");
+  }
+  paintTracePick();
+  drawNodes();
 }
-function runTrace(hops) {
+function runTrace(hops, opts) {
+  const opt = opts || {};
   const list = (hops || []).map((h) => String(h).trim().toLowerCase()).filter(Boolean);
   if (!list.length) { toast("Add at least one repeater", ""); return; }
-  const width = Math.min(hopBytes(), 2) * 2;
+  let bytes = Number(opt.bytes) || (list[0].length / 2);
+  if (bytes !== 1 && bytes !== 2 && bytes !== 3) { toast("Hash size must be 1, 2, or 3 bytes", ""); return; }
   for (const h of list) {
-    if (!/^[0-9a-f]+$/.test(h) || h.length !== width) {
-      toast("Each hop must be " + (width / 2) + " bytes of hex", h);
+    if (!/^[0-9a-f]+$/.test(h) || h.length !== bytes * 2) {
+      toast("Each hop must be " + bytes + " bytes of hex", h);
       return;
     }
   }
-  send({ op: "tracepath", hops: list });
+  const mirror = opt.mirror !== false;
+  send({ op: "tracepath", hops: list, bytes: bytes, mirror: mirror });
   tracePick = null;
   show("tools");
 }
@@ -4591,21 +4679,36 @@ function paintTracePick() {
     wrap.appendChild(el);
   }
   const hops = tracePick.hops;
-  el.innerHTML = "<b>Trace · map</b><p class='small'>Click repeaters in order. " + hops.length + " hop" + (hops.length === 1 ? "" : "s") + ".</p>" +
-    "<ol class='trace-ol'>" + hops.map((h) => "<li>" + esc(h.name) + " <span class='small'>" + esc(h.prefix) + "</span></li>").join("") + "</ol>" +
-    "<div class='row'><button type='button' class='btn' id='traceundo'>Undo</button><button type='button' class='btn' id='traceclear'>Clear</button>" +
-    "<button type='button' class='btn primary' id='tracerun'>Run Trace</button><button type='button' class='btn' id='tracemanual'>Manual</button></div>";
+  const self = selfRadio();
+  const startName = (self && (self.selfName || "Your radio")) || "Your radio";
+  const chips = hops.map((h, i) => "<span class='hop-chip'><b>" + (i + 1) + ".</b> " + esc(h.name) +
+    "<button type='button' data-rm='" + i + "' aria-label='Remove " + esc(h.name) + "'>×</button></span>").join("<span class='hop-arrow'>→</span>");
+  el.innerHTML = "<div class='hop-strip' id='hopstrip'>Start: " + esc(startName) +
+    (chips ? " <span class='hop-arrow'>→</span> " + chips : " <span class='small'>— click repeaters in order</span>") + "</div>" +
+    (traceNote ? "<p class='small' id='tracestatus'>" + esc(traceNote) + "</p>" : "") +
+    "<div class='row'><button type='button' class='btn' id='traceundo'>Undo last</button><button type='button' class='btn' id='traceclear'>Clear</button>" +
+    "<button type='button' class='btn primary' id='tracerun'>Run trace</button><button type='button' class='btn' id='tracemanual'>Manual</button></div>";
+  el.querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => {
+    tracePick.hops.splice(Number(b.dataset.rm), 1);
+    paintTracePick();
+    drawNodes();
+  });
   el.querySelector("#traceundo").onclick = () => { tracePick.hops.pop(); paintTracePick(); drawNodes(); };
   el.querySelector("#traceclear").onclick = () => { tracePick.hops = []; paintTracePick(); drawNodes(); };
   el.querySelector("#tracerun").onclick = () => runTrace(hops.map((h) => h.prefix));
-  el.querySelector("#tracemanual").onclick = () => { tracePick = null; toolPick = "manual"; show("tools"); };
-  if (map && hops.length) {
-    const radio = S.radio || {};
+  el.querySelector("#tracemanual").onclick = () => { tracePick = null; paintTracePick(); toolPick = "manual"; show("tools"); };
+  if (map) {
     const pts = [];
-    if (radio.hasLoc) pts.push([Number(radio.lat), Number(radio.lon)]);
-    hops.forEach((h) => { if (h.lat || h.lon) pts.push([Number(h.lat), Number(h.lon)]); });
+    if (self && self.hasLoc && finiteLL([self.lat, self.lon])) pts.push([Number(self.lat), Number(self.lon)]);
+    else if (S && S.center && finiteLL(S.center)) pts.push([Number(S.center[0]), Number(S.center[1])]);
+    hops.forEach((h) => { if (finiteLL([h.lat, h.lon])) pts.push([Number(h.lat), Number(h.lon)]); });
     if (pts.length >= 2) {
-      window.tracePreview = L.polyline(pts, { color: "#e6b15a", weight: 3, dashArray: "6 4" }).addTo(map);
+      if (!map.getPane("tracepick")) {
+        const pane = map.createPane("tracepick");
+        pane.style.zIndex = "630";
+        pane.style.pointerEvents = "none";
+      }
+      window.tracePreview = L.polyline(pts, { color: "#e6b15a", weight: 4, pane: "tracepick", interactive: false }).addTo(map);
     }
   }
 }
@@ -4643,11 +4746,15 @@ function renderTools() {
       "<div id='toolcontacts' class='list'></div></div>"
     : "";
   const manual = toolPick === "manual"
-    ? "<div class='card'><b>Trace · manual</b><p class='small'>Hop prefixes are " + hopBytes() + " bytes. The trace uses the first " + Math.min(hopBytes(), 2) + ".</p>" +
-      "<input id='tracehex' placeholder='Hex prefixes, comma-separated'>" +
+    ? "<div class='card' id='tracemanual'><b>Trace · manual</b>" +
+      "<p class='small'>Paste a path, or pick repeaters. Commas, spaces, or new lines. 2, 4, or 6 hex characters per hop.</p>" +
+      "<div class='row' id='hashsize'><button type='button' data-bytes='1'>1-byte</button><button type='button' data-bytes='2'>2-byte</button><button type='button' data-bytes='3'>3-byte</button><span class='small' id='hashdetect'></span></div>" +
+      "<div class='hop-strip' id='hopstrip'></div>" +
+      "<textarea id='tracehex' rows='3' placeholder='3d,3f,6f or 3d92,3f89 or 3d92a1,3f8902'></textarea>" +
+      "<p class='small' id='traceerr' hidden></p>" +
       "<input id='tracerepq' type='search' placeholder='Search repeaters'>" +
-      "<div id='tracereps'></div><ol id='tracelist' class='trace-ol'></ol>" +
-      "<div class='row'><button type='button' class='btn primary' id='tracerun2'>Run Trace</button><button type='button' class='btn' id='tracemap'>Map mode</button></div></div>"
+      "<div id='tracereps'></div>" +
+      "<div class='row'><button type='button' class='btn primary' id='tracerun2'>Run trace</button><button type='button' class='btn' id='tracemap'>Map mode</button></div></div>"
     : "";
   const t = (S.radio && S.radio.trace) || {};
   const live = (t.waiting || t.done || t.failed) ? traceResultHtml(t) : "";
@@ -4695,19 +4802,54 @@ function renderTools() {
   if (tq) { tq.oninput = fillContacts; fillContacts(); }
   if (toolPick === "manual") wireManualTrace(reps);
 }
+let traceManualBytes = 1;
+let traceManualLock = false;
 function wireManualTrace(reps) {
   const chosen = [];
-  const list = document.getElementById("tracelist");
-  const paint = () => {
-    if (!list) return;
-    list.innerHTML = chosen.map((h, i) => "<li>" + esc(h.name) + " <span class='small'>" + esc(h.prefix) + "</span> " +
-      "<button type='button' data-up='" + i + "'>Up</button> <button type='button' data-x='" + i + "'>Remove</button></li>").join("");
-    list.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => {
-      const i = Number(b.dataset.up);
-      if (i > 0) { const x = chosen[i - 1]; chosen[i - 1] = chosen[i]; chosen[i] = x; paint(); }
-    });
-    list.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => { chosen.splice(Number(b.dataset.x), 1); paint(); });
+  traceManualBytes = hopBytes();
+  if (traceManualBytes < 1 || traceManualBytes > 3) traceManualBytes = 1;
+  traceManualLock = false;
+  const strip = document.getElementById("hopstrip");
+  const err = document.getElementById("traceerr");
+  const detect = document.getElementById("hashdetect");
+  const markSize = () => {
+    document.querySelectorAll("#hashsize [data-bytes]").forEach((b) => b.classList.toggle("on", Number(b.dataset.bytes) === traceManualBytes));
+    if (detect) detect.textContent = chosen.length + " hops · " + (traceManualLock ? "override" : "auto");
   };
+  const paint = () => {
+    if (!strip) return;
+    strip.innerHTML = chosen.map((h, i) => "<span class='hop-chip" + (h.dash ? " dashed" : "") + "'><b>" + (i + 1) + ".</b> " + esc(h.label || h.name || h.prefix) +
+      "<button type='button' data-x='" + i + "' aria-label='Remove'>×</button></span>").join("<span class='hop-arrow'>→</span>");
+    strip.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => { chosen.splice(Number(b.dataset.x), 1); paint(); });
+    markSize();
+  };
+  const applyPaste = (force) => {
+    const box = document.getElementById("tracehex");
+    const text = box ? box.value : "";
+    if (!String(text).trim()) {
+      if (err) { err.hidden = true; err.textContent = ""; }
+      paint();
+      return null;
+    }
+    const parsed = parseTracePaste(text, force ? traceManualBytes : 0);
+    if (parsed.error) {
+      if (err) { err.hidden = false; err.textContent = parsed.error; }
+      return parsed;
+    }
+    if (!traceManualLock) traceManualBytes = parsed.bytes || traceManualBytes;
+    chosen.splice(0, chosen.length);
+    parsed.hops.forEach((h) => chosen.push({ prefix: h.pref, label: h.label, name: h.label, dash: h.dash, key: h.key, lat: h.lat, lon: h.lon }));
+    if (err) { err.hidden = true; err.textContent = ""; }
+    paint();
+    return parsed;
+  };
+  document.querySelectorAll("#hashsize [data-bytes]").forEach((b) => b.onclick = () => {
+    traceManualBytes = Number(b.dataset.bytes);
+    traceManualLock = true;
+    applyPaste(true);
+  });
+  const hex = document.getElementById("tracehex");
+  if (hex) hex.oninput = () => { traceManualLock = false; applyPaste(false); };
   const box = document.getElementById("tracereps");
   const q = document.getElementById("tracerepq");
   const fill = () => {
@@ -4717,17 +4859,24 @@ function wireManualTrace(reps) {
       "<button type='button' class='btn' data-add='" + esc(c.key) + "'>" + esc(c.name || c.key.slice(0, 8)) + "</button>").join(" ");
     box.querySelectorAll("[data-add]").forEach((b) => b.onclick = () => {
       const c = reps.find((x) => x.key === b.dataset.add);
-      if (!c || chosen.some((h) => h.key === c.key)) return;
-      chosen.push({ key: c.key, name: c.name || c.key.slice(0, 8), prefix: hopPrefix(c.key) });
+      if (!c) return;
+      const prefix = hopPrefix(c.key, traceManualBytes);
+      const resolved = resolveTracePrefixes([prefix])[0];
+      chosen.push({ prefix: prefix, label: resolved && !resolved.dash ? resolved.label : (c.name || prefix), name: c.name, dash: false, key: c.key, lat: c.lat, lon: c.lon });
+      if (hex) hex.value = chosen.map((h) => h.prefix).join(",");
       paint();
     });
   };
   if (q) q.oninput = fill;
   fill();
+  paint();
   const run = document.getElementById("tracerun2");
   if (run) run.onclick = () => {
-    const typed = (document.getElementById("tracehex").value || "").split(/[\s,]+/).filter(Boolean);
-    runTrace(typed.length ? typed : chosen.map((h) => h.prefix));
+    const parsed = applyPaste(traceManualLock);
+    if (parsed && parsed.error) return;
+    const list = chosen.map((h) => h.prefix);
+    const round = list.length >= 3 && list[0] === list[list.length - 1];
+    runTrace(list, { bytes: traceManualBytes, mirror: !round });
   };
   const mapb = document.getElementById("tracemap");
   if (mapb) mapb.onclick = () => startTraceMap();
