@@ -21,6 +21,11 @@ let seenToast = 0;
 let toastedUpTo = 0;
 let primedToasts = false;
 let meshTab = "chats";
+let publicStream = false;
+let contactTab = "all";
+let manageOpen = false;
+let rowMenuKey = "";
+let repOpen = false;
 let meshCType = "all";
 let meshCHeard = "all";
 let meshCQuery = "";
@@ -323,7 +328,7 @@ function viewSig() {
     const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
     const opaths = olast && olast.paths ? olast.paths.length : 0;
     const favs = (r.contacts || []).reduce((n, c) => n + (c.fav ? 1 : 0), 0);
-    return ["mesh", meshTab, openConv, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
+    return ["mesh", screen, meshTab, openConv, publicStream ? 1 : 0, contactTab, (S.myNodes || []).length, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
       (r.contacts || []).length, favs, (r.discovered || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
@@ -1688,8 +1693,9 @@ function drawNodes() {
     const dist = miles(center, ll).toFixed(1);
     const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
-      "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true)\">My Nodes</button> " +
-      "<button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',false)\">Watch</button>";
+      "<br><button class='btn' onclick=\"watchNode('" + esc(key) + "','" + esc(name).replace(/'/g, "") + "',true," +
+      ((S.myNodes || []).some((n) => n.key === key) ? "false" : "true") + ")\">" +
+      ((S.myNodes || []).some((n) => n.key === key) ? "Unwatch" : "Watch") + "</button>";
     keepMarker(nodeMarkers, layerNodes, key, ll, badge(kind, name, hit, mode === "scope", mode === "path"), html);
   }
   const self = selfRadio();
@@ -1733,10 +1739,11 @@ function drawNodes() {
   applyPinSize();
   paintMapStat();
 }
-window.watchNode = (key, name, mine) => {
-  if (mine) send({ op: "mynode", key, name, on: true });
-  else send({ op: "mention", key, name, on: true });
-  toast(mine ? "Saved to My Nodes" : "Watching " + name, name);
+window.watchNode = (key, name, mine, on) => {
+  const enable = on !== false;
+  if (mine) send({ op: "mynode", key, name, on: enable });
+  else send({ op: "mention", key, name, on: enable });
+  toast(enable ? "Watching " + name : "Stopped watching " + name, name);
 };
 function drawnPaths() {
   let n = streakAnims.filter((a) => !a.revealed).length;
@@ -2271,14 +2278,15 @@ function timeSort(arr, getTs, view) {
 }
 function sortButton(view) {
   const asc = sortPref(view) === "asc";
-  return "<button type='button' class='btn sort-toggle' data-sort='" + view + "'>" + (asc ? "Oldest first" : "Newest first") + "</button>";
+  return "<label class='sort-lab'>Sort<select class='sort-drop' data-sort='" + view + "'>" +
+    "<option value='desc'" + (asc ? "" : " selected") + ">Newest first</option>" +
+    "<option value='asc'" + (asc ? " selected" : "") + ">Oldest first</option></select></label>";
 }
 let forceFollow = "";
 function wireSort(view, rerender) {
-  document.querySelectorAll(".sort-toggle[data-sort='" + view + "']").forEach((b) => b.onclick = (ev) => {
-    ev.preventDefault();
+  document.querySelectorAll(".sort-drop[data-sort='" + view + "']").forEach((b) => b.onchange = (ev) => {
     ev.stopPropagation();
-    setSortPref(view, sortPref(view) === "asc" ? "desc" : "asc");
+    setSortPref(view, b.value === "asc" ? "asc" : "desc");
     forceFollow = view;
     rerender();
     forceFollow = "";
@@ -2789,9 +2797,19 @@ function meshChats(r) {
   const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs");
   if (!openConv && convs[0]) openConv = convs[0].id;
   const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
-    "</b>" + (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
+    "</b>" + (c.channel ? " <span class='small'>channel</span>" : " <span class='small'>direct</span>") +
+    (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
   const conv = (r.convs || []).find((c) => c.id === openConv);
-  const raw = meshShown = mergeMsgs(timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs"));
+  let raw = mergeMsgs(timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs"));
+  if (publicStream && conv && conv.channel) {
+    const key = String(conv.title || "").replace(/^#/, "").toLowerCase();
+    const hist = (S.histories && (S.histories[key] || S.histories[conv.title])) || [];
+    const have = {};
+    raw.forEach((m) => { if (m.text) have[m.text] = 1; });
+    const extra = hist.filter((m) => m && m.text && !have[m.text]);
+    if (extra.length) raw = mergeMsgs(timeSort(raw.concat(extra), (m) => m.ts, "mesh-msgs"));
+  }
+  meshShown = raw;
   const cut = unreadCut(openConv || "", raw);
   let divided = false;
   const msgs = raw.map((m) => {
@@ -2811,7 +2829,13 @@ function meshChats(r) {
     wireMsgRows(shell);
     return null;
   }
-  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") + "</div>" + addContactForm() + side + "</div><div class='thread'><div class='row pad'>" + sortButton("mesh-msgs") + "</div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
+  const openTitle = (conv && conv.title) || "";
+  const muted = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes(openTitle.toLowerCase());
+  return "<div class='split'><div class='side' id='meshside'><div class='pad row'>" + sortButton("mesh-convs") +
+    "<label class='row'><input type='checkbox' id='pubstream'" + (publicStream ? " checked" : "") + "> Public stream</label></div>" + side +
+    "</div><div class='thread'><div class='row pad'><b>" + esc(openTitle || "Chat") + "</b>" +
+    "<button type='button' class='btn' id='mutechan'>" + (muted ? "Unmute alerts" : "Mute alerts") + "</button>" +
+    "<button type='button' class='btn' id='blockedbtn'>Blocked senders</button></div><div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
     "</div><form class='composer' id='say'><input name='text' placeholder='Message' autocomplete='off'><button>Send</button></form>" +
     "<div class='msg-act' id='msgact' hidden></div></div></div>";
 }
@@ -2828,32 +2852,51 @@ function meshContacts(r) {
   };
   const q = meshCQuery.trim().toLowerCase();
   const queryOk = (c) => !q || String(c.name || "").toLowerCase().indexOf(q) >= 0 || String(c.key || "").toLowerCase().indexOf(q) >= 0;
-  const favOk = (c) => !meshCFav || c.fav;
-  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => (meshCType === "all" || String(c.type) === meshCType) && heardOk(c) && favOk(c) && queryOk(c)).map((c) => "<div class='contact'><label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'><b>" + esc(c.name) + "</b></label> <span class='small'>" +
-    ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
-    (c.last ? " · " + ago(c.last) : " · never heard") +
-    "</span><div class='row' style='margin-top:6px'>" +
-    "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
-    "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
-    "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
-    "<button class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button>" +
-    "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
-    "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
-    "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>").join("");
+  const watched = (key) => (S.myNodes || []).some((n) => n.key === key);
+  const tabOk = (c) => {
+    if (contactTab === "fav") return !!c.fav;
+    if (contactTab === "rep") return c.type === 2 || c.type === 3;
+    if (contactTab === "watch") return watched(c.key);
+    return true;
+  };
+  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => heardOk(c) && queryOk(c) && tabOk(c)).map((c) => {
+    const open = rowMenuKey === c.key;
+    const rep = c.type === 2 || c.type === 3;
+    return "<div class='contact'><div class='row'><button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button><b>" + esc(c.name) +
+      "</b> <span class='small'>" + ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") +
+      (watched(c.key) ? " · watched" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
+      (c.last ? " · " + ago(c.last) : " · never heard") + "</span>" +
+      "<button type='button' class='btn' data-act='more' data-k='" + esc(c.key) + "'>More</button></div>" +
+      "<div class='row row-menu'" + (open ? "" : " hidden") + ">" +
+      "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
+      "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
+      "<button class='btn' data-act='watch' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "' data-on='" + (watched(c.key) ? "0" : "1") + "'>" + (watched(c.key) ? "Unwatch" : "Watch") + "</button>" +
+      "<button class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button>" +
+      "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
+      "<button class='btn' data-act='reset' data-k='" + esc(c.key) + "'>Reset path</button>" +
+      (rep ? "<button class='btn' data-act='tools' data-k='" + esc(c.key) + "'>Repeater tools</button>" : "") +
+      "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div></div>";
+  }).join("");
   const found = (r.discovered || []).map((d) => "<div class='contact'><b>" + esc(d.name || d.key.slice(0, 8)) + "</b> <span class='small'>" +
     (["", "companion", "repeater", "room", "sensor"][d.type] || "node") + "</span>" +
     "<div class='row' style='margin-top:6px'><button class='btn' data-act='add' data-k='" + esc(d.key) + "'>Add to contacts</button></div></div>").join("");
   const types = [["all", "All types"], ["1", "Companions"], ["2", "Repeaters"], ["3", "Rooms"], ["4", "Sensors"]];
   const heard = [["all", "Any time"], ["1d", "Heard in 1 day"], ["7d", "Heard in 7 days"], ["30d", "Heard in 30 days"], ["older", "Not heard in 30 days"]];
-  return addContactForm() + "<div class='pad row'>" + sortButton("mesh-contacts") +
-    "<label>Type<select id='mctype'>" + types.map(([v, lab]) => "<option value='" + v + "'" + (meshCType === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
+  const tabs = [["all", "All"], ["fav", "Favourites"], ["rep", "Repeaters"], ["watch", "Watched"]].map(([v, lab]) =>
+    "<button type='button' data-ctab='" + v + "'" + (contactTab === v ? " class='on'" : "") + ">" + lab + "</button>").join("");
+  const quietOn = !!(S.settings && S.settings.alertMyNodes);
+  return addContactForm() + "<div class='pad row' id='ctabs'>" + tabs + "</div>" +
+    "<div class='pad row'>" + sortButton("mesh-contacts") +
     "<label>Last heard<select id='mcheard'>" + heard.map(([v, lab]) => "<option value='" + v + "'" + (meshCHeard === v ? " selected" : "") + ">" + lab + "</option>").join("") + "</select></label>" +
-    "<input id='mcsearch' type='search' placeholder='Search name or key' value='" + esc(meshCQuery) + "' style='flex:1;min-width:9em'>" +
-    "<label class='row'><input type='checkbox' id='mcfavonly'" + (meshCFav ? " checked" : "") + ">Favourites only</label></div>" +
-    "<div class='pad row'><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
+    "<input id='mcsearch' type='search' placeholder='Search name or key' value='" + esc(meshCQuery) + "' style='flex:1;min-width:9em'></div>" +
+    "<div class='pad row'><label class='row'><input type='checkbox' id='mcquiet'" + (quietOn ? " checked" : "") + "> Alert when watched contacts go quiet</label>" +
+    "<label>Quiet after (minutes)<input id='mcquietmin' type='number' value='" + esc((S.settings && S.settings.quietMin) || 60) + "' style='width:5em'></label>" +
+    "<button type='button' class='btn' id='mcmanage'>Manage</button></div>" +
+    "<div class='pad row' id='mcmanagebox'" + (manageOpen ? "" : " hidden") + "><button type='button' class='btn' id='mcbulk'>Delete selected</button>" +
     "<label class='row'>Not heard in <input id='mcdays' type='number' min='1' value='30' style='width:4em'> days <button type='button' class='btn' id='mcstale'>Delete non-favourites</button></label>" +
     "<button type='button' class='btn' id='mcwipe'>Remove all non-favourite contacts</button></div>" +
-    "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts match. The radio is " + esc(r.status || "offline") + ".</div>") + "</div>" +
+    "<div class='list' id='meshcontacts'>" + (rows || "<div class='pad muted'>No contacts match.</div>") + "</div>" +
+    (repOpen ? "<div class='pad'><h2>Repeater</h2>" + meshRepeaters(r) + "</div>" : "") +
     "<div class='pad'><h2>Recently heard, not in contacts</h2><p class='small'>Adverts this radio heard that are not in its contact table.</p></div>" +
     "<div class='list' id='mcfound'>" + (found || "<div class='pad muted'>None right now.</div>") + "</div>";
 }
@@ -3234,12 +3277,50 @@ function wireMesh(r) {
     if (text && openConv) send({ op: "send", conv: openConv, text });
     say.reset();
   };
+  const pub = document.getElementById("pubstream");
+  if (pub) pub.onchange = () => { publicStream = pub.checked; renderMesh(); };
+  const mute = document.getElementById("mutechan");
+  if (mute) mute.onclick = () => {
+    const conv = ((r && r.convs) || []).find((c) => c.id === openConv);
+    const name = (conv && conv.title) || "";
+    if (!name) return;
+    const mutedNow = ((S.settings && S.settings.mutedChannels) || "").toLowerCase().includes(name.toLowerCase());
+    const cur = ((S.settings && S.settings.mutedChannels) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const next = mutedNow ? cur.filter((s) => s.toLowerCase() !== name.toLowerCase()) : cur.concat([name]);
+    if (!S.settings) S.settings = {};
+    S.settings.mutedChannels = next.join(", ");
+    send({ op: "mute", channel: name, on: !mutedNow });
+    renderMesh();
+  };
+  const blocked = document.getElementById("blockedbtn");
+  if (blocked) blocked.onclick = () => show("settings");
+  document.querySelectorAll("#ctabs button").forEach((b) => b.onclick = () => { contactTab = b.dataset.ctab; renderMesh(); });
+  const manage = document.getElementById("mcmanage");
+  if (manage) manage.onclick = () => { manageOpen = !manageOpen; renderMesh(); };
+  const quiet = document.getElementById("mcquiet");
+  if (quiet) quiet.onchange = () => {
+    if (!S.settings) S.settings = {};
+    S.settings.alertMyNodes = quiet.checked;
+    send({ op: "settings", alertMyNodes: quiet.checked });
+  };
+  const qmin = document.getElementById("mcquietmin");
+  if (qmin) qmin.onchange = () => send({ op: "settings", quietMin: Number(qmin.value) || 60 });
   document.querySelectorAll("#meshcontacts button").forEach((b) => b.onclick = () => {
     const k = b.dataset.k;
     if (b.dataset.act === "dm") {
-      meshTab = "chats";
       openConv = "d:" + k.slice(0, 12);
       send({ op: "opendm", key: k });
+      show("chats");
+    } else if (b.dataset.act === "more") {
+      rowMenuKey = rowMenuKey === k ? "" : k;
+      renderMesh();
+    } else if (b.dataset.act === "watch") {
+      const on = b.dataset.on === "1";
+      send({ op: "mynode", key: k, name: b.dataset.name || "", on: on });
+      toast(on ? "Watching " + (b.dataset.name || "contact") : "Stopped watching", "");
+    } else if (b.dataset.act === "tools") {
+      if (repOpen && pickedRepeater === k) repOpen = false;
+      else { pickedRepeater = k; repOpen = true; }
       renderMesh();
     } else if (b.dataset.act === "rename") {
       const nm = (prompt("Name for this contact:", b.dataset.name || "") || "").trim();
