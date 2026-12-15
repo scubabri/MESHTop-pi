@@ -19,8 +19,8 @@ button { cursor: pointer; }
 .app { display: grid; grid-template-columns: 168px 1fr; grid-template-rows: 56px 1fr; height: 100%; }
 header {
   grid-column: 1 / -1;
-  display: flex; align-items: center; gap: 14px;
-  padding: 0 16px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px; min-width: 0; overflow: hidden;
   background: linear-gradient(#16202b, #101820);
   border-bottom: 1px solid var(--line);
 }
@@ -42,10 +42,10 @@ header {
 .clear-traces:hover { border-color: var(--amber); color: var(--amber); }
 .map-clear { display: flex; flex-direction: column; gap: 4px; }
 .map-clear .clear-traces { margin-top: 0; }
-.src { color: var(--muted); font-size: 13px; }
-.grow { flex: 1; }
-.stat, .clock { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
-#wx { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.src { color: var(--muted); font-size: 13px; min-width: 0; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grow { flex: 1; min-width: 8px; }
+.stat, .clock { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; white-space: nowrap; }
+#wx, #ppm { max-width: 22vw; overflow: hidden; text-overflow: ellipsis; }
 .clock { color: var(--text); font-family: "DejaVu Sans Mono", ui-monospace, monospace; }
 nav {
   background: #101820;
@@ -256,10 +256,13 @@ form.row textarea,
 }
 .need-hint { display: none; color: var(--amber); font-size: 11px; font-weight: 650; }
 label.missing .need-hint { display: inline; }
+[hidden] { display: none !important; }
 .need-banner {
   background: #2a220f; border: 1px solid #6b5424; color: var(--text);
   border-radius: 10px; padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
+.need-banner:empty { display: none !important; }
+.set-group { margin: 8px 0 0; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
 .need-banner button {
   background: transparent; border: 0; color: var(--amber); padding: 0; text-decoration: underline;
 }
@@ -300,7 +303,8 @@ label.row { flex-direction: row; align-items: center; color: var(--text); }
 dl { display: grid; grid-template-columns: 180px 1fr; gap: 8px 12px; }
 dt { color: var(--muted); }
 dd { margin: 0; }
-#toasts { position: fixed; right: 16px; top: 68px; z-index: 2000; display: flex; flex-direction: column; gap: 8px; }
+#toasts { position: fixed; right: 16px; top: 68px; z-index: 40; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.toast { pointer-events: auto; }
 .toast {
   background: #1b2633; border: 1px solid var(--line); border-left: 3px solid var(--amber);
   padding: 10px 12px; border-radius: 8px; max-width: 320px; box-shadow: var(--shadow);
@@ -408,13 +412,28 @@ dd { margin: 0; }
 .leaflet-tooltip-left:before { border-left-color: #141c26; }
 .leaflet-tooltip-right:before { border-right-color: #141c26; }
 @media (max-width: 800px) {
-  .app { grid-template-columns: 1fr; grid-template-rows: 56px auto 1fr; }
-  nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
-  nav button { white-space: nowrap; }
+  .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  header { flex-wrap: wrap; row-gap: 4px; }
+  .brand { flex: 0 0 auto; }
+  nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    flex-direction: row; justify-content: space-around; align-items: stretch;
+    border-right: 0; border-top: 1px solid var(--line);
+    padding: 2px 2px calc(2px + env(safe-area-inset-bottom));
+    background: #101820;
+  }
+  nav button {
+    flex: 1 1 0; flex-direction: column; justify-content: center; text-align: center;
+    white-space: nowrap; padding: 8px 2px; font-size: 12px; min-width: 0;
+  }
+  main { padding-bottom: 58px; }
   .split { grid-template-columns: 1fr; }
-  #mapwrap { min-height: 0; }
-  #map { height: calc(100vh - 112px); }
-  .map-feed { max-height: calc(100vh - 112px - 130px); }
-  .map-feed:not(.menu-open) { max-height: min(42vh, calc(100vh - 112px - 130px)); }
+  #mapwrap, #view { min-height: 0; }
+  #map { height: calc(100vh - 64px - 58px); }
+  #mapwrap { min-height: calc(100vh - 64px - 58px); }
+  .map-feed { top: 88px; max-height: min(38vh, calc(100% - 100px)); }
+  .map-feed:not(.menu-open) { max-height: min(32vh, calc(100% - 100px)); }
+  #toasts { top: auto; bottom: 66px; right: 8px; left: 8px; max-width: none; }
+  .toast { max-width: none; }
   dl { grid-template-columns: 1fr; }
 }

@@ -23,7 +23,15 @@ if ! apt-get install -y bluez; then
 fi
 
 jobs="$(nproc 2>/dev/null || echo 1)"
+# The version string is compiled into the binary. A web-only pull leaves make
+# thinking the binary is current, so Status kept showing an older hash.
+rev="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+built="pi/build/.gitrev"
+if [ ! -x pi/build/meshtop-pi ] || [ "$(cat "$built" 2>/dev/null || true)" != "$rev" ]; then
+  rm -f pi/build/meshtop-pi pi/build/meshtop-pi-test
+fi
 make -C pi -j"$jobs"
+printf '%s\n' "$rev" > "$built"
 make -C pi install
 
 if ! id meshtop >/dev/null 2>&1; then

@@ -2,7 +2,18 @@
 const $ = (s) => document.querySelector(s);
 let S = null;
 let nodes = [];
-let screen = (location.hash || "#map").slice(1);
+function normalizeScreen(name) {
+  const alias = {
+    chatter: "chats", mesh: "chats",
+    nodes: "contacts",
+    feed: "activity", packets: "activity",
+    status: "settings"
+  };
+  const n = alias[name] || name || "map";
+  return ["chats", "contacts", "map", "activity", "settings"].indexOf(n) >= 0 ? n : "map";
+}
+let screen = normalizeScreen((location.hash || "#map").slice(1));
+let activityView = "raw";
 let ws;
 let map, layerNodes, layerObs, layerStreaks, tileLayer;
 let mapReady = false;
@@ -272,14 +283,15 @@ function viewSig() {
     const ch = (r.channels || []).map((c) => c.idx + ":" + c.name).join(",");
     return ["settings", s.source, s.server, s.area, s.radiusMi, s.transport, s.serialDevice, s.demo ? 1 : 0,
       s.phoneMode ? 1 : 0, s.mapStyle, s.traceMin, r.state, r.fw, r.fwCode, r.pathHashKnown ? 1 : 0, r.pathHashBytes,
-      r.selfName, r.manualAdd, r.autoaddKnown ? 1 : 0, r.autoaddConfig || 0, r.autoaddMaxHops || 0, r.maxContacts || 0,
+      r.selfName, r.selfKey || "", r.manualAdd, r.autoaddKnown ? 1 : 0, r.autoaddConfig || 0, r.autoaddMaxHops || 0, r.maxContacts || 0,
       r.locPolicy, r.freq, r.sf, r.txPower, ch, (r.contacts || []).length].join("|");
   }
-  if (screen === "packets") {
+  if (screen === "packets" || screen === "activity" || screen === "feed") {
     const last = rawLog.length ? rawLog[rawLog.length - 1].seq : 0;
-    return ["packets", rawLog.length, last, rawSrc, rawType, rawInRadius ? 1 : 0, rawPaused ? 1 : 0, rawOpen, rawQuery].join("|");
+    const f = (S.feed || []).length;
+    return [screen, rawLog.length, last, rawSrc, rawType, rawInRadius ? 1 : 0, rawPaused ? 1 : 0, rawOpen, rawQuery, f, activityView].join("|");
   }
-  if (screen === "feed") {
+  if (screen === "feed-unused") {
     const f = S.feed || [];
     return ["feed", f.length, f[0] ? f[0].ts : 0, (S.groups || []).join("")].join("|");
   }
@@ -300,7 +312,7 @@ function viewSig() {
   if (screen === "nodes") {
     return ["nodes", (S.myNodes || []).map((n) => n.key + ":" + n.status + ":" + n.last).join(",")].join("|");
   }
-  if (screen === "mesh") {
+  if (screen === "mesh" || screen === "chats" || screen === "contacts") {
     const convs = (r.convs || []).map((c) => {
       const msgs = c.msgs || [];
       const last = msgs.length ? msgs[msgs.length - 1] : null;
@@ -419,7 +431,7 @@ function mergePackets(list) {
   }
   trimRawLog();
   if (!added || rawPaused) return;
-  if (screen === "packets") requestPaint();
+  if (screen === "packets" || screen === "activity") requestPaint();
 }
 function trimRawLog() {
   const radio = [];
@@ -586,13 +598,14 @@ function render() {
   if (!S) return;
   const kept = captureFocus();
   const view = document.getElementById("view");
-  if (view) view.classList.toggle("chat-screen", screen === "chatter");
+  if (view) view.classList.toggle("chat-screen", screen === "chats" || screen === "chatter");
   if (screen === "map") renderMap();
-  else if (screen === "feed") renderFeed();
-  else if (screen === "packets") {
-    if (!rawPaused) renderPackets();
-  } else if (screen === "chatter") renderChatter();
-  else if (screen === "nodes") renderNodes();
+  else if (screen === "chats" || screen === "chatter") { meshTab = "chats"; renderMesh(); }
+  else if (screen === "contacts" || screen === "nodes") { meshTab = "contacts"; renderMesh(); }
+  else if (screen === "activity" || screen === "packets") {
+    if (activityView === "summary") renderFeed();
+    else if (!rawPaused) renderPackets();
+  } else if (screen === "feed") renderFeed();
   else if (screen === "mesh") renderMesh();
   else if (screen === "status") renderStatus();
   else if (screen === "settings") renderSettings();
@@ -2682,7 +2695,9 @@ function renderMesh() {
   const followSide = listFollow("meshside", sortPref("mesh-convs") === "asc", "mesh-convs");
   const followContacts = listFollow("meshcontacts", sortPref("mesh-contacts") === "asc", "mesh-contacts");
   const r = S.radio || {};
-  const tabs = ["chats", "contacts", "repeaters", "radio"].map((t) =>
+  if (meshTab === "radio") meshTab = "chats";
+  const bare = screen === "chats" || screen === "contacts" || screen === "chatter" || screen === "nodes";
+  const tabs = bare ? "" : ["chats", "contacts", "repeaters"].map((t) =>
     "<button data-t='" + t + "' class='" + (meshTab === t ? "on" : "") + "'>" + t[0].toUpperCase() + t.slice(1) + "</button>").join("");
   let body = "";
   if (meshTab === "chats") {
@@ -2695,7 +2710,7 @@ function renderMesh() {
     catch (e) { body = "<pre id='radiodesk'>" + esc(e && e.stack || e) + "</pre>"; }
   }
   const savedShare = (meshTab !== "chats" && meshTab !== "contacts" && meshTab !== "repeaters") ? takeShareNode(r) : null;
-  $("#view").innerHTML = "<div class='tabs'>" + tabs + "</div>" + body;
+  $("#view").innerHTML = (tabs ? "<div class='tabs'>" + tabs + "</div>" : "") + body;
   putShareNode(savedShare);
   if (meshTab === "chats") {
     const rows = document.querySelectorAll("#msgs [data-msg]");
@@ -3173,7 +3188,7 @@ function wireRadioDesk() {
       meshTab = "chats";
       openConv = "d:" + k.slice(0, 12);
       send({ op: "opendm", key: k });
-      show("mesh");
+      show("chats");
     } else if (b.dataset.act === "share") {
       send({ op: "share", key: k });
       toast("Sharing with radios in range", "");
@@ -3606,9 +3621,16 @@ function renderSettings() {
     "<div class='muted'>No channels on the radio yet.</div>";
   const saveRow = "<div class='row set-actions'><button type='submit' class='btn save' disabled>Save</button><span class='set-note small'></span></div>";
   const head = (id, title) => "<h2>" + title + " <span class='unsaved' hidden>unsaved changes</span><span class='need-tag' hidden>needs setup</span></h2>";
+  const statusRows = [
+    ["Connection", S.connMsg], ["Data source", S.source], ["Packets / min", S.ppm], ["Nodes known", S.nodesKnown],
+    ["Area", (S.area || "") + " · " + (S.radiusMi || 0) + " mi"],
+    ["Radio", (r.selfName || "—") + " · " + radioLinkView(r).text],
+    ["Version", S.v],
+    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")]
+  ];
   $("#view").innerHTML = "<div class='pad grid' id='settings-root'><h2>Settings</h2>" +
-    "<p class='muted'>Each card saves on its own. Save stays quiet until you change something in that card. Actions such as Add channel or Reboot are not saves.</p>" +
     "<div class='need-banner' id='needbanner' hidden></div>" +
+    "<h2 class='set-group'>Data sources</h2>" +
     "<section class='card set-sec' id='sec-source' data-sec='source'>" + head("source", "Data source") +
     "<form class='grid' id='form-source' data-sec='source'>" +
     "<label id='f-source' data-req='source'>Live data<select name='source'>" +
@@ -3625,7 +3647,8 @@ function renderSettings() {
     "<label id='f-serialDevice' data-req='serialDevice'>USB serial device<select name='serialDevice'>" + portOpts + "</select></label>" +
     "<label id='f-radioName' data-req='radioName'>Bluetooth name contains<input name='radioName' value='" + esc(s.radioName || "") + "'></label>" +
     saveRow + "</form></section>" +
-    "<section class='card set-sec' id='sec-identity' data-sec='identity'>" + head("identity", "Radio identity") +
+    "<h2 class='set-group'>Radio</h2>" +
+    "<section class='card set-sec' id='sec-identity' data-sec='identity'>" + head("identity", "This radio") +
     "<p class='small' title='" + esc(radioLinkView(r).title) + "'>" + esc(radioLinkView(r).text) + (r.model ? " · " + esc(r.model) : "") + (r.fw ? " " + esc(r.fw) : "") +
     (r.battMv > 0 ? " · " + (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " ~" + pct + "%" : "") : "") + "</p>" +
     "<form class='grid' id='form-identity' data-sec='identity'>" +
@@ -3638,7 +3661,8 @@ function renderSettings() {
     "<div class='row'><button type='button' class='btn act' id='rdarea'>Use area location</button></div>" +
     saveRow + "</form>" +
     "<div class='row'><button type='button' class='btn act' id='rdnear'>Hello nearby (zero hop)</button>" +
-    "<button type='button' class='btn act' id='rdflood'>Hello everywhere (flood)</button></div></section>" +
+    "<button type='button' class='btn act' id='rdflood'>Hello everywhere (flood)</button></div>" +
+    myShareHtml(r) + "</section>" +
     contactCard(r, saveRow, head) +
     "<section class='card set-sec' id='sec-lora' data-sec='lora'>" + head("lora", "LoRa") +
     "<p class='small'>Everyone nearby has to use the same region, or you will not hear each other. A preset fills the numbers. Save is what sends them to the radio.</p>" +
@@ -3655,6 +3679,7 @@ function renderSettings() {
     "<form id='rdjoin' class='row'><input name='link' placeholder='#hashtag or meshcore://channel/add?…'><button type='submit' class='btn act'>Add</button></form>" +
     "<div class='row'><form id='rdpriv' class='row'><input name='name' placeholder='New private channel'><button type='submit' class='btn act'>Create</button></form>" +
     "<button type='button' class='btn act' id='rdpub'>Add Public</button></div>" + chans + "</section>" +
+    "<h2 class='set-group'>Display and alerts</h2>" +
     "<section class='card set-sec' id='sec-map' data-sec='map'>" + head("map", "Map and display") +
     "<form class='grid' id='form-map' data-sec='map'>" +
     reqField("area", "Area (city, postcode, or lat, lon)", "<input name='area' value='" + esc(s.area || "") + "'>") +
@@ -3679,6 +3704,7 @@ function renderSettings() {
     "<form class='grid' id='form-scope' data-sec='scope'>" +
     reqField("server", "CoreScope server", "<input name='server' value='" + esc(s.server || "") + "'>") +
     saveRow + "</form></section>" +
+    "<h2 class='set-group'>System</h2>" +
     "<section class='card set-sec' id='sec-weather' data-sec='weather'>" + head("weather", "Weather beacon") +
     "<form class='grid' id='form-weather' data-sec='weather'>" +
     chk("wxOn", "Send a weather line on the radio", !!s.wxOn) +
@@ -3718,7 +3744,10 @@ function renderSettings() {
     "<button type='button' class='btn act' id='rdreboot'>Reboot radio</button>" +
     "<button type='button' class='btn act' id='forget'>Forget Bluetooth radio</button></div>" +
     "<form id='rdpin' class='row'><input name='pin' inputmode='numeric' maxlength='6' placeholder='New radio PIN (6 digits)'><button type='submit' class='btn act'>Change radio PIN</button></form>" +
-    "</section></div>";
+    "</section>" +
+    "<section class='card'><h2>Status</h2><dl>" +
+    statusRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
+    "</dl><p><button type='button' class='btn act' id='test'>Test alert</button></p></section></div>";
   document.querySelectorAll(".need-hint").forEach((el) => { el.hidden = true; });
   bindSection(document.getElementById("form-source"), (v) => { savePi({ source: v.source }); });
   bindSection(document.getElementById("form-link"), (v) => {
@@ -3810,6 +3839,7 @@ function renderSettings() {
   click("rdreboot", () => { if (confirm("Reboot the companion radio? It will drop off for a few seconds.")) send({ op: "reboot" }); });
   click("forget", () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); });
   click("wxnow", () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); });
+  click("test", () => { send({ op: "testalert" }); toast("Test alert", "If the stream is up, the server confirms it here too."); });
   click("rdpub", () => send({ op: "channel", action: "public" }));
   document.querySelectorAll("#rdpresets button").forEach((b) => b.onclick = () => {
     const p = RADIO_PRESETS[Number(b.dataset.preset)];
