@@ -1957,7 +1957,7 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     m._meshIcon = iconHtml;
     m._meshKey = key;
     m.on("click", () => {
-      if (!tracePick) return;
+      if (!tracePick && !canExtendMapTrace()) return;
       m.closePopup();
       onTraceMarker(m._meshKey);
     });
@@ -5949,26 +5949,84 @@ function mapNode(key) {
   if (!n) return null;
   return { key: n[0], name: n[1] || String(n[0]).slice(0, 8), role: n[2] || "", lat: Number(n[3]), lon: Number(n[4]), kind: stationKind(n[2]) };
 }
+function traceRunning() {
+  if (!mapTrace || !mapTrace.open || mapTrace.mode === "pick") return false;
+  return !!activeMapTrace().waiting;
+}
+function canExtendMapTrace() {
+  if (!mapTrace || !mapTrace.open || mapTrace.mode === "pick" || traceRunning()) return false;
+  const t = activeMapTrace();
+  return !!(t.done || t.failed);
+}
+function copyHop(h) {
+  return {
+    key: String((h && h.key) || ""),
+    name: (h && h.name) || "",
+    prefix: String((h && h.prefix) || "").toLowerCase(),
+    lat: h ? h.lat : null,
+    lon: h ? h.lon : null
+  };
+}
+function restorePickedHops() {
+  const saved = (mapTrace && mapTrace.picked) || [];
+  if (saved.length) return saved.map(copyHop);
+  const marks = (mapTrace && mapTrace.marks) || [];
+  const prefs = (mapTrace && mapTrace.hops) || [];
+  const n = Math.max(marks.length, prefs.length);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const key = String(marks[i] || "");
+    const node = key ? mapNode(key) : null;
+    const contact = key ? ((S.radio && S.radio.contacts) || []).find((x) => String(x.key).toLowerCase() === key.toLowerCase()) : null;
+    out.push({
+      key: key || (contact && contact.key) || "",
+      name: (node && node.name) || (contact && contact.name) || (prefs[i] || "Hop"),
+      prefix: String(prefs[i] || hopPrefix(key, mapTrace && mapTrace.bytes) || "").toLowerCase(),
+      lat: node ? node.lat : (contact && contact.hasLoc ? Number(contact.lat) : null),
+      lon: node ? node.lon : (contact && contact.hasLoc ? Number(contact.lon) : null)
+    });
+  }
+  return out;
+}
+function sameStation(a, b) {
+  const ak = String((a && a.key) || "").toLowerCase();
+  const bk = String((b && b.key) || "").toLowerCase();
+  if (ak && bk) return ak === bk;
+  const ap = String((a && a.prefix) || "").toLowerCase();
+  const bp = String((b && b.prefix) || "").toLowerCase();
+  return !!ap && ap === bp;
+}
 function onTraceMarker(key) {
-  if (!tracePick) return;
+  const extending = !tracePick && canExtendMapTrace();
+  if (!tracePick && !extending) return;
   if (isSelfKey(key)) return;
   const node = mapNode(key);
   const contact = ((S.radio && S.radio.contacts) || []).find((x) => String(x.key).toLowerCase() === String(key).toLowerCase());
   const kind = node ? node.kind : (contact ? stationKind(["", "companion", "repeater", "room", "sensor"][contact.type] || "") : "unknown");
   const name = (node && node.name) || (contact && contact.name) || "Node";
   if (kind !== "repeater" && kind !== "room") {
+    if (!tracePick) return;
     traceNote = "Only repeaters and room servers can relay a trace";
     toast(traceNote, "");
     paintTracePick();
     return;
   }
+  const bytes = (mapTrace && mapTrace.open && mapTrace.bytes) || hopBytes();
   const rec = {
     key: (node && node.key) || contact.key,
     name: name,
-    prefix: hopPrefix((node && node.key) || contact.key),
+    prefix: hopPrefix((node && node.key) || contact.key, bytes),
     lat: node ? node.lat : Number(contact.lat),
     lon: node ? node.lon : Number(contact.lon)
   };
+  const base = extending ? restorePickedHops() : (tracePick.hops || []);
+  const last = base[base.length - 1];
+  if (last && sameStation(last, rec)) return;
+  if (extending) {
+    tracePick = { hops: base };
+    mapTrace.mode = "pick";
+    traceNote = "";
+  }
   tracePick.hops.push(rec);
   traceNote = "Added " + rec.name + " as hop " + tracePick.hops.length;
   toast(traceNote, "");
@@ -6011,9 +6069,10 @@ function runTrace(hops, opts) {
   send({ op: "tracepath", hops: list, bytes: bytes, mirror: mirror });
   const picked = tracePick && tracePick.hops && tracePick.hops.length ? tracePick.hops : null;
   const marks = picked ? picked.map((h) => String(h.key || "").toLowerCase()) : ((mapTrace && mapTrace.marks) || []);
+  const pickedRecs = picked ? picked.map(copyHop) : ((mapTrace && mapTrace.picked) || []).map(copyHop);
   tracePick = null;
   if (opt.fromMap) {
-    mapTrace = { open: true, hops: list.slice(), bytes: bytes, mirror: mirror, marks: marks, sentAt: Number(S && S.now) || Date.now() };
+    mapTrace = { open: true, hops: list.slice(), bytes: bytes, mirror: mirror, marks: marks, picked: pickedRecs, sentAt: Number(S && S.now) || Date.now() };
     paintTracePick();
     if (screen !== "map") show("map");
     else paintMapTrace();
