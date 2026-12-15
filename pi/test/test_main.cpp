@@ -329,6 +329,7 @@ static void testRadioHopRange() {
   st::bridgeContacts(m, radio, true);
   CHECK(m.findKey(std::string(64, 'f')));
   CHECK(!m.findKey(std::string(64, 'f'))->heardRadio);
+  CHECK(m.findKey(std::string(64, 'f'))->fromContact);
 }
 
 static void testCoreScopeOriginatorOnly() {

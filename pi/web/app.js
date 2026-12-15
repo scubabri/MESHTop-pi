@@ -2071,14 +2071,22 @@ function scopeVisible(n) {
   if (!t) return false;
   return nodeFresh(t) && heardOk(t);
 }
+function contactVisible(n) {
+  if ((n[6] || "") !== "contact") return false;
+  if ((mapF.source || "both") === "corescope") return false;
+  // A contact has no radio-hear time. The heard window does not hide it.
+  // Clear nodes still does, using the Pi clock stored when it was first known.
+  return nodeFresh(Number(n[8]) || 0);
+}
 function showMode(n) {
   const src = mapF.source || "both";
   const radio = radioVisible(n);
   const scope = scopeVisible(n);
-  if (src === "radio") return radio ? "radio" : "";
+  if (src === "radio") return radio ? "radio" : (contactVisible(n) ? "contact" : "");
   if (src === "corescope") return scope ? "scope" : "";
   if (radio) return "radio";
   if (scope) return "scope";
+  if (contactVisible(n)) return "contact";
   return "";
 }
 function pinMode(n) {
@@ -2291,7 +2299,7 @@ function drawNodes() {
     const hit = queryHit(name, key);
     if (hit) hits.push(ll);
     const dist = miles(center, ll).toFixed(1);
-    const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : "radio";
+    const via = mode === "scope" ? "CoreScope" : mode === "path" ? "on a radio path" : mode === "contact" ? "contact" : "radio";
     let icon = badge(kind, name, hit, mode === "scope", mode === "path");
     icon = traceMarkIcon(icon, key);
     const html = "<b>" + esc(name) + "</b><br>" + esc(role) + " · " + via + " · " + dist + " mi" +
@@ -6663,6 +6671,7 @@ function connect() {
     wsNote = "open " + page;
     link = "live";
     stopPoll();
+    pullNodes(true);
     pullGap();
     if (S) paintChrome();
   };

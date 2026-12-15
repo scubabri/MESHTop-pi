@@ -36,6 +36,8 @@ struct Node {
   bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
   bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
   bool fromScope = false;
+  bool fromContact = false;  // in the radio's contact list; not itself a radio hear
+  int64_t listedAt = 0;      // Pi clock when this station was first known. Clear nodes clamps it.
   // Repeater/room flood scopes seen in a CoreScope directory row. Comma-separated
   // lowercase codes, no '*'. Empty when the directory did not say.
   std::string floodScopes;
@@ -266,6 +268,8 @@ class Model {
   Node *findKey(const std::string &key);
   Node *upsertNode(const std::string &key, const std::string &name, const std::string &role, bool hasLoc, double lat,
                    double lon, int64_t last, int heard = 0);  // heard: 1 radio, 2 CoreScope
+  // Put a node loaded from disk back. Does not invent a radio hear.
+  bool restoreNode(Node n);
   // Contact-list / directory time onto this machine's clock. The same raw value always
   // returns the same stamp, so a fast radio clock cannot look newly heard on every sync.
   // 0 means "no timestamp" (do not advance last). Unix seconds are scaled to milliseconds.

@@ -72,6 +72,10 @@ static std::string pubState = "{\"t\":\"state\"}";
 static std::string pubLive = "{\"t\":\"state\"}";
 static std::string pubNodes = "{\"t\":\"nodes\",\"nodes\":[]}";
 static uint64_t nodeRev = 0, publishedNodes = 0;
+static bool nodesDirty = false;
+static int64_t nodesSavedAt = 0;
+static int restoredNodes = 0;
+static bool loggedNodeLine = false;
 
 struct PendingCmd {
   Json j;
@@ -328,6 +332,13 @@ static void saveAll() {
   store::save(cfg);
 }
 
+static void saveNodeTable() {
+  if (store::saveNodes(model)) {
+    nodesDirty = false;
+    nodesSavedAt = wallMs();
+  }
+}
+
 static void fillDemoKeys() {
   if (!model.cfg.demo || !model.myKeys.empty()) return;
   int n = 0;
@@ -483,9 +494,13 @@ static void pushCorescope() {
 }
 
 static void enterDemo() {
-  model.feed.clear();
-  model.messages.clear();
-  demo.seed(model, wallMs());
+  // A restart keeps the stations saved last time. Seeding again would wipe them
+  // and the map would wait on the first fake packet.
+  if (model.nodes.empty()) {
+    model.feed.clear();
+    model.messages.clear();
+    demo.seed(model, wallMs());
+  }
   demo.channels(model, wallMs());
   demoSeeded = true;
   nodeRev++;
@@ -1335,10 +1350,13 @@ static std::string buildNodes() {
     // for a CoreScope marker.
     bool radioShow = node.heardRadio && (cfg.nodeClearAt <= 0 || node.last > cfg.nodeClearAt);
     bool scopeShow = node.scopeLast > 0 && (cfg.nodeClearAt <= 0 || node.scopeLast > cfg.nodeClearAt);
+    // A contact with a position is a map node even when this Pi has not heard it.
+    // listedAt is the Pi clock, clamped by Clear nodes, never the radio's contact time.
+    bool contactShow = node.fromContact && (cfg.nodeClearAt <= 0 || node.listedAt > cfg.nodeClearAt);
     bool hadHear = node.heardRadio || node.scopeLast > 0;
     bool cleared = cfg.nodeClearAt > 0 && hadHear && !radioShow && !scopeShow;
     bool pathPin = !cleared && onRadioPath.count(node.key.str()) > 0;
-    if (!self && !radioShow && !scopeShow && !pathPin) continue;
+    if (!self && !radioShow && !scopeShow && !pathPin && !contactShow) continue;
     if (++n > 8000) break;
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
@@ -1347,9 +1365,10 @@ static std::string buildNodes() {
     e.push(Json::num(node.lat));
     e.push(Json::num(node.lon));
     e.push(Json::integer(node.last));
-    const char *nsrc = node.heardRadio && node.fromScope ? "both" : node.heardRadio ? "radio" : node.fromScope ? "corescope" : "path";
+    const char *nsrc = radioShow && scopeShow ? "both" : radioShow ? "radio" : scopeShow ? "corescope" : contactShow ? "contact" : "path";
     e.push(Json::str(nsrc));
     e.push(Json::integer(node.scopeLast));
+    e.push(Json::integer(node.listedAt));
     arr.push(std::move(e));
   }
   o["nodes"] = std::move(arr);
@@ -2538,11 +2557,13 @@ static void handleCmd(const Json &j) {
     for (auto &n : model.nodes) {
       if (n.last > cfg.nodeClearAt) n.last = cfg.nodeClearAt;
       if (n.scopeLast > cfg.nodeClearAt) n.scopeLast = cfg.nodeClearAt;
+      if (n.listedAt > cfg.nodeClearAt) n.listedAt = cfg.nodeClearAt;
     }
     for (auto &o : model.observers)
       if (o.last > cfg.nodeClearAt) o.last = cfg.nodeClearAt;
     nodeRev++;
     saveAll();
+    saveNodeTable();
     publish(true);
     return;
   }
@@ -2551,6 +2572,7 @@ static void handleCmd(const Json &j) {
     model.nodeHideAt = 0;
     nodeRev++;
     saveAll();
+    saveNodeTable();
     publish(true);
     return;
   }
@@ -2928,7 +2950,9 @@ int run(const Options &opt) {
   model.pktLogOn = true;
   model.nowMs = [] { return wallMs(); };
   model.nodeHideAt = cfg.nodeClearAt;
-  model.onNodes = [] { nodeRev++; };
+  restoredNodes = store::loadNodes(model);
+  if (restoredNodes > 0) nodeRev++;
+  model.onNodes = [] { nodeRev++; nodesDirty = true; };
   model.onSaveLists = [] { saveAll(); };
   model.onAlert = [](const st::Alert &a) { toast(a.kind != st::A_SILENT, a.title); };
   radio.nowMs = [] { return wallMs(); };
@@ -3017,9 +3041,17 @@ int run(const Options &opt) {
           std::lock_guard<std::mutex> g(pubMu);
           live = pubLive;
         }
+        std::string nodes;
         if (live.empty()) live = "{\"t\":\"state\",\"compact\":true}";
+        {
+          std::lock_guard<std::mutex> g(pubMu);
+          nodes = pubNodes;
+        }
         std::fprintf(stderr, "[ws] hello bytes=%zu\n", live.size());
         send(live);
+        // The full station list rides along when it fits in one frame. A larger
+        // table is fetched whole from /api/nodes, never cut down to a recent slice.
+        if (!nodes.empty() && nodes.size() <= 32 * 1024) send(nodes);
       },
       [](const std::string &msg) {
         Json j;
@@ -3036,6 +3068,7 @@ int run(const Options &opt) {
   std::fprintf(stderr, "MESHtop pi  listening on http://%s:%d/   data %s   web %s\n", runningHost.c_str(), runningPort, data.c_str(), web.c_str());
   if (model.cfg.demo) std::fprintf(stderr, "demo mode: fake traffic, fake companion radio, CoreScope is not contacted\n");
   publish(true);
+  if (nodesDirty) saveNodeTable();
   int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0, nextChan = 0, nextStats = 0;
   bool seededSig = false;
   int channelAsks = 0;
@@ -3089,6 +3122,11 @@ int run(const Options &opt) {
         seededSig = true;
       }
       if (model.cfg.radioOn && !model.cfg.demo) st::bridgeContacts(model, radio, false);
+      if (!loggedNodeLine && radio.state == st::R_READY) {
+        loggedNodeLine = true;
+        std::fprintf(stderr, "[nodes] restored %d from disk, %d contacts from radio\n", restoredNodes, (int)radio.contacts.size());
+        if (nodesDirty) saveNodeTable();
+      }
       restoreChats();
       if (radio.state != st::R_READY) {
         channelAsks = 0;
@@ -3137,9 +3175,11 @@ int run(const Options &opt) {
       publish(false);
       nextPub = wallMs() + 500;
     }
+    if (nodesDirty && now - nodesSavedAt >= 15000) saveNodeTable();
     pollfd nap{-1, 0, 0};
     poll(&nap, 0, 20);
   }
+  if (nodesDirty) saveNodeTable();
   server.stop();
   corescope::stop();
   seriallink::configure(false, "");

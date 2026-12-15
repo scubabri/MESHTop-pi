@@ -42,6 +42,9 @@ void setDir(const std::string &dir);
 const std::string &dir();
 bool load(PiCfg &c);
 bool save(const PiCfg &c);
+// Known stations, next to settings.json. Atomic replace. Returns how many were loaded.
+int loadNodes(st::Model &model);
+bool saveNodes(const st::Model &model);
 
 std::string chatPath(const std::string &radioKey);
 std::string readFile(const std::string &path);

@@ -213,6 +213,94 @@ bool load(PiCfg &c) {
   return true;
 }
 
+static bool writeAtomic(const std::string &path, const std::string &body) {
+  std::string tmp = path + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(body.data(), (std::streamsize)body.size());
+    if (!f) return false;
+  }
+  chmod(tmp.c_str(), 0600);
+  if (rename(tmp.c_str(), path.c_str()) != 0) return false;
+  chmod(path.c_str(), 0600);
+  return true;
+}
+
+static int64_t i64(const Json &e, const char *k) {
+  const Json *v = e.find(k);
+  if (!v || !v->isNum()) return 0;
+  return v->isInt ? v->i : (int64_t)v->n;
+}
+
+int loadNodes(st::Model &model) {
+  if (dir_.empty()) return 0;
+  std::ifstream f(dir_ + "/nodes.json", std::ios::binary);
+  if (!f) return 0;
+  std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  Json j;
+  if (!Json::parse(body, j) || !j.isObj()) return 0;
+  const Json *arr = j.find("nodes");
+  if (!arr || !arr->isArr()) return 0;
+  int n = 0;
+  for (auto &e : arr->a) {
+    if (!e.isObj()) continue;
+    std::string key = e.strv("key");
+    if (key.empty()) continue;
+    st::Node node;
+    node.key = key;
+    node.name = e.strv("name");
+    node.role = st::parseRole(e.strv("role"));
+    node.hasLoc = e.boolv("hasLoc", false);
+    node.lat = e.numv("lat", 0);
+    node.lon = e.numv("lon", 0);
+    node.last = i64(e, "last");
+    node.scopeLast = i64(e, "scopeLast");
+    node.dirSeen = i64(e, "dirSeen");
+    node.listedAt = i64(e, "listedAt");
+    node.heardRadio = e.boolv("heardRadio", false);
+    node.radioAdvert = e.boolv("radioAdvert", false);
+    node.fromScope = e.boolv("fromScope", false);
+    node.fromContact = e.boolv("fromContact", false);
+    node.floodScopes = e.strv("floodScopes");
+    if (!node.heardRadio) node.radioAdvert = false;
+    if (model.restoreNode(std::move(node))) n++;
+  }
+  return n;
+}
+
+bool saveNodes(const st::Model &model) {
+  if (dir_.empty()) return false;
+  mkdirP(dir_);
+  Json o = Json::obj();
+  o["file"] = Json::integer(1);
+  Json arr = Json::arr();
+  for (auto &n : model.nodes) {
+    if (n.key.empty()) continue;
+    Json e = Json::obj();
+    e["key"] = Json::str(n.key.str());
+    e["name"] = Json::str(n.name.str());
+    e["role"] = Json::str(st::roleName(n.role));
+    e["hasLoc"] = Json::boolean(n.hasLoc);
+    e["lat"] = Json::num(n.lat);
+    e["lon"] = Json::num(n.lon);
+    e["last"] = Json::integer(n.heardRadio ? n.last : 0);
+    e["heardRadio"] = Json::boolean(n.heardRadio);
+    e["radioAdvert"] = Json::boolean(n.heardRadio && n.radioAdvert);
+    e["scopeLast"] = Json::integer(n.scopeLast);
+    e["fromScope"] = Json::boolean(n.fromScope);
+    e["dirSeen"] = Json::integer(n.dirSeen);
+    e["floodScopes"] = Json::str(n.floodScopes);
+    e["fromContact"] = Json::boolean(n.fromContact);
+    e["listedAt"] = Json::integer(n.listedAt);
+    arr.push(std::move(e));
+  }
+  o["nodes"] = std::move(arr);
+  std::string body = o.dump();
+  body.push_back('\n');
+  return writeAtomic(dir_ + "/nodes.json", body);
+}
+
 std::string chatPath(const std::string &radioKey) {
   std::string k;
   for (char c : radioKey) {

@@ -139,6 +139,8 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
     nodeIndex[keyId(key.data(), key.size())] = (int)nodes.size() - 1;
     n = &nodes.back();
     created = true;
+    int64_t now = nowMs ? nowMs() : 0;
+    if (now > 0) n->listedAt = now;
   }
   if (!name.empty()) n->name = name.substr(0, 32);
   if (!role.empty()) n->role = parseRole(role);
@@ -156,6 +158,15 @@ Node *Model::upsertNode(const std::string &key0, const std::string &name, const 
   else if (heard == 2) n->fromScope = true;
   if ((created || moved) && onNodes) onNodes();
   return n;
+}
+
+bool Model::restoreNode(Node n) {
+  std::string key = lower(n.key.str());
+  if (key.empty() || findKey(key)) return false;
+  n.key = key;
+  nodes.push_back(std::move(n));
+  nodeIndex[keyId(key.data(), key.size())] = (int)nodes.size() - 1;
+  return true;
 }
 
 int64_t Model::heardStamp(const std::string &key0, int64_t raw) {

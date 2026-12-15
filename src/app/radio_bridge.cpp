@@ -35,7 +35,17 @@ bool bridgeContacts(Model &m, Companion &r, bool force) {
     else if (heard <= 0) heard = c.lastMod;
     // The contact list is not an advert the radio just received. Name and position
     // are useful for resolving a path; they do not make the node radio-heard.
-    m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 0);
+    Node *n = m.upsertNode(c.key.str(), c.name.str(), roleFor(c.type), c.hasLoc, c.lat, c.lon, m.heardStamp(c.key.str(), heard), 0);
+    // A contact is a position the radio already stored. It is not a packet heard now,
+    // so heardRadio stays clear and listedAt is not moved forward after Clear nodes.
+    if (n && !n->fromContact) {
+      n->fromContact = true;
+      if (n->listedAt <= 0 && m.nodeHideAt <= 0) {
+        int64_t stamp = m.nowMs ? m.nowMs() : 0;
+        if (stamp > 0) n->listedAt = stamp;
+      }
+      if (m.onNodes) m.onNodes();
+    }
   }
   if (!r.selfKey.empty()) {
     // your own radio, so streaks end at you; with no position set on the radio the area centre stands in
