@@ -2956,12 +2956,12 @@ function resolveOrdered(prefixes, inbound) {
   });
   return slots;
 }
-function hopRow(h, n) {
-  if (h.names && h.names.length) return n + ". " + h.pref + " · ambiguous: " + h.names.join(" / ");
-  if (h.name && h.km != null) return n + ". " + h.name + " (" + h.pref + ") · " + Math.round(h.km) + " km";
-  if (h.name && h.noLoc) return n + ". " + h.name + " (" + h.pref + ") · no location";
-  if (h.name) return n + ". " + h.name + " (" + h.pref + ")";
-  return n + ". " + (h.pref || "??") + " · dashed";
+function hopRow(h) {
+  if (h.names && h.names.length) return h.pref + " · ambiguous: " + h.names.join(" / ");
+  if (h.name && h.km != null) return h.name + " (" + h.pref + ") · " + Math.round(h.km) + " km";
+  if (h.name && h.noLoc) return h.name + " (" + h.pref + ") · no location";
+  if (h.name) return h.name + " (" + h.pref + ")";
+  return (h.pref || "??") + " · dashed";
 }
 function senderPoint(who, key) {
   const n = String(who || "").trim().toLowerCase();
@@ -3209,7 +3209,7 @@ function openMsgAct(m, channel) {
     if (!slot) return;
     slot.hidden = false;
     const walked = resolveOrdered((m.paths && m.paths[0] && m.paths[0].hops) || [], true);
-    slot.innerHTML = "<ol class='trace-ol' id='msgpathlist'>" + walked.map((h, i) => "<li>" + esc(hopRow(h, i + 1)) + "</li>").join("") + "</ol>" +
+    slot.innerHTML = "<ol class='trace-ol' id='msgpathlist'>" + walked.map((h) => "<li>" + esc(hopRow(h)) + "</li>").join("") + "</ol>" +
       "<button type='button' class='btn act' id='msgdraw'>Show on map</button>";
     const draw = document.getElementById("msgdraw");
     if (draw) draw.onclick = () => enterPathView({
