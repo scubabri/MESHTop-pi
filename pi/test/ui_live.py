@@ -854,7 +854,7 @@ def main():
         while time.time() < end:
             seen.add(cdp.ev("document.querySelector('#pill').textContent"))
             time.sleep(0.1)
-        check("reconnecting" in seen or "polling" in seen, f"badge shows the stream drop ({sorted(seen)})")
+        check(any("reconnecting" in str(x) or "polling" in str(x) for x in seen), f"badge shows the stream drop ({sorted(seen)})")
         later = cdp.ev("document.querySelector('#ppm').dataset.now")
         check(later and later != before_now, "polling or a new stream keeps the desk moving")
         cdp.ev("document.getElementById('settingsbtn').click()")
@@ -1057,6 +1057,67 @@ def main():
               and held.get("valveOn") is True and held.get("valveOff") is True,
               f"packets keep streaming unless the pointer is down, a select is open, or text was just typed ({held})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
+
+        # Three sockets. One does not read for 60s. The others must stay live.
+        class RawWS:
+            def __init__(self):
+                self.s = socket.create_connection(("127.0.0.1", PORT))
+                key = base64.b64encode(os.urandom(16)).decode()
+                req = (
+                    f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nUpgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                self.s.sendall(req.encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += self.s.recv(4096)
+                self.buf = buf.split(b"\r\n\r\n", 1)[1]
+                self.s.settimeout(2)
+
+            def read_some(self, seconds):
+                end = time.time() + seconds
+                n = 0
+                while time.time() < end:
+                    try:
+                        chunk = self.s.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    self.buf += chunk
+                    n += len(chunk)
+                return n
+
+        reader = RawWS()
+        stalled = RawWS()
+        stalled.s.settimeout(0)
+        try:
+            stalled.s.recv(1)
+        except BlockingIOError:
+            pass
+        alive = True
+        got = 0
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            got += reader.read_some(5)
+            pill = cdp.ev("document.querySelector('#pill').textContent") or ""
+            if pill != "demo" and not str(pill).startswith("live"):
+                alive = False
+                break
+        check(alive and got > 0, f"a client that does not read for 60s does not drop the others (bytes={got})")
+        reader.s.close()
+        stalled.s.close()
+        before_kill = cdp.ev("document.querySelector('#pill').textContent")
+        cdp.ev("dropStream(); true")
+        back = False
+        end = time.time() + 5
+        while time.time() < end:
+            pill = cdp.ev("document.querySelector('#pill').textContent") or ""
+            if pill == "demo" or str(pill).startswith("live"):
+                back = True
+                break
+            time.sleep(0.2)
+        check(back, f"a killed websocket is live again within 5s (was {before_kill})")
     finally:
         server.terminate()
         try:

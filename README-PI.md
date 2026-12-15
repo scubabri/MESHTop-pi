@@ -187,6 +187,28 @@ You can also override the bind for one run:
 meshtop-pi --data /var/lib/meshtop --listen 127.0.0.1 --port 8787
 ```
 
+## Reverse proxy
+
+The page and the live socket are the same origin. Put the proxy in front of port 8787 and forward both HTTP and the WebSocket on `/ws`. The browser will not stay on **live** if the proxy closes an idle socket or strips the upgrade.
+
+nginx (the hostname below is an example):
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+`Upgrade` and `Connection` have to be passed through or the WebSocket handshake never completes. `proxy_read_timeout` must be longer than the server's ping (about 22 seconds). An hour is a safe default; 60s will drop quiet phones and the badge will show reconnecting. Caddy does this with `reverse_proxy 127.0.0.1:8787` and does not need the headers spelled out.
+
+The service logs each socket as `[ws] open peer=<ip>:<port>` and `[ws] close peer=<ip>:<port> code=<n> reason=...` on stderr, which `journalctl -u meshtop-pi` shows.
+
 ## Data source
 
 Settings → **Live data**, the same three modes as the panel:

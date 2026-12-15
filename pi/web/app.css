@@ -321,6 +321,13 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 }
 .hop-chip button { background: transparent; border: 0; color: var(--text); padding: 0 0 0 4px; font-size: 14px; }
 .hop-chip.dashed { background: transparent; color: var(--muted); border-style: dashed; }
+.sig-head { margin: 8px 0 12px; }
+.spark { width: 100%; max-width: 420px; height: 76px; background: #10161d; border-radius: 8px; display: block; margin-top: 6px; }
+.spark .band.good { fill: rgba(70, 160, 90, .28); }
+.spark .band.marginal { fill: rgba(210, 170, 60, .30); }
+.spark .band.weak { fill: rgba(180, 70, 70, .32); }
+.spark .noise-line { stroke: #e6eef6; stroke-dasharray: 3 3; stroke-width: 1; }
+.spark .spark-line { fill: none; stroke: #e8eef6; stroke-width: 1.7; }
 #hashsize button.on { border-color: var(--amber); color: var(--amber); }
 #tracehex { width: 100%; min-height: 4.5em; }
 .hop-arrow { color: var(--muted); }

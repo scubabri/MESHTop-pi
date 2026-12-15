@@ -41,9 +41,11 @@ struct WsConn {
   size_t outOff = 0;
   WsQueue q;
   std::string host;
+  std::string peer;
   std::string why = "server stopped";
   int whyErrno = 0;
   unsigned closeCode = 0;
+  int64_t wroteAt = 0;  // last time a byte actually left for this client
 };
 
 // One stalled browser must not freeze the radio loop. Sends are non-blocking.
@@ -140,6 +142,7 @@ static void flushWs(WsConn &c) {
       return;
     }
     c.outOff += (size_t)w;
+    c.wroteAt = wallMs();
   }
 }
 
@@ -421,13 +424,26 @@ void Server::client(int fd) {
       return;
     }
     gWsConnects++;
-    std::fprintf(stderr, "[ws] connect host=%s origin=%s\n", req.hdr("host").c_str(), req.hdr("origin").c_str());
+    std::string peer = "unknown";
+    {
+      sockaddr_storage ss{};
+      socklen_t sl = sizeof ss;
+      if (getpeername(fd, (sockaddr *)&ss, &sl) == 0 && ss.ss_family == AF_INET) {
+        char ip[64];
+        auto *in = (sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &in->sin_addr, ip, sizeof ip);
+        peer = std::string(ip) + ":" + std::to_string(ntohs(in->sin_port));
+      }
+    }
+    std::fprintf(stderr, "[ws] open peer=%s host=%s origin=%s\n", peer.c_str(), req.hdr("host").c_str(), req.hdr("origin").c_str());
     std::string peerHost = req.hdr("host");
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     auto conn = std::make_shared<WsConn>();
     conn->fd = fd;
     conn->host = peerHost;
+    conn->peer = peer;
+    conn->wroteAt = wallMs();
     {
       std::lock_guard<std::mutex> g(shared_->mu);
       shared_->clients.push_back(conn);
@@ -439,11 +455,30 @@ void Server::client(int fd) {
           if (c->open) sendWs(*c, 0x1, (const uint8_t *)s.data(), s.size());
       });
     }
-    std::string acc;
+    std::string acc, frag;
+    uint8_t fragOp = 0;
+    auto deliver = [&](uint8_t op, const std::string &pl) {
+      if (op == 0x8) {
+        unsigned code = 0;
+        if (pl.size() >= 2) code = ((unsigned char)pl[0] << 8) | (unsigned char)pl[1];
+        conn->closeCode = code;
+        conn->why = "client close" + (pl.size() > 2 ? " " + pl.substr(2) : std::string());
+        conn->open = false;
+        return;
+      }
+      if (op == 0x9) sendWs(*conn, 0xA, (const uint8_t *)pl.data(), pl.size());
+      else if (op == 0x1 && wsMsg_) wsMsg_(pl);
+    };
     auto takeFrames = [&](const std::string &chunk) {
       acc += chunk;
-      while (acc.size() >= 2) {
+      if (acc.size() > 2 * 1024 * 1024) {
+        conn->why = "rx buffer too large";
+        conn->open = false;
+        return;
+      }
+      while (conn->open && acc.size() >= 2) {
         const uint8_t *d = (const uint8_t *)acc.data();
+        bool fin = d[0] & 0x80;
         uint8_t op = d[0] & 0x0F;
         bool masked = d[1] & 0x80;
         uint64_t len = d[1] & 0x7F;
@@ -459,23 +494,32 @@ void Server::client(int fd) {
           hdr = 10;
         }
         size_t mask = masked ? 4 : 0;
-        if (len > 1024 * 1024 || acc.size() < hdr + mask + len) return;
+        if (len > 1024 * 1024) {
+          conn->why = "frame too large";
+          conn->open = false;
+          return;
+        }
+        if (acc.size() < hdr + mask + len) return;
         std::string pl(acc, hdr + mask, (size_t)len);
         if (masked) {
           const uint8_t *m = d + hdr;
           for (size_t i = 0; i < pl.size(); i++) pl[i] = (char)(pl[i] ^ m[i & 3]);
         }
         acc.erase(0, hdr + mask + (size_t)len);
-        if (op == 0x8) {
-          unsigned code = 0;
-          if (pl.size() >= 2) code = ((unsigned char)pl[0] << 8) | (unsigned char)pl[1];
-          conn->closeCode = code;
-          conn->why = "client close" + (pl.size() > 2 ? " " + pl.substr(2) : std::string());
-          conn->open = false;
-          return;
+        if (op == 0) {
+          frag += pl;
+          if (fin) {
+            deliver(fragOp, frag);
+            frag.clear();
+          }
+          continue;
         }
-        if (op == 0x9) sendWs(*conn, 0xA, (const uint8_t *)pl.data(), pl.size());
-        else if (op == 0x1 && wsMsg_) wsMsg_(pl);
+        if (!fin) {
+          frag = pl;
+          fragOp = op;
+          continue;
+        }
+        deliver(op, pl);
       }
     };
     if (!rest.empty() && rest.size() > need) {
@@ -485,7 +529,7 @@ void Server::client(int fd) {
     // For an upgrade, Content-Length is absent and `rest` may already hold frames.
     if (need == 0 && !rest.empty()) takeFrames(rest);
     char tmp[4096];
-    int64_t nextPing = wallMs() + 10000;
+    int64_t nextPing = wallMs() + 22000;
     while (conn->open && run_) {
       short ev = POLLIN;
       {
@@ -524,7 +568,25 @@ void Server::client(int fd) {
       if (conn->open && wallMs() >= nextPing) {
         static const uint8_t ping[] = {'h', 'b'};
         sendWs(*conn, 0x9, ping, sizeof ping);
-        nextPing = wallMs() + 10000;
+        nextPing = wallMs() + 22000;
+      }
+      if (conn->open) {
+        std::lock_guard<std::mutex> g(conn->mu);
+        size_t queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
+        queued += conn->q.bytes();
+        // A phone tab that stops reading must not be disconnected, and must not
+        // keep a pile of stale snapshots. Drop the backlog and keep the socket.
+        if (queued > 256 * 1024 && conn->wroteAt && wallMs() - conn->wroteAt > 15000) {
+          conn->out.clear();
+          conn->outOff = 0;
+          conn->q.small.clear();
+          conn->q.smallBytes = 0;
+          conn->q.hasState = conn->q.hasNodes = false;
+          conn->q.state = {};
+          conn->q.nodes = {};
+          conn->wroteAt = wallMs();
+          std::fprintf(stderr, "[ws] dropped backlog peer=%s queued=%zu (client still open)\n", conn->peer.c_str(), queued);
+        }
       }
     }
     size_t queued = 0;
@@ -532,8 +594,8 @@ void Server::client(int fd) {
       std::lock_guard<std::mutex> g(conn->mu);
       queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
     }
-    std::fprintf(stderr, "[ws] disconnect host=%s reason=%s errno=%d (%s) queued=%zu close=%u\n", conn->host.c_str(),
-                 conn->why.c_str(), conn->whyErrno, conn->whyErrno ? std::strerror(conn->whyErrno) : "-", queued, conn->closeCode);
+    std::fprintf(stderr, "[ws] close peer=%s code=%u reason=%s errno=%d (%s) queued=%zu\n", conn->peer.c_str(),
+                 conn->closeCode, conn->why.c_str(), conn->whyErrno, conn->whyErrno ? std::strerror(conn->whyErrno) : "-", queued);
     gWsDisconnects++;
     {
       std::lock_guard<std::mutex> g(conn->mu);

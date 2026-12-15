@@ -1460,6 +1460,10 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
   rp.snr = snr;
   rp.rssi = rssi;
   rp.at = t;
+  if (stats.radio) {
+    rp.hasNoise = true;
+    rp.noiseFloor = stats.noiseFloor;
+  }
 
   if (ptype == 0x02) {  // direct text: [dest hash][src hash][MAC 2][data]
     if (payLen < 2 + 2 + 16 || selfKey.size() < 2) return;
@@ -1539,6 +1543,10 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
       m.snr = snr;
       m.hasRssi = true;
       m.rssi = rssi;
+      if (stats.radio) {
+        m.hasNoise = true;
+        m.noiseFloor = stats.noiseFloor;
+      }
       size_t colon = text.find(": ");
       if (colon != std::string::npos && colon < 40) {
         m.who = text.substr(0, colon);

@@ -66,6 +66,11 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
   p.rawHex = h.raw;
   p.hasRssi = true;
   p.rssi = h.rssi;
+  // Stamp the noise floor we last read from the radio, not a guess and not a later reading.
+  if (r.stats.radio) {
+    p.hasNoise = true;
+    p.noiseFloor = r.stats.noiseFloor;
+  }
   if (h.type == 4) {
     p.pubKey = h.key;
     p.name = h.name;

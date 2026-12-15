@@ -516,6 +516,7 @@ static Json msgPaths(const st::RMsg &m) {
     e["direct"] = Json::boolean(p.direct);
     e["snr"] = Json::num(p.snr);
     e["rssi"] = Json::integer(p.rssi);
+    e["noise"] = p.hasNoise ? Json::integer(p.noiseFloor) : Json::nul();
     e["hashBytes"] = Json::integer(p.hashBytes);
     e["at"] = Json::integer(p.at);
     Json hops = Json::arr();
@@ -536,6 +537,7 @@ static void fillRadioMsg(Json &e, const st::RMsg &m) {
   e["hashBytes"] = Json::integer(m.hashBytes);
   e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
   e["rssi"] = m.hasRssi ? Json::integer(m.rssi) : Json::nul();
+  e["noise"] = m.hasNoise ? Json::integer(m.noiseFloor) : Json::nul();
   e["heard"] = Json::integer((int)m.heard.size());
   e["paths"] = msgPaths(m);
 }
@@ -732,7 +734,8 @@ static Json radioJson() {
   Json stj = Json::obj();
   stj["battMv"] = Json::integer(radio.stats.battMv);
   stj["uptime"] = Json::integer(radio.stats.upSecs);
-  stj["noise"] = Json::integer(radio.stats.noiseFloor);
+  stj["noiseKnown"] = Json::boolean(radio.stats.radio);
+  stj["noise"] = radio.stats.radio ? Json::integer(radio.stats.noiseFloor) : Json::nul();
   stj["lastRssi"] = Json::integer(radio.stats.lastRssi);
   stj["lastSnr"] = Json::num(radio.stats.lastSnr);
   stj["recv"] = Json::integer(radio.stats.recv);
@@ -759,6 +762,8 @@ static Json pktJson(const st::Model::PktLog &it) {
   e["detail"] = Json::str(it.detail);
   e["snr"] = it.hasSnr ? Json::num(it.snr) : Json::nul();
   e["rssi"] = it.hasRssi ? Json::integer(it.rssi) : Json::nul();
+  e["noise"] = it.hasNoise ? Json::integer(it.noiseFloor) : Json::nul();
+  e["key"] = Json::str(it.key);
   Json path = Json::arr();
   for (auto &ll : it.path) path.push(latlon(ll.lat, ll.lon));
   e["path"] = std::move(path);
@@ -833,6 +838,21 @@ static Json buildState() {
   o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   o["pktSeq"] = Json::integer(model.pktSeq);
   o["weather"] = weather::statusJson(wallMs());
+  o["noiseKnown"] = Json::boolean(radio.stats.radio);
+  o["noiseFloor"] = radio.stats.radio ? Json::integer(radio.stats.noiseFloor) : Json::nul();
+  Json sig = Json::arr();
+  size_t sigFrom = model.sig.size() > 60 ? model.sig.size() - 60 : 0;
+  for (size_t i = sigFrom; i < model.sig.size(); i++) {
+    auto &s = model.sig[i];
+    Json e = Json::obj();
+    e["ts"] = Json::integer(s.ts);
+    e["rssi"] = Json::integer(s.rssi);
+    e["snr"] = s.hasSnr ? Json::num(s.snr) : Json::nul();
+    e["noise"] = s.hasNoise ? Json::integer(s.noise) : Json::nul();
+    e["key"] = Json::str(s.key);
+    sig.push(std::move(e));
+  }
+  o["sig"] = std::move(sig);
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
@@ -850,6 +870,8 @@ static Json buildState() {
     e["obs"] = Json::str(r.obs);
     e["hops"] = Json::integer(r.hops);
     e["snr"] = r.hasSnr ? Json::num(r.snr) : Json::nul();
+    e["rssi"] = r.hasRssi ? Json::integer(r.rssi) : Json::nul();
+    e["noise"] = r.hasNoise ? Json::integer(r.noiseFloor) : Json::nul();
     e["mine"] = Json::boolean(r.mine);
     e["sender"] = Json::str(r.senderKey);
     e["src"] = Json::str(r.src);
@@ -1124,8 +1146,13 @@ static void publish(bool nodesToo) {
   static uint32_t lastPacketLog = 0;
   if (model.linesSeen < lastPacketLog) lastPacketLog = 0;
   if (model.linesSeen > 0 && (lastPacketLog == 0 || model.linesSeen >= lastPacketLog + 25)) {
-    std::fprintf(stderr, "[packets] seen %u logged %zu corescope %u radio %u other %u\n", model.linesSeen,
-                 model.pktLog.size(), model.pktFromCore, model.pktFromRadio, model.pktFromOther);
+    size_t keptRadio = 0, keptOther = 0;
+    for (auto &row : model.pktLog) (row.src == "radio" ? keptRadio : keptOther)++;
+    // "kept" is the ring in memory (500 other + 120 radio), not a count of packets accepted.
+    // CoreScope rows keep rotating after 500. seen / corescope / radio are the totals.
+    std::fprintf(stderr, "[packets] seen %u kept %zu (other %zu/500, radio %zu/120) corescope %u radio %u other %u\n",
+                 model.linesSeen, model.pktLog.size(), keptOther, keptRadio, model.pktFromCore, model.pktFromRadio,
+                 model.pktFromOther);
     lastPacketLog = model.linesSeen;
   }
   {
@@ -1999,7 +2026,27 @@ int run(const Options &opt) {
     store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(l));
   };
   radio.onHeard = [](const st::HeardPkt &h) {
-    if (model.cfg.radioOn && !model.cfg.demo) st::bridgeHeard(model, radio, h);
+    if (!model.cfg.radioOn) return;
+    if (!model.cfg.demo) {
+      st::bridgeHeard(model, radio, h);
+      return;
+    }
+    // Demo keeps CoreScope on the map. These frames are only so the packet log
+    // and the RSSI chart have this radio's own signal, with the noise floor
+    // that was current when the frame arrived.
+    st::PacketIn p;
+    p.origin = "radio";
+    p.typeName = "REQ";
+    p.hasSnr = true;
+    p.snr = h.snr;
+    p.hasRssi = true;
+    p.rssi = h.rssi;
+    p.observerName = "Your radio";
+    if (radio.stats.radio) {
+      p.hasNoise = true;
+      p.noiseFloor = radio.stats.noiseFloor;
+    }
+    model.handlePacket(p);
   };
   applyAll(true);
   pushWeatherCfg();
@@ -2039,7 +2086,8 @@ int run(const Options &opt) {
   std::fprintf(stderr, "MESHtop pi  listening on http://%s:%d/   data %s   web %s\n", runningHost.c_str(), runningPort, data.c_str(), web.c_str());
   if (model.cfg.demo) std::fprintf(stderr, "demo mode: fake traffic, fake companion radio, CoreScope is not contacted\n");
   publish(true);
-  int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0, nextChan = 0;
+  int64_t nextRadio = 0, nextPub = 0, nextCards = 0, nextSilent = 0, nextCh = 0, nextPkt = 0, nextChan = 0, nextStats = 0;
+  bool seededSig = false;
   int channelAsks = 0;
   bool loggedChannels = false;
   std::string restoredFor;
@@ -2074,6 +2122,14 @@ int run(const Options &opt) {
     if (now >= nextRadio) {
       radio.tick();
       nextRadio = now + 200;
+      if (radio.state == st::R_READY && now >= nextStats) {
+        radio.requestStats();
+        nextStats = now + 45000;
+      }
+      if (usingFake && radio.stats.radio && !seededSig) {
+        fake.seedSignal();
+        seededSig = true;
+      }
       if (model.cfg.radioOn && !model.cfg.demo) st::bridgeContacts(model, radio, false);
       restoreChats();
       if (radio.state != st::R_READY) {

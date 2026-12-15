@@ -21,6 +21,8 @@ class FakeRadio {
   bool pending() const { return !out_.empty(); }
   bool take(std::vector<uint8_t> &frame);
   void tick();  // occasional incoming traffic
+  // A handful of radio-heard frames so the demo has real RSSI to compare with the noise floor.
+  void seedSignal();
 
  private:
   std::function<int64_t()> now_ = [] { return (int64_t)0; };

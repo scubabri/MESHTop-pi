@@ -408,6 +408,21 @@ void Model::rememberPacket(const PacketIn &p, int64_t now) {
   it.snr = p.snr;
   it.hasRssi = p.hasRssi;
   it.rssi = p.rssi;
+  it.hasNoise = p.origin == "radio" && p.hasNoise;
+  it.noiseFloor = it.hasNoise ? p.noiseFloor : 0;
+  it.key = p.pubKey;
+  if (it.src == "radio" && it.hasRssi) {
+    SigSample s;
+    s.ts = now;
+    s.rssi = it.rssi;
+    s.hasSnr = it.hasSnr;
+    s.snr = it.snr;
+    s.hasNoise = it.hasNoise;
+    s.noise = it.noiseFloor;
+    s.key = p.pubKey;
+    sig.push_back(std::move(s));
+    if (sig.size() > 80) sig.erase(sig.begin(), sig.begin() + (sig.size() - 80));
+  }
   pktLog.push_back(std::move(it));
   // CoreScope arrives hundreds of times a minute. A single 500-deep ring
   // evicted the few companion packets, so the radio filter looked empty.
@@ -839,6 +854,10 @@ void Model::handlePacket(const PacketIn &p) {
   r.hops = (int)p.hops.size();
   r.hasSnr = p.hasSnr;
   r.snr = p.snr;
+  r.hasRssi = p.hasRssi;
+  r.rssi = p.rssi;
+  r.hasNoise = p.origin == "radio" && p.hasNoise;
+  r.noiseFloor = r.hasNoise ? p.noiseFloor : 0;
   r.obs = p.observerName.substr(0, 30);
   for (auto &pt : pts)
     if (isMine(pt.key)) r.mine = true;

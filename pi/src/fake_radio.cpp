@@ -367,6 +367,16 @@ bool FakeRadio::take(std::vector<uint8_t> &frame) {
   return true;
 }
 
+void FakeRadio::seedSignal() {
+  const int rssi[] = {-100, -104, -108, -111, -112, -116, -120, -125, -102, -107, -109, -118};
+  const int snr4[] = {32, 24, 16, 8, 4, 0, -4, -12, 28, 12, 6, -8};
+  for (int i = 0; i < 12; i++) {
+    // Flood, payload type REQ, no hops: a packet this radio heard, with its own RSSI.
+    std::vector<uint8_t> f = {0x88, (uint8_t)(int8_t)snr4[i], (uint8_t)(int8_t)rssi[i], 0x01, 0x00};
+    out_.push_back(std::move(f));
+  }
+}
+
 void FakeRadio::tick() {
   if (!armed_) return;
   int64_t t = now();

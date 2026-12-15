@@ -54,6 +54,10 @@ struct PacketIn {
   float snr = 0;
   bool hasRssi = false;
   int rssi = 0;
+  // Noise floor of THIS radio when the packet was heard. Only set for packets
+  // the companion received. CoreScope RSSI is someone else's receiver.
+  bool hasNoise = false;
+  int noiseFloor = 0;
   std::string origin;   // "radio", "corescope", or ""
   std::string rawHex;   // payload hex, capped by the producer
   // decoded payload
@@ -70,6 +74,10 @@ struct Route {
   int hops = 0;
   bool hasSnr = false;
   float snr = 0;
+  bool hasRssi = false;
+  int rssi = 0;
+  bool hasNoise = false;
+  int noiseFloor = 0;
   bool mine = false;
   bool feed = true;  // first copy of this transmission (others only draw streaks)
   int64_t ts = 0;
@@ -206,10 +214,24 @@ class Model {
     bool hasRssi = false;
     float snr = 0;
     int rssi = 0;
+    bool hasNoise = false;
+    int noiseFloor = 0;  // this radio's noise floor at the moment the packet was heard
+    std::string key;     // sender public key when the packet named one
     std::vector<LatLon> path;  // located hops, sender first. Used by the Packets In Radius filter.
   };
   bool pktLogOn = false;
   std::vector<PktLog> pktLog;
+  // Recent RSSI this radio measured, newest last. Capped. Used for the sparkline.
+  struct SigSample {
+    int64_t ts = 0;
+    int rssi = 0;
+    bool hasSnr = false;
+    float snr = 0;
+    bool hasNoise = false;
+    int noise = 0;
+    std::string key;
+  };
+  std::vector<SigSample> sig;
   int64_t pktSeq = 0;  // only increases; a clear or a reconnect does not start it over
   uint32_t pktFromCore = 0, pktFromRadio = 0, pktFromOther = 0;
   void clearPktLog() { pktLog.clear(); }

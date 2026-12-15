@@ -97,6 +97,95 @@ function when(ts) {
   if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleString();
 }
+// Signal bands for the sparkline and the margin text.
+// Green: SNR at least +5 dB, or RSSI at least 10 dB above the noise floor stored with that packet.
+// Yellow: SNR from 0 up to +5 dB (marginal). Red: SNR below 0 dB (at or under the noise).
+const SIG_GREEN_SNR = 5;
+const SIG_GREEN_MARGIN = 10;
+const SIG_YELLOW_SNR = 0;
+const SIG_SPARK = 48;
+function marginDb(rssi, noise) {
+  if (rssi == null || noise == null || noise === "") return null;
+  const n = Number(rssi) - Number(noise);
+  return Number.isFinite(n) ? n : null;
+}
+function marginText(rssi, noise) {
+  const n = marginDb(rssi, noise);
+  if (n == null) return "";
+  const r = Math.round(n);
+  if (r > 0) return "+" + r + " dB over noise";
+  if (r < 0) return Math.abs(r) + " dB under noise";
+  return "at noise";
+}
+function rssiLine(rssi, noise, local) {
+  if (rssi == null || rssi === "") return "";
+  let s = rssi + " dBm";
+  if (local) {
+    const extra = marginText(rssi, noise);
+    if (extra) s += " · " + extra;
+  }
+  return s;
+}
+function noiseKnownNow() {
+  const st = (S && S.radio && S.radio.stats) || {};
+  return !!st.noiseKnown;
+}
+function noiseNow() {
+  const st = (S && S.radio && S.radio.stats) || {};
+  return st.noiseKnown ? st.noise : null;
+}
+function sparkSvg(samples, noise) {
+  const pts = (samples || []).filter((s) => s && s.rssi != null).slice(-SIG_SPARK);
+  if (pts.length < 2) return "";
+  const nf = noise != null ? Number(noise) : (pts[pts.length - 1].noise != null ? Number(pts[pts.length - 1].noise) : null);
+  let lo = Math.min.apply(null, pts.map((p) => Number(p.rssi)));
+  let hi = Math.max.apply(null, pts.map((p) => Number(p.rssi)));
+  if (nf != null) { lo = Math.min(lo, nf); hi = Math.max(hi, nf + SIG_GREEN_MARGIN); }
+  if (!(hi > lo)) { lo -= 4; hi += 4; }
+  if (hi - lo < 8) { lo -= 4; hi += 4; }
+  const w = 280, h = 72, pad = 6;
+  const x = (i) => pad + (i * (w - pad * 2)) / (pts.length - 1);
+  const y = (v) => pad + ((hi - v) * (h - pad * 2)) / (hi - lo);
+  let bands = "";
+  if (nf != null && Number.isFinite(nf)) {
+    const yNoise = y(nf);
+    const yGreen = y(nf + SIG_GREEN_MARGIN);
+    const top = Math.max(0, Math.min(h, yGreen));
+    const mid = Math.max(0, Math.min(h, yNoise) - top);
+    bands = "<rect x='0' y='0' width='" + w + "' height='" + top.toFixed(1) + "' class='band good'></rect>" +
+      "<rect x='0' y='" + top.toFixed(1) + "' width='" + w + "' height='" + mid.toFixed(1) + "' class='band marginal'></rect>" +
+      "<rect x='0' y='" + yNoise.toFixed(1) + "' width='" + w + "' height='" + Math.max(0, h - yNoise).toFixed(1) + "' class='band weak'></rect>" +
+      "<line x1='0' x2='" + w + "' y1='" + yNoise.toFixed(1) + "' y2='" + yNoise.toFixed(1) + "' class='noise-line'></line>";
+  }
+  const d = pts.map((p, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(Number(p.rssi)).toFixed(1)).join(" ");
+  const last = pts[pts.length - 1];
+  const band = (function () {
+    const snr = last.snr == null ? null : Number(last.snr);
+    const m = marginDb(last.rssi, last.noise != null ? last.noise : nf);
+    if ((snr != null && snr >= SIG_GREEN_SNR) || (m != null && m >= SIG_GREEN_MARGIN)) return "good";
+    if (snr != null && snr >= SIG_YELLOW_SNR) return "marginal";
+    if ((snr != null && snr < SIG_YELLOW_SNR) || (m != null && m < 0)) return "weak";
+    return "";
+  })();
+  return "<svg class='spark " + band + "' viewBox='0 0 " + w + " " + h + "' role='img' aria-label='RSSI versus noise floor'>" +
+    bands + "<path d='" + d + "' class='spark-line'></path></svg>";
+}
+function sigFor(key) {
+  const all = (S && S.sig) || [];
+  const k = String(key || "").toLowerCase();
+  if (!k) return all;
+  const mine = all.filter((s) => {
+    const id = String(s.key || "").toLowerCase();
+    return id && (id.indexOf(k.slice(0, 12)) === 0 || k.indexOf(id.slice(0, 12)) === 0);
+  });
+  return mine.length >= 2 ? mine : all;
+}
+function noiseHead(title) {
+  const known = noiseKnownNow();
+  const label = known ? ("Noise floor " + noiseNow() + " dBm") : "Noise floor unavailable";
+  const chart = sparkSvg(S && S.sig, known ? noiseNow() : null);
+  return "<div class='sig-head'><span class='small'>" + esc(label) + (title ? " · " + esc(title) : "") + "</span>" + chart + "</div>";
+}
 function ago(ts) {
   if (!ts) return "never";
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -199,7 +288,9 @@ function paintChrome() {
   if (!S) return;
   if (link !== "live") {
     pill.className = "pill down";
-    pill.textContent = link === "polling" ? "polling" : link === "connecting" ? "connecting" : "reconnecting";
+    const age = lastPush ? Math.max(0, Math.round((Date.now() - lastPush) / 1000)) : null;
+    const why = link === "polling" ? "polling" : "reconnecting";
+    pill.textContent = why + (wsNote ? " (" + wsNote + ")" : "") + (age != null ? " · " + age + "s" : "");
   } else {
     pill.className = "pill " + (S.conn || "wait");
     pill.textContent = S.conn === "demo" ? "demo" : S.conn === "live" ? "live" : S.conn === "err" ? "offline" : "connecting";
@@ -516,7 +607,7 @@ function renderPackets() {
   const coreHeard = Number(S && S.pktFromCore) || 0;
   const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
     const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
-    const rssi = r.rssi == null ? "" : " · " + r.rssi + " dBm";
+    const rssi = r.rssi == null ? "" : " · " + rssiLine(r.rssi, r.src === "radio" ? r.noise : null, r.src === "radio");
     return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
       "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
       "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
@@ -556,7 +647,7 @@ function renderPackets() {
     follow();
     return;
   }
-  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + "<p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
+  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + noiseHead("radio RSSI") + "<p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others. The noise margin is only on packets this radio heard.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
     sortButton("packets") + searchBox + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
@@ -2441,6 +2532,7 @@ function feedRow(r) {
   return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
     "<b>" + esc(title) + "</b>" + side +
     "<div class='small'>" + esc(r.obs || "") + (r.snr != null ? " · " + Number(r.snr).toFixed(1) + " dB" : "") +
+    (r.rssi != null ? " · " + rssiLine(r.rssi, r.src === "radio" ? r.noise : null, r.src === "radio") : "") +
     " · " + (r.hops >= 0 ? r.hops + " hops" : "") + " · " + ago(r.ts) + "</div></div>";
 }
 
@@ -2473,7 +2565,7 @@ function renderFeed() {
   }), (r) => r.ts, "feed");
   const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
     ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
-  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + "<div class='row'><div class='chips row' id='filters'>" + srcs + chips + "</div>" + sortButton("feed") +
+  $("#view").innerHTML = "<div class='pad'><div class='row'><button type='button' class='btn' id='actback'>Tools</button><h2>Activity</h2></div>" + activityBar() + noiseHead("radio RSSI") + "<div class='row'><div class='chips row' id='filters'>" + srcs + chips + "</div>" + sortButton("feed") +
     "<label class='raw-search'>Search<input id='rawq' type='search' value='" + esc(rawQuery) + "' placeholder='Name, channel, text' autocomplete='off'></label></div></div><div class='list' id='feedlist'>" + rows + "</div>";
   follow();
   wireActivityBar();
@@ -2700,6 +2792,16 @@ function openMsgAct(m) {
     "<button type='button' class='set-row'>Received <span>" + esc(msgWhen(m.ts) || "—") + "</span></button>" +
     "<button type='button' class='set-row'>Path hash size <span>" + (bytes ? bytes + "-byte" : "—") + "</span></button>" +
     "<button type='button' class='set-row'>SNR <span>" + (m.snr != null ? Number(m.snr).toFixed(1) + " dB" : "—") + "</span></button>" +
+    "<button type='button' class='set-row'>RSSI <span>" + (function () {
+      const paths = (m.paths || []);
+      let rssi = m.rssi, noise = m.noise;
+      for (const p of paths) {
+        if (rssi == null && p.rssi != null) rssi = p.rssi;
+        if (noise == null && p.noise != null) noise = p.noise;
+      }
+      if (rssi == null) return "—";
+      return esc(rssiLine(rssi, noise, noise != null));
+    })() + "</span></button>" +
     "<button type='button' class='set-row'>Hops <span>" + (Number(m.hops) === 0 ? "Direct" : (m.hops > 0 ? m.hops : "—")) + "</span></button>" +
     "<button type='button' class='set-row' data-act='copy'>Copy text</button>" +
     "<button type='button' class='set-row' data-act='reply'>Reply</button>" +
@@ -3153,8 +3255,17 @@ function contactDetailHtml(r, c) {
   let dist = "";
   if (c.hasLoc && radio.hasLoc) dist = miles([Number(radio.lat), Number(radio.lon)], [Number(c.lat), Number(c.lon)]).toFixed(1) + " mi";
   const conv = (radio.convs || []).find((x) => x.id === "d:" + String(c.key).slice(0, 12));
-  let snr = null, rssi = null;
-  ((conv && conv.msgs) || []).forEach((m) => { if (m.snr != null) snr = m.snr; if (m.rssi != null) rssi = m.rssi; });
+  let snr = null, rssi = null, noise = null;
+  ((conv && conv.msgs) || []).forEach((m) => {
+    if (m.snr != null) snr = m.snr;
+    if (m.rssi != null) rssi = m.rssi;
+    if (m.noise != null) noise = m.noise;
+    (m.paths || []).forEach((p) => {
+      if (p.rssi != null) rssi = p.rssi;
+      if (p.noise != null) noise = p.noise;
+      if (p.snr != null) snr = p.snr;
+    });
+  });
   const link = meshContactLink(c.name || "", c.key);
   const rep = c.type === 2 || c.type === 3;
   const tools = rep ? "<div class='card'><h2>Repeater</h2><div class='row'><input id='rpw' type='password' placeholder='Repeater password'><button class='btn' id='login'>Log in</button>" +
@@ -3169,7 +3280,9 @@ function contactDetailHtml(r, c) {
     "<div class='card'><div class='small'>Location</div><p>" + (c.hasLoc ? esc(Number(c.lat).toFixed(5) + ", " + Number(c.lon).toFixed(5)) : "No position") +
     (dist ? " · " + dist + " from this radio" : "") + "</p>" +
     (c.hasLoc ? "<button type='button' class='btn' id='showmap'>Show on map</button>" : "") +
-    (snr != null || rssi != null ? "<p class='small'>" + (snr != null ? Number(snr).toFixed(1) + " dB" : "") + (rssi != null ? " · " + rssi + " dBm" : "") + "</p>" : "") + "</div>" +
+    (snr != null || rssi != null ? "<p class='small'>" + (snr != null ? Number(snr).toFixed(1) + " dB" : "") + (rssi != null ? " · " + rssiLine(rssi, noise, noise != null) : "") + "</p>" : "") +
+    "<div class='sig-head'><span class='small'>" + (sigFor(c.key).some((s) => String(s.key || "").length) && sigFor(c.key) !== (S.sig || []) ? "This contact, as this radio heard it" : "Recent RSSI this radio heard") + "</span>" +
+    sparkSvg(sigFor(c.key), noise != null ? noise : noiseNow()) + "</div></div>" +
     "<div class='card'><h2>Out path</h2><p class='small'>" + (c.routeHash ? c.routeHash + "-byte hashes" : "Path hash size follows the radio") + "</p>" +
     (c.pathLen < 0 ? "<p>Flood</p>" : "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + "</span></li>").join("") + "</ol>") +
     "<div class='row'><button class='btn' id='resetpath'>Reset path</button><button class='btn' id='setpath'>Set path</button>" +
@@ -3439,7 +3552,7 @@ function radioDesk(r) {
     "<div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + (r.fwCode ? " · firmware code " + r.fwCode : "") + "</div>" +
     "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "Battery not reported yet") + "</div>" +
     "<div class='small mono'>" + esc(r.selfKey || "") + "</div>" +
-    "<div class='small'>Noise " + (st.noise != null ? st.noise + " dBm" : "—") + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
+    "<div class='small'>Noise " + (st.noiseKnown ? st.noise + " dBm" : "unavailable") + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
     " · SNR " + (st.lastSnr != null ? st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
     "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
     "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
@@ -3902,13 +4015,14 @@ function renderStatus() {
     ["Listen", S.settings && S.settings.runningListen],
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
     ["Version", S.v],
-    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")]
+    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
+    ["Noise floor", (r.stats && r.stats.noiseKnown) ? (r.stats.noise + " dBm") : "unavailable — this radio did not report it"]
   ];
   const w = S.weather || {};
   const wxRows = w.ok ? [["Temperature", w.temp], ["Humidity", w.rh], ["Barometer", w.baro], ["Wind", w.wind], ["Rain today", w.rain], ["Beacon", w.line], ["Status", (w.stale ? "stale — " : "") + (w.status || "")]] :
     [["Status", w.status || "off"]];
   $("#view").innerHTML = "<div class='pad'><h2>Status</h2><div class='card'><dl>" +
-    rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl></div>" +
+    rows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") + "</dl>" + noiseHead("radio RSSI") + "</div>" +
     "<h2>Weather</h2><div class='card'><dl>" +
     wxRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
     "</dl><p><button class='btn' id='wxnow2'>Send now</button></p></div>" +
@@ -4221,7 +4335,8 @@ function renderSettings() {
     ["Area", (S.area || "") + " · " + (S.radiusMi || 0) + " mi"],
     ["Radio", (r.selfName || "—") + " · " + radioLinkView(r).text],
     ["Version", S.v],
-    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")]
+    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
+    ["Noise floor", (r.stats && r.stats.noiseKnown) ? (r.stats.noise + " dBm") : "unavailable — this radio did not report it"]
   ];
   $("#view").innerHTML = "<div class='pad grid' id='settings-root'><h2>Settings</h2>" +
     "<div class='need-banner' id='needbanner' hidden></div>" +
@@ -4342,7 +4457,7 @@ function renderSettings() {
     "</section>" +
     "<section class='card'><h2>Status</h2><dl>" +
     statusRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
-    "</dl><p><button type='button' class='btn act' id='test'>Test alert</button></p></section>" +
+    "</dl>" + noiseHead("radio RSSI") + "<p><button type='button' class='btn act' id='test'>Test alert</button></p></section>" +
     "<div class='savebar' id='savebar' hidden><span>Unsaved changes</span><button type='button' class='btn' id='savediscard'>Discard</button><button type='button' class='btn primary' id='saveall'>Save</button></div></div>";
   document.querySelectorAll(".need-hint").forEach((el) => { el.hidden = true; });
   bindSection(document.getElementById("form-source"), (v) => { savePi({ source: v.source }); });
@@ -4930,16 +5045,12 @@ function startPoll() {
     via = "poll";
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
-      if (res.ok) {
-        apply(await res.json());
-        // A socket that just delivered a frame is live. Don't paint POLLING over it.
-        if (link !== "live" && !(lastPush && Date.now() - lastPush < 8000)) link = "polling";
-      }
+        if (res.ok) apply(await res.json());
       const nr = await fetch("/api/nodes", { cache: "no-store" });
       if (nr.ok) apply(await nr.json());
       if (S) paintChrome();
     } catch (e) {
-      link = "reconnecting";
+      if (link === "live") link = "reconnecting";
       if (S) paintChrome();
     } finally {
       via = "ws";
@@ -4984,8 +5095,9 @@ function connect() {
   sock.onclose = (ev) => {
     if (sock !== ws) return;
     ws = null;
-    wsNote = "closed " + (ev && ev.code != null ? ev.code : "") + (ev && ev.reason ? " " + ev.reason : "");
-    if (link === "live" || link === "connecting") link = "reconnecting";
+    const code = ev && ev.code != null ? ev.code : "";
+    wsNote = "closed " + code + (ev && ev.reason ? " " + ev.reason : "");
+    link = "reconnecting";
     if (S) paintChrome();
     startPoll();
     scheduleConnect();
@@ -4997,34 +5109,28 @@ function connect() {
 }
 function scheduleConnect() {
   if (connectTimer) return;
-  const wait = reconnectDelay;
-  reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.6));
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  const base = reconnectDelay;
+  reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.7));
+  const wait = Math.max(200, Math.round(base * (0.75 + Math.random() * 0.5)));
   connectTimer = setTimeout(() => { connectTimer = null; connect(); }, wait);
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (ws && ws.readyState === 1) return;
+  reconnectDelay = 250;
+  if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+  connect();
+});
 setInterval(() => {
-  const stale = lastPush && Date.now() - lastPush > 8000;
-  if (link === "live" && stale) {
-    link = "reconnecting";
-    if (S) paintChrome();
+  // A quiet stretch is not a disconnect. Pings are not delivered as messages,
+  // and a backgrounded phone tab freezes timers. Only a closed socket reconnects.
+  if (!ws || ws.readyState > 1) {
+    if (link === "live") link = "reconnecting";
     startPoll();
-    if (ws) { try { ws.close(); } catch (e) {} }
     scheduleConnect();
-  } else if (link !== "live") {
-    // An open socket that never delivers a frame leaves the badge on POLLING.
-    // Close it so the next attempt can receive the snapshot.
-    if (ws && ws.readyState === 1 && lastPush && Date.now() - lastPush < 8000) {
-      link = "live";
-      stopPoll();
-      if (S) paintChrome();
-    } else {
-      if (ws && ws.readyState === 1 && Date.now() - wsStarted > 8000 && (!lastPush || Date.now() - lastPush > 8000)) {
-        wsNote = "no frame for 8s on " + (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
-        try { ws.close(); } catch (e) {}
-      }
-      startPoll();
-      scheduleConnect();
-    }
   }
+  if (link !== "live" && S) paintChrome();
 }, 1000);
 async function boot() {
   const res = await fetch("/api/state", { cache: "no-store" });
