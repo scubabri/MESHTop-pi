@@ -564,6 +564,13 @@ static Json scopeJson() {
   return o;
 }
 
+static int hostTzOffsetMin(time_t sec) {
+  std::tm loc{};
+  localtime_r(&sec, &loc);
+  std::tm asUtc = loc;
+  time_t as = timegm(&asUtc);
+  return (int)((as - sec) / 60);
+}
 static Json latlon(double la, double lo) {
   Json a = Json::arr();
   a.push(Json::num(la));
@@ -1187,6 +1194,7 @@ static Json buildState(bool full) {
     char clk[16];
     std::snprintf(clk, sizeof clk, "%02d:%02d:%02d", g.tm_hour, g.tm_min, g.tm_sec);
     o["clock"] = Json::str(clk);
+    o["tzOff"] = Json::integer(hostTzOffsetMin(sec));
     o["chatRev"] = Json::integer((long long)radio.chatRev);
     o["nodeRev"] = Json::integer((long long)nodeRev);
     Json sent = Json::obj();
@@ -1260,6 +1268,7 @@ static Json buildState(bool full) {
   char clk[16];
   std::snprintf(clk, sizeof clk, "%02d:%02d:%02d", g.tm_hour, g.tm_min, g.tm_sec);
   o["clock"] = Json::str(clk);
+  o["tzOff"] = Json::integer(hostTzOffsetMin(sec));
   Json maps = Json::arr();
   for (auto &p : packs)
     if (p.ok) maps.push(Json::str(p.name));

@@ -95,6 +95,16 @@ function dropMsg(id) {
   const hist = S.histories || {};
   Object.keys(hist).forEach((k) => { hist[k] = (hist[k] || []).filter((m) => m.id !== id); });
 }
+function fresher(prev, m) {
+  if (!prev) return true;
+  const real = m.id && String(m.id).indexOf("pending-") !== 0;
+  if (prev.pending && real) return true;
+  const a = Number(prev.rev) || 0;
+  const b = Number(m.rev) || 0;
+  if (a && b && b < a) return false;
+  if (a && !b && !m.pending) return false;
+  return true;
+}
 function placeMsg(m) {
   if (!m || !S) return;
   noteRev(m);
@@ -106,24 +116,37 @@ function placeMsg(m) {
     conv = { id: m.conv, title: m.title || "", channel: !!m.channel, msgs: [] };
     S.radio.convs.push(conv);
   }
-  const same = (x) => (m.id && x.id === m.id) || (!m.id && Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
+  const real = m.id && String(m.id).indexOf("pending-") !== 0;
+  const same = (x) => {
+    if (m.id && x.id === m.id) return true;
+    if (x.pending && real && x.mine && m.mine && x.text === m.text && x.conv === m.conv) return true;
+    if (!m.id && Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine) return true;
+    return false;
+  };
+  const put = (list) => {
+    const i = list.findIndex(same);
+    if (i >= 0) {
+      if (!fresher(list[i], m)) return list[i];
+      list[i] = Object.assign({}, list[i], m);
+      return list[i];
+    }
+    list.push(m);
+    return m;
+  };
+  let kept = m;
   if (conv) {
     conv.msgs = conv.msgs || [];
-    const i = conv.msgs.findIndex(same);
-    if (i >= 0) conv.msgs[i] = Object.assign({}, conv.msgs[i], m);
-    else conv.msgs.push(m);
+    kept = put(conv.msgs);
   }
   const title = String(m.title || (conv && conv.title) || "");
   const key = title.replace(/^#/, "").toLowerCase();
   if (key) {
     const arr = S.histories[key] || S.histories[title] || [];
-    const j = arr.findIndex(same);
-    if (j >= 0) arr[j] = Object.assign({}, arr[j], m);
-    else arr.push(m);
+    put(arr);
     S.histories[key] = arr;
     if (title && title !== key) S.histories[title] = arr;
   }
-  if (msgAct && m.id && msgAct.id === m.id) openMsgAct(Object.assign({}, msgAct, m), !!(m.channel || (conv && conv.channel)));
+  if (msgAct && kept && kept.id && msgAct.id === kept.id) openMsgAct(Object.assign({}, msgAct, kept), !!(m.channel || (conv && conv.channel)));
 }
 function send(op) {
   const body = JSON.stringify(op);
@@ -162,11 +185,19 @@ function send(op) {
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+function piParts(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return null;
+  const ms = (n > 1e12 ? n : n * 1000) + (Number(S && S.tzOff) || 0) * 60000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  return { Y: d.getUTCFullYear(), M: d.getUTCMonth(), D: d.getUTCDate(), h: d.getUTCHours(), m: d.getUTCMinutes(), s: d.getUTCSeconds() };
+}
 function when(ts) {
-  if (!ts) return "—";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleString();
+  const p = piParts(ts);
+  if (!p) return "—";
+  const z = (x) => String(x).padStart(2, "0");
+  return z(p.D) + " " + MSG_MONTHS[p.M] + " " + p.Y + " " + z(p.h) + ":" + z(p.m);
 }
 // Signal bands for the sparkline and the margin text.
 // Green: SNR at least +5 dB, or RSSI at least 10 dB above the noise floor stored with that packet.
@@ -327,7 +358,8 @@ function apply(msg) {
   }
   if (msg.t === "chat") {
     if (!S) return;
-    for (const m of msg.items || []) placeMsg(m);
+    const items = (msg.items || []).slice().sort((a, b) => (Number(a.rev) || 0) - (Number(b.rev) || 0));
+    for (const m of items) placeMsg(m);
     if (Number(msg.rev) > chatRev) chatRev = Number(msg.rev);
     paintChrome();
     requestPaint();
@@ -2847,11 +2879,10 @@ let msgAct = null;
 let meshShown = [];
 let chatterCut = {};
 function msgWhen(ts) {
-  const n = Number(ts) || 0;
-  if (!n) return "";
-  const d = new Date(n > 1e12 ? n : n * 1000);
+  const d = piParts(ts);
+  if (!d) return "";
   const p = (x) => String(x).padStart(2, "0");
-  return p(d.getDate()) + "/" + MSG_MONTHS[d.getMonth()] + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  return p(d.D) + "/" + MSG_MONTHS[d.M] + " " + p(d.h) + ":" + p(d.m);
 }
 function senderBlocked(who) {
   const w = (who || "").trim().toLowerCase();
@@ -2865,11 +2896,10 @@ function msgHashBytes(m) {
   return p && Number(p.hashBytes) || 0;
 }
 function msgClock(ts) {
-  const n = Number(ts) || 0;
-  if (!n) return "";
-  const d = new Date(n > 1e12 ? n : n * 1000);
+  const d = piParts(ts);
+  if (!d) return "";
   const p = (x) => String(x).padStart(2, "0");
-  return p(d.getHours()) + ":" + p(d.getMinutes());
+  return p(d.h) + ":" + p(d.m);
 }
 function formatRtt(ms) {
   const n = Number(ms) || 0;
@@ -2878,11 +2908,10 @@ function formatRtt(ms) {
   return (Math.round(n / 100) / 10) + " s";
 }
 function msgClockSec(ts) {
-  const n = Number(ts) || 0;
-  if (!n) return "";
-  const d = new Date(n > 1e12 ? n : n * 1000);
+  const d = piParts(ts);
+  if (!d) return "";
   const p = (x) => String(x).padStart(2, "0");
-  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  return p(d.h) + ":" + p(d.m) + ":" + p(d.s);
 }
 function statusIcon(kind) {
   if (kind === "sending") return "<span class='st-ico wait' title='sending'>&#9719;</span>";
@@ -3684,14 +3713,13 @@ function heardLabel(c) {
   return "never heard";
 }
 function piWhen(ts) {
-  const n = Number(ts) || 0;
-  if (!n) return "";
-  const d = new Date(n > 1e12 ? n : n * 1000);
+  const d = piParts(ts);
+  if (!d) return "";
   const p = (x) => String(x).padStart(2, "0");
-  const hm = p(d.getHours()) + ":" + p(d.getMinutes());
-  const now = new Date(Number(S && S.now) || Date.now());
-  if (d.toDateString() === now.toDateString()) return hm;
-  return ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()] + " " + d.getDate() + " " + hm;
+  const hm = p(d.h) + ":" + p(d.m);
+  const now = piParts((S && S.now) || Date.now());
+  if (now && d.Y === now.Y && d.M === now.M && d.D === now.D) return hm;
+  return MSG_MONTHS[d.M] + " " + d.D + " " + hm;
 }
 function piAgo(ts) {
   if (!ts) return "never";
