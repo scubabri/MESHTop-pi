@@ -430,12 +430,18 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
   box-shadow: 0 0 0 3px #e6b15a, 0 0 0 6px #141c26;
 }
 .node-badge .trace-hopnum {
-  font-style: normal; font-weight: 800; line-height: 1; letter-spacing: -0.04em;
+  font-style: normal; font-weight: 800; line-height: 1; letter-spacing: 0;
   font-size: 1.35em; color: #1a1204;
 }
-.node-badge .trace-hopnum[data-n="2"] { font-size: 0.82em; }
-.node-badge .trace-hopnum[data-n="3"],
-.node-badge .trace-hopnum[data-n="4"] { font-size: 0.62em; }
+.leaflet-marker-icon .node-badge.trace-multi {
+  width: max-content; min-width: 100%; height: 100%;
+  padding: 0 12px; border-radius: 999px; box-sizing: content-box;
+  position: absolute; left: 50%; top: 0; transform: translateX(-50%);
+  white-space: nowrap;
+}
+.node-badge.trace-multi .trace-hopnum { font-size: 1em; }
+.node-badge.trace-multi .trace-hopnum[data-n="3"] { font-size: 0.88em; }
+.node-badge.trace-multi .trace-hopnum[data-n="4"] { font-size: 0.76em; }
 .node-badge.trace-start { box-shadow: 0 0 0 3px #39d0ff; }
 .node-badge.trace-start::after {
   content: "Start"; position: absolute; left: 50%; top: calc(100% + 2px); transform: translateX(-50%);

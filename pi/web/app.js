@@ -1933,6 +1933,22 @@ function installLegend() {
   map._meshLegend = new Legend();
   map.addControl(map._meshLegend);
 }
+function tracePinPane() {
+  if (!map) return null;
+  if (!map.getPane("tracepins")) {
+    const pane = map.createPane("tracepins");
+    pane.style.zIndex = "635";
+  }
+  return map.getPane("tracepins");
+}
+function syncTracePane(m, iconHtml) {
+  if (!map || !m || !m.getElement) return;
+  const el = m.getElement();
+  if (!el) return;
+  const on = String(iconHtml || "").indexOf("trace-on") >= 0 || String(iconHtml || "").indexOf("trace-start") >= 0;
+  const pane = on ? tracePinPane() : map.getPane("markerPane");
+  if (pane && el.parentNode !== pane) pane.appendChild(el);
+}
 function keepMarker(markers, layer, key, ll, iconHtml, html) {
   let m = markers.get(key);
   if (!m) {
@@ -1947,6 +1963,7 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     });
     m.addTo(layer);
     markers.set(key, m);
+    syncTracePane(m, iconHtml);
     return;
   }
   const at = m.getLatLng();
@@ -1959,6 +1976,7 @@ function keepMarker(markers, layer, key, ll, iconHtml, html) {
     m._meshHtml = html;
     m.setPopupContent(html);
   }
+  syncTracePane(m, iconHtml);
 }
 const HEARD_MS = { "15m": 15 * 60000, "1h": 3600000, "6h": 6 * 3600000, "24h": 86400000, "7d": 7 * 86400000 };
 function defaultMapFilter() {
@@ -2786,10 +2804,10 @@ function paintTraceDotNow() {
   const dist = ((performance.now() - traceDot.t0) % loop) / loop * maxD;
   const h = pointAt(proj.p, proj.cum, dist);
   fxCtx.beginPath();
-  fxCtx.arc(h.x, h.y, 4, 0, Math.PI * 2);
+  fxCtx.arc(h.x, h.y, 6, 0, Math.PI * 2);
   fxCtx.fillStyle = "#ffffff";
   fxCtx.strokeStyle = "#ffb020";
-  fxCtx.lineWidth = 2;
+  fxCtx.lineWidth = 2.5;
   fxCtx.globalAlpha = 1;
   fxCtx.fill();
   fxCtx.stroke();
@@ -5910,7 +5928,8 @@ function traceMarkIcon(icon, key) {
   const open = icon.indexOf(">");
   const close = icon.lastIndexOf("</span>");
   if (open < 0 || close < 0) return icon;
-  const head = icon.slice(0, open).replace("node-badge", "node-badge trace-on");
+  const multi = nums.length > 1 ? " trace-multi" : "";
+  const head = icon.slice(0, open).replace("node-badge", "node-badge trace-on" + multi);
   return head + "><b class='trace-hopnum' data-n='" + nums.length + "'>" + esc(nums.join(",")) + "</b></span>";
 }
 function mapNode(key) {
