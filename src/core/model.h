@@ -32,6 +32,7 @@ struct Node {
   double lat = 0, lon = 0;
   int64_t last = 0;       // radio hear time, epoch ms. 0 = this radio has not heard it
   int64_t scopeLast = 0;  // CoreScope packet or advert time on the Pi clock. Directory last_seen is not this
+  int64_t dirSeen = 0;    // directory last_seen, kept for labels only. Not a hear and not map activity
   bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
   bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
   bool fromScope = false;
@@ -262,6 +263,8 @@ class Model {
   void forgetHeardStamps();
   // CoreScope packet or advert activity. Does not set last or heardRadio.
   void noteScope(const std::string &key, int64_t now);
+  // Directory last_seen. Does not set last, heardRadio, or scopeLast, and does not wait on the network.
+  void noteDirSeen(const std::string &key, int64_t when);
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);

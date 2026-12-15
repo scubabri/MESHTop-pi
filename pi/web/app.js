@@ -266,6 +266,55 @@ function apply(msg) {
     fetch("/api/nodes", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => {});
     return;
   }
+  if (msg.t === "chat") {
+    if (!S) return;
+    S.radio = S.radio || {};
+    S.radio.convs = S.radio.convs || [];
+    S.histories = S.histories || {};
+    for (const m of msg.items || []) {
+      let conv = S.radio.convs.find((c) => c.id === m.conv);
+      if (!conv) {
+        conv = { id: m.conv, title: m.title || "", channel: !!m.channel, msgs: [] };
+        S.radio.convs.push(conv);
+      }
+      conv.msgs = conv.msgs || [];
+      const i = conv.msgs.findIndex((x) => Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
+      if (i >= 0) conv.msgs[i] = Object.assign({}, conv.msgs[i], m);
+      else conv.msgs.push(m);
+      const title = String(m.title || "");
+      const key = title.replace(/^#/, "").toLowerCase();
+      if (key) {
+        const arr = S.histories[key] || S.histories[title] || [];
+        const j = arr.findIndex((x) => Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
+        if (j >= 0) arr[j] = Object.assign({}, arr[j], m);
+        else arr.push(m);
+        S.histories[key] = arr;
+        if (title && title !== key) S.histories[title] = arr;
+      }
+    }
+    paintChrome();
+    requestPaint();
+    return;
+  }
+  if (msg.t === "feed") {
+    if (!S) return;
+    const have = {};
+    (S.feed || []).forEach((r) => { have[String(r.ts) + "|" + (r.who || "") + "|" + (r.txt || "") + "|" + (r.label || "")] = 1; });
+    const add = [];
+    for (const r of msg.items || []) {
+      if (traceClearAt > 0 && Number(r.ts) <= traceClearAt) { r.pts = []; r.legs = []; }
+      const k = String(r.ts) + "|" + (r.who || "") + "|" + (r.txt || "") + "|" + (r.label || "");
+      if (have[k]) continue;
+      have[k] = 1;
+      add.push(r);
+    }
+    if (add.length) {
+      S.feed = add.concat(S.feed || []).slice(0, 200);
+      if (screen === "map" && mapReady) { drawNodes(); drawStreaks(); paintMapStat(); }
+      requestPaint();
+    }
+    return;
+  }
   if (msg.t === "raw" || msg.t === "packets") {
     mergePackets(msg.items || msg.packets || []);
     return;
@@ -285,9 +334,33 @@ function apply(msg) {
   }
   if (msg.t && msg.t !== "state") return;
   const prevAlert = S && S.alerts && S.alerts[0] ? S.alerts[0].ts + S.alerts[0].title : "";
-  S = msg;
+  if (msg.compact) {
+    const prev = S || {};
+    const prevRadio = prev.radio || {};
+    const nextRadio = Object.assign({}, msg.radio || {});
+    if (Array.isArray(nextRadio.convs)) {
+      nextRadio.convs = nextRadio.convs.map((c) => {
+        const old = (prevRadio.convs || []).find((x) => x.id === c.id);
+        if (old && (!c.msgs || !c.msgs.length)) c.msgs = old.msgs || [];
+        return c;
+      });
+    }
+    msg.radio = Object.assign({}, prevRadio, nextRadio);
+    const histories = prev.histories;
+    const feed = prev.feed;
+    S = Object.assign({}, prev, msg);
+    if (!msg.histories) S.histories = histories || {};
+    if (!msg.feed) S.feed = feed || [];
+    delete S.packets;
+    delete S.raw;
+  } else S = msg;
   pullNodes(false);
   if (Number(S.traceClearAt) > traceClearAt) traceClearAt = Number(S.traceClearAt);
+  if (traceClearAt > 0 && Array.isArray(S.feed)) {
+    for (const r of S.feed) {
+      if (Number(r.ts) <= traceClearAt) { r.pts = []; r.legs = []; }
+    }
+  }
   if (S.nodeClearAt != null) {
     const n = Number(S.nodeClearAt) || 0;
     const prev = nodeClearAt;
@@ -359,6 +432,23 @@ function paintChrome() {
     pill.title = lastClose ? ("Last close " + lastClose.code + (lastClose.liveSec != null ? ". Was live " + lastClose.liveSec + "s" : "")) : "";
   }
   pill.onclick = () => { if (link !== "live") reconnectNow(); };
+  const cs = document.getElementById("cspull");
+  if (cs) {
+    const sc = S.scope || {};
+    const st = sc.state || (S.source === "radio" ? "off" : "offline");
+    const label = st === "live" ? "CoreScope" : st === "stale" ? "CoreScope stale" : st === "offline" ? "CoreScope offline" : "CoreScope off";
+    cs.className = "pill cs-" + (st === "live" || st === "stale" || st === "offline" || st === "off" ? st : "off");
+    cs.textContent = label;
+    if (st === "live") cs.title = "Updated " + (sc.lastData ? piAgo(sc.lastData) : "just now");
+    else if (st === "stale") cs.title = sc.lastData ? ("No CoreScope data for " + piAgo(sc.lastData)) : "No CoreScope data yet";
+    else if (st === "offline") cs.title = (sc.err || "Unreachable") + (sc.lastOk ? " · last success " + piWhen(sc.lastOk) : " · no successful contact yet");
+    else cs.title = "CoreScope is off. The radio still works.";
+    cs.onclick = () => {
+      show("settings");
+      const el = document.getElementById("sec-scope");
+      if (el) el.scrollIntoView({ block: "start" });
+    };
+  }
   const src = S.source === "radio" ? "Radio only" : S.source === "corescope" ? "CoreScope only" : "CoreScope + radio";
   $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
   const ppm = $("#ppm");
@@ -523,7 +613,7 @@ function viewSig() {
   }
   if (screen === "status") {
     const w = S.weather || {};
-    return ["status", S.conn, S.ppm, S.v, w.temp || "", w.status || ""].join("|");
+    return ["status", S.conn, S.ppm, S.v, S.wsClients || 0, (S.scope && S.scope.state) || "", w.temp || "", w.status || ""].join("|");
   }
   if (screen === "map") {
     const f = S.feed || [];
@@ -2925,20 +3015,34 @@ function repeaterPool() {
 function hopCandidates() {
   const out = [];
   const seen = {};
-  const add = (key, name, lat, lon) => {
+  const roles = { 1: "companion", 2: "repeater", 3: "room", 4: "sensor" };
+  const add = (key, name, lat, lon, role, radioAt, dirSeen) => {
     const id = String(key || "").toLowerCase();
-    if (id.length < 2 || seen[id]) return;
-    seen[id] = 1;
+    if (id.length < 2) return;
     const loc = finiteLL([lat, lon]);
-    out.push({ key: id, name: name || id.slice(0, 8), lat: loc ? Number(lat) : null, lon: loc ? Number(lon) : null, hasLoc: loc });
+    const prev = seen[id];
+    if (prev) {
+      if (!prev.role && role) prev.role = role;
+      if (!prev.radioAt && Number(radioAt) > 0) prev.radioAt = Number(radioAt);
+      if (!prev.dirSeen && Number(dirSeen) > 0) prev.dirSeen = Number(dirSeen);
+      if (!prev.hasLoc && loc) { prev.lat = Number(lat); prev.lon = Number(lon); prev.hasLoc = true; }
+      return;
+    }
+    const row = { key: id, name: name || id.slice(0, 8), lat: loc ? Number(lat) : null, lon: loc ? Number(lon) : null, hasLoc: !!loc, role: role || "", radioAt: Number(radioAt) || 0, dirSeen: Number(dirSeen) || 0 };
+    seen[id] = row;
+    out.push(row);
   };
-  (hopBook || []).forEach((n) => add(n[0], n[1], n[2], n[3]));
+  (hopBook || []).forEach((n) => add(n[0], n[1], n[2], n[3], n[4], n[5], n[6]));
   (nodes || []).forEach((n) => {
     const kind = stationKind(n[2]);
-    if (kind === "repeater" || kind === "room") add(n[0], n[1], n[3], n[4]);
+    if (kind === "repeater" || kind === "room") {
+      const src = n[6];
+      const radioAt = (src === "radio" || src === "both") ? n[5] : 0;
+      add(n[0], n[1], n[3], n[4], kind, radioAt, 0);
+    }
   });
   ((S.radio && S.radio.contacts) || []).forEach((c) => {
-    if (c.type === 2 || c.type === 3) add(c.key, c.name, c.hasLoc ? c.lat : null, c.hasLoc ? c.lon : null);
+    if (c.type === 2 || c.type === 3) add(c.key, c.name, c.hasLoc ? c.lat : null, c.hasLoc ? c.lon : null, roles[c.type] || "", c.heard, 0);
   });
   return out;
 }
@@ -2956,7 +3060,7 @@ function resolveOrdered(prefixes, inbound) {
     const near = anchorOk && at ? all.filter((n) => n.hasLoc && miles(at, [n.lat, n.lon]) <= HOP_MI) : [];
     if (near.length === 1) {
       const km = miles(at, [near[0].lat, near[0].lon]) * 1.609344;
-      slots[i] = { pref: p, name: near[0].name, dash: false, at: [near[0].lat, near[0].lon], km: km, key: near[0].key, names: [] };
+      slots[i] = { pref: p, name: near[0].name, dash: false, at: [near[0].lat, near[0].lon], km: km, key: near[0].key, names: [], role: near[0].role || "", radioAt: near[0].radioAt || 0, dirSeen: near[0].dirSeen || 0 };
       at = slots[i].at.slice();
       anchorOk = true;
       return;
@@ -2968,7 +3072,7 @@ function resolveOrdered(prefixes, inbound) {
       return;
     }
     if (all.length === 1 && !all[0].hasLoc) {
-      slots[i] = { pref: p, name: all[0].name, dash: true, at: null, km: null, noLoc: true, names: [] };
+      slots[i] = { pref: p, name: all[0].name, dash: true, at: null, km: null, noLoc: true, names: [], role: all[0].role || "", radioAt: all[0].radioAt || 0, dirSeen: all[0].dirSeen || 0 };
       anchorOk = false;
       return;
     }
@@ -3157,11 +3261,38 @@ function closeMsgAct() {
   const box = document.getElementById("msgact");
   if (box) box.hidden = true;
 }
+function hopTitle(h) {
+  if (h.names && h.names.length) return (h.pref || "??") + " · ambiguous: " + h.names.join(" / ");
+  if (h.name) return h.name + " (" + h.pref + ")";
+  return h.pref || "??";
+}
+function hopHeardBits(h) {
+  const scope = (S && S.scope) || {};
+  const now = Number(S && S.now) || Date.now();
+  let at = 0, via = "";
+  if (scope.reachable && Number(h.dirSeen) > 0) { at = Number(h.dirSeen); via = "CoreScope"; }
+  else if (Number(h.radioAt) > 0) { at = Number(h.radioAt); via = "radio"; }
+  if (!at) return { text: "never heard", quiet: false, at: 0 };
+  return { text: via + " · " + piAgo(at), quiet: now - at > 6 * 3600 * 1000, at: at, via: via };
+}
+function hopDetailHtml(h) {
+  if (h.names && h.names.length) return "<div class='hop-detail'>" + esc(hopTitle(h)) + "</div>";
+  const heard = hopHeardBits(h);
+  const bits = [];
+  if (h.role) bits.push(h.role);
+  if (h.km != null) bits.push(Math.round(h.km) + " km from previous");
+  else if (h.noLoc) bits.push("no location");
+  bits.push(heard.text);
+  const quiet = heard.quiet ? " <span class='quiet-note'>quiet since " + esc(piWhen(heard.at)) + "</span>" : "";
+  return "<div class='hop-detail'><b>" + esc(hopTitle(h)) + "</b><div class='small'>" + esc(bits.join(" · ")) + quiet + "</div></div>";
+}
 function deliveryHtml(m) {
   const rows = (m.attempts || []).map((a) => {
-    const route = a.flood ? "flood" : ((a.hops || []).map((h) => hopName(h) || h).join(" → ") || "path");
+    const walked = a.flood ? [] : resolveOrdered(a.hops || [], false);
+    const route = a.flood ? "flood" : (walked.map(hopTitle).join(" → ") || "path");
     const timeout = Number(a.timeoutMs) > 0 ? formatRtt(a.timeoutMs) : "—";
-    return "<div class='small deliv-row'>" + esc(msgClockSec(a.at) || "—") + " · " + esc(route) + " · timeout " + esc(timeout) + " · " + esc(a.result || "sending") + "</div>";
+    return "<div class='small deliv-row'>" + esc(msgClockSec(a.at) || "—") + " · " + esc(route) + " · timeout " + esc(timeout) + " · " + esc(a.result || "sending") +
+      walked.map(hopDetailHtml).join("") + "</div>";
   }).join("");
   return "<div class='card' id='deliv'><b>Delivery</b>" + (rows || "<p class='small'>No attempts yet.</p>") + "</div>";
 }
@@ -3515,6 +3646,16 @@ function heardLabel(c) {
   if (c && Number(c.advert) > 0) return "advert " + piAgo(c.advert) + " (sender clock)";
   return "never heard";
 }
+function piWhen(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "";
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  const hm = p(d.getHours()) + ":" + p(d.getMinutes());
+  const now = new Date(Number(S && S.now) || Date.now());
+  if (d.toDateString() === now.toDateString()) return hm;
+  return ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()] + " " + d.getDate() + " " + hm;
+}
 function piAgo(ts) {
   if (!ts) return "never";
   const now = (S && S.now) ? Number(S.now) : Date.now();
@@ -3742,18 +3883,15 @@ function routeLabel(c) {
   let s = n + (n === 1 ? " hop" : " hops");
   const first = (c.route || [])[0];
   if (first) {
-    const w = resolveHopWalk([first]);
-    if (w[0] && !w[0].dash && w[0].label && w[0].label !== w[0].pref) s += " · " + w[0].label;
+    const w = resolveOrdered([first], false);
+    if (w[0] && w[0].name) s += " · " + w[0].name;
   }
   return s;
 }
 function hopList(hops) {
-  const walked = resolveHopWalk(hops || []);
+  const walked = resolveOrdered(hops || [], false);
   if (!walked.length) return "<p class='small'>No hops</p>";
-  return "<ol class='trace-ol'>" + walked.map((h) => {
-    const label = h.dash ? ("?? " + (h.pref || "")) : (h.label || h.pref);
-    return "<li>" + esc(label) + " <span class='small'>" + esc(h.pref) + "</span></li>";
-  }).join("") + "</ol>";
+  return "<div class='hop-list' id='outlist'>" + walked.map(hopDetailHtml).join("") + "</div>";
 }
 function drawHopPath(hops) {
   if (!map) show("map");
@@ -4530,7 +4668,7 @@ function renderStatus() {
     ["Listen", S.settings && S.settings.runningListen],
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
     ["Version", S.v],
-    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
+    ["WebSocket", "this tab " + ((typeof ws !== "undefined" && ws && (ws.readyState === 0 || ws.readyState === 1)) ? 1 : 0) + " socket · server sockets " + (S.wsClients != null ? S.wsClients : 0)],
     ["Noise floor", noiseFloorText()]
   ];
   const w = S.weather || {};
@@ -4850,7 +4988,7 @@ function renderSettings() {
     ["Area", (S.area || "") + " · " + (S.radiusMi || 0) + " mi"],
     ["Radio", (r.selfName || "—") + " · " + radioLinkView(r).text],
     ["Version", S.v],
-    ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
+    ["WebSocket", "this tab " + ((typeof ws !== "undefined" && ws && (ws.readyState === 0 || ws.readyState === 1)) ? 1 : 0) + " socket · server sockets " + (S.wsClients != null ? S.wsClients : 0)],
     ["Noise floor", noiseFloorText()]
   ];
   $("#view").innerHTML = "<div class='pad grid' id='settings-root'><h2>Settings</h2>" +
@@ -5675,19 +5813,23 @@ function closeSocket() {
   old.onclose = null;
   try { old.close(); } catch (e) {}
 }
+let wsOpening = false;
 function connect() {
+  if (wsOpening) return;
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  wsOpening = true;
   closeSocket();
   const proto = location.protocol === "https:" ? "wss" : "ws";
   let sock;
   try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
-  catch (e) { link = "reconnecting"; startPoll(); scheduleConnect(); return; }
+  catch (e) { wsOpening = false; link = "reconnecting"; startPoll(); scheduleConnect(); return; }
   ws = sock;
   wsStarted = Date.now();
   const page = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
   wsNote = "opening " + page;
   sock.onopen = () => {
     if (sock !== ws) return;
+    wsOpening = false;
     reconnectStep = 0;
     wsLiveSince = Date.now();
     wsNote = "open " + page;
@@ -5711,6 +5853,7 @@ function connect() {
   sock.onclose = (ev) => {
     if (sock !== ws) return;
     ws = null;
+    wsOpening = false;
     const code = ev && ev.code != null ? ev.code : "";
     const liveSec = wsLiveSince ? Math.max(0, Math.round((Date.now() - wsLiveSince) / 1000)) : null;
     lastClose = { code: code, reason: (ev && ev.reason) || "", liveSec: liveSec };
@@ -5729,12 +5872,14 @@ function connect() {
 function reconnectNow() {
   reconnectStep = 0;
   if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
-  if (ws && ws.readyState === 1) return;
+  if (wsOpening) return;
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   closeSocket();
   connect();
 }
 function scheduleConnect() {
   if (connectTimer) return;
+  if (wsOpening) return;
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   const steps = [1000, 2000, 3000, 5000];
   const base = steps[Math.min(reconnectStep, steps.length - 1)];
@@ -5755,7 +5900,7 @@ window.addEventListener("online", wakeSocket);
 setInterval(() => {
   // A quiet stretch is not a disconnect. Pings are not delivered as messages,
   // and a backgrounded phone tab freezes timers. Only a closed socket reconnects.
-  if (!ws || ws.readyState > 1) {
+  if (!wsOpening && (!ws || ws.readyState > 1)) {
     if (link === "live") link = "reconnecting";
     startPoll();
     scheduleConnect();

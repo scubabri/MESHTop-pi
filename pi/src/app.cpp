@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace app {
 
@@ -57,6 +58,9 @@ static bool usingFake = false, usingSerial = false, usingBle = false;
 static bool linkUp = false, fakeUp = false, demoSeeded = false;
 static std::string linkMsg, csMsg = "Starting...", transportLabel = "off";
 static int csConn = st::CONN_WAIT;
+static int64_t csLastData = 0, csLastOk = 0;
+static std::string csLastErr;
+static int scopeHold = -1;  // demo screenshots: -1 follow the real state, 0 force offline, 1 force reachable
 static std::string runningHost;
 static int runningPort = 0;
 
@@ -535,6 +539,31 @@ static std::string connMessage() {
   return csMsg;
 }
 
+static Json scopeJson() {
+  int64_t now = wallMs();
+  bool on = model.cfg.useCoreScope && !model.cfg.radioOnly();
+  bool reachable = false;
+  if (on) {
+    if (scopeHold == 0) reachable = false;
+    else if (scopeHold == 1) reachable = true;
+    else if (model.cfg.demo) reachable = true;
+    else reachable = csConn == st::CONN_LIVE;
+  }
+  std::string state = "off";
+  if (!on) state = "off";
+  else if (!reachable) state = "offline";
+  else if (csLastData <= 0 || now - csLastData > 120000) state = "stale";
+  else state = "live";
+  Json o = Json::obj();
+  o["on"] = Json::boolean(on);
+  o["reachable"] = Json::boolean(reachable);
+  o["state"] = Json::str(state);
+  o["lastData"] = Json::integer(csLastData);
+  o["lastOk"] = Json::integer(csLastOk);
+  o["err"] = Json::str(csLastErr);
+  return o;
+}
+
 static Json latlon(double la, double lo) {
   Json a = Json::arr();
   a.push(Json::num(la));
@@ -667,7 +696,7 @@ static void fillRadioMsg(Json &e, const st::RMsg &m) {
   e["attempts"] = std::move(attempts);
 }
 
-static Json radioJson() {
+static Json radioJson(bool withMsgs) {
   Json o = Json::obj();
   o["state"] = Json::str(st::radioStateName(radio.state));
   o["status"] = Json::str(radio.status);
@@ -773,13 +802,15 @@ static Json radioJson() {
     e["key"] = Json::str(c.key);
     e["unread"] = Json::integer(c.unread);
     e["last"] = Json::integer(c.lastTs);
-    Json msgs = Json::arr();
-    for (auto &m : c.msgs) {
-      Json mm = Json::obj();
-      fillRadioMsg(mm, m);
-      msgs.push(std::move(mm));
+    if (withMsgs) {
+      Json msgs = Json::arr();
+      for (auto &m : c.msgs) {
+        Json mm = Json::obj();
+        fillRadioMsg(mm, m);
+        msgs.push(std::move(mm));
+      }
+      e["msgs"] = std::move(msgs);
     }
-    e["msgs"] = std::move(msgs);
     convs.push(std::move(e));
   }
   o["convs"] = std::move(convs);
@@ -931,24 +962,48 @@ static Json packetArray(size_t cap) {
   return arr;
 }
 
-static Json packetsSince(int64_t seq) {
-  Json arr = Json::arr();
-  for (auto &it : model.pktLog) {
-    if (it.seq <= seq || !pktKept(it)) continue;
-    arr.push(pktJson(it));
+static Json feedItem(const st::Route &r) {
+  Json e = Json::obj();
+  e["ts"] = Json::integer(r.ts);
+  e["group"] = Json::str(st::groupName(r.group));
+  char col[16];
+  std::snprintf(col, sizeof col, "#%06X", st::groupColor(r.group));
+  e["color"] = Json::str(col);
+  e["label"] = Json::str(r.label);
+  e["who"] = Json::str(r.who);
+  e["txt"] = Json::str(r.txt);
+  e["obs"] = Json::str(r.obs);
+  e["hops"] = Json::integer(r.hops);
+  e["snr"] = r.hasSnr ? Json::num(r.snr) : Json::nul();
+  e["rssi"] = r.hasRssi ? Json::integer(r.rssi) : Json::nul();
+  e["noise"] = r.hasNoise ? Json::integer(r.noiseFloor) : Json::nul();
+  e["mine"] = Json::boolean(r.mine);
+  e["sender"] = Json::str(r.senderKey);
+  e["src"] = Json::str(r.src);
+  if (!r.legs.empty()) {
+    Json legs = Json::arr();
+    for (auto &lg : r.legs) {
+      Json x = Json::obj();
+      x["lat"] = Json::num(lg.lat);
+      x["lon"] = Json::num(lg.lon);
+      x["dash"] = Json::boolean(lg.dash);
+      x["name"] = Json::str(lg.name);
+      x["key"] = Json::str(lg.key);
+      legs.push(std::move(x));
+    }
+    e["legs"] = std::move(legs);
   }
-  return arr;
+  Json pts = Json::arr();
+  bool keepPts = true;
+  if (cfg.traceClearAt > 0 && r.ts <= cfg.traceClearAt) keepPts = false;
+  if (cfg.traceMin > 0 && wallMs() - r.ts > (int64_t)cfg.traceMin * 60000LL) keepPts = false;
+  if (keepPts)
+    for (auto &p : r.pts) pts.push(latlon(p.lat, p.lon));
+  e["pts"] = std::move(pts);
+  return e;
 }
 
-static std::string rawSnapshot() {
-  Json o = Json::obj();
-  o["t"] = Json::str("raw");
-  o["full"] = Json::boolean(true);
-  o["items"] = packetArray(500);
-  return o.dump();
-}
-
-static Json buildState() {
+static Json buildState(bool full) {
   Json o = Json::obj();
   o["t"] = Json::str("state");
 #ifndef MESHTOP_BUILD
@@ -959,6 +1014,7 @@ static Json buildState() {
   o["now"] = Json::integer(wallMs());
   o["conn"] = Json::str(connName());
   o["connMsg"] = Json::str(connMessage());
+  o["scope"] = scopeJson();
   o["source"] = Json::str(sourceMode());
   o["ppm"] = Json::integer(model.pktPerMin(wallMs()));
   o["linesSeen"] = Json::integer(model.linesSeen);
@@ -993,56 +1049,20 @@ static Json buildState() {
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
-  Json feed = Json::arr();
-  for (auto &r : model.feed) {
-    Json e = Json::obj();
-    e["ts"] = Json::integer(r.ts);
-    e["group"] = Json::str(st::groupName(r.group));
-    char col[16];
-    std::snprintf(col, sizeof col, "#%06X", st::groupColor(r.group));
-    e["color"] = Json::str(col);
-    e["label"] = Json::str(r.label);
-    e["who"] = Json::str(r.who);
-    e["txt"] = Json::str(r.txt);
-    e["obs"] = Json::str(r.obs);
-    e["hops"] = Json::integer(r.hops);
-    e["snr"] = r.hasSnr ? Json::num(r.snr) : Json::nul();
-    e["rssi"] = r.hasRssi ? Json::integer(r.rssi) : Json::nul();
-    e["noise"] = r.hasNoise ? Json::integer(r.noiseFloor) : Json::nul();
-    e["mine"] = Json::boolean(r.mine);
-    e["sender"] = Json::str(r.senderKey);
-    e["src"] = Json::str(r.src);
-    if (!r.legs.empty()) {
-      Json legs = Json::arr();
-      for (auto &lg : r.legs) {
-        Json x = Json::obj();
-        x["lat"] = Json::num(lg.lat);
-        x["lon"] = Json::num(lg.lon);
-        x["dash"] = Json::boolean(lg.dash);
-        x["name"] = Json::str(lg.name);
-        x["key"] = Json::str(lg.key);
-        legs.push(std::move(x));
-      }
-      e["legs"] = std::move(legs);
-    }
-    Json pts = Json::arr();
-    // Feed rows stay. Path lines do not: a clear, or the fade timer, drops the geometry.
-    bool keepPts = true;
-    if (cfg.traceClearAt > 0 && r.ts <= cfg.traceClearAt) keepPts = false;
-    if (cfg.traceMin > 0 && wallMs() - r.ts > (int64_t)cfg.traceMin * 60000LL) keepPts = false;
-    if (keepPts)
-      for (auto &p : r.pts) pts.push(latlon(p.lat, p.lon));
-    e["pts"] = std::move(pts);
-    feed.push(std::move(e));
+  // The live socket does not carry the feed. Path geometry for a busy mesh is
+  // larger than one frame should be; new rows go out as small deltas.
+  if (full) {
+    Json feed = Json::arr();
+    for (auto &r : model.feed) feed.push(feedItem(r));
+    o["feed"] = std::move(feed);
   }
-  o["feed"] = std::move(feed);
   Json ch = Json::arr();
   Json hist = Json::obj();
   // Radio-only: Chatter is the companion's own channels (CMD_GET_CHANNEL), not CoreScope.
   if (!model.cfg.useCoreScope) {
     bool slotSeen[40] = {};
     auto addHist = [&](const std::string &name, const st::Conv *cv) {
-      if (!cv) return;
+      if (!full || !cv) return;
       Json arr = Json::arr();
       for (auto &m : cv->msgs) {
         Json e = Json::obj();
@@ -1103,24 +1123,25 @@ static Json buildState() {
       e["unread"] = Json::integer(c.unread);
       ch.push(std::move(e));
     }
-    for (auto &kv : model.messages) {
-      Json arr = Json::arr();
-      for (auto &m : kv.second) {
-        Json e = Json::obj();
-        e["id"] = Json::str(m.id);
-        e["who"] = Json::str(m.who);
-        e["text"] = Json::str(m.text);
-        e["ts"] = Json::integer(m.ts);
-        e["hops"] = Json::integer(m.hops);
-        e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
-        e["rep"] = Json::integer(m.rep);
-        arr.push(std::move(e));
+    if (full)
+      for (auto &kv : model.messages) {
+        Json arr = Json::arr();
+        for (auto &m : kv.second) {
+          Json e = Json::obj();
+          e["id"] = Json::str(m.id);
+          e["who"] = Json::str(m.who);
+          e["text"] = Json::str(m.text);
+          e["ts"] = Json::integer(m.ts);
+          e["hops"] = Json::integer(m.hops);
+          e["snr"] = m.hasSnr ? Json::num(m.snr) : Json::nul();
+          e["rep"] = Json::integer(m.rep);
+          arr.push(std::move(e));
+        }
+        hist[kv.first] = std::move(arr);
       }
-      hist[kv.first] = std::move(arr);
-    }
   }
   o["channels"] = std::move(ch);
-  o["histories"] = std::move(hist);
+  if (full) o["histories"] = std::move(hist);
   Json alerts = Json::arr();
   for (auto &a : model.alerts) {
     Json e = Json::obj();
@@ -1178,7 +1199,8 @@ static Json buildState() {
     obs.push(std::move(e));
   }
   o["observers"] = std::move(obs);
-  o["radio"] = radioJson();
+  o["radio"] = radioJson(full);
+  if (!full) o["compact"] = Json::boolean(true);
   time_t sec = (time_t)(wallMs() / 1000);
   std::tm g{};
   localtime_r(&sec, &g);
@@ -1267,25 +1289,119 @@ static std::string buildNodes() {
     Json e = Json::arr();
     e.push(Json::str(node.key.str()));
     e.push(Json::str(node.name.str()));
-    if (node.hasLoc) {
-      e.push(Json::num(node.lat));
-      e.push(Json::num(node.lon));
-    }
+    e.push(node.hasLoc ? Json::num(node.lat) : Json::nul());
+    e.push(node.hasLoc ? Json::num(node.lon) : Json::nul());
+    e.push(Json::str(st::roleName(node.role)));
+    e.push(Json::integer(node.heardRadio ? node.last : 0));
+    e.push(Json::integer(node.dirSeen));
     book.push(std::move(e));
   }
   o["hopBook"] = std::move(book);
   return o.dump();
 }
 
+static std::unordered_map<std::string, std::string> chatSeen;
+static bool chatPrimed = false;
+static std::unordered_set<std::string> feedSeen;
+static bool feedPrimed = false;
+
+static std::string chatDelta() {
+  struct Row {
+    std::string key, fp;
+    Json item;
+    bool changed = false;
+  };
+  std::vector<Row> rows;
+  for (auto &c : radio.convs) {
+    for (auto &m : c.msgs) {
+      Row r;
+      r.key = c.id + "|" + std::to_string(m.ts) + "|" + m.who + "|" + (m.mine ? "1" : "0") + "|" + m.text;
+      r.fp = std::to_string((int)m.status) + ":" + std::to_string(m.heard.size()) + ":" + std::to_string(m.tries) + ":" +
+             std::to_string(m.rttMs) + ":" + std::to_string(m.hops) + ":" + std::to_string(m.paths.size()) + ":" +
+             std::to_string(m.attempts.size()) + ":" + (m.attempts.empty() ? "" : m.attempts.back().result);
+      auto it = chatSeen.find(r.key);
+      r.changed = chatPrimed && (it == chatSeen.end() || it->second != r.fp);
+      if (r.changed) {
+        r.item = Json::obj();
+        fillRadioMsg(r.item, m);
+        r.item["conv"] = Json::str(c.id);
+        r.item["title"] = Json::str(c.title);
+        r.item["channel"] = Json::boolean(c.isChannel);
+      }
+      rows.push_back(std::move(r));
+    }
+  }
+  Json items = Json::arr();
+  int sent = 0;
+  if (chatPrimed) {
+    for (auto &r : rows) {
+      if (!r.changed || sent >= 12) continue;
+      items.push(std::move(r.item));
+      r.changed = false;
+      sent++;
+    }
+  }
+  std::unordered_map<std::string, std::string> next;
+  for (auto &r : rows) {
+    if (r.changed) {
+      auto it = chatSeen.find(r.key);
+      if (it != chatSeen.end()) next[r.key] = it->second;
+    } else next[r.key] = r.fp;
+  }
+  chatSeen = std::move(next);
+  chatPrimed = true;
+  if (items.a.empty()) return "";
+  Json o = Json::obj();
+  o["t"] = Json::str("chat");
+  o["items"] = std::move(items);
+  return o.dump();
+}
+
+static std::string feedKeyOf(const st::Route &r) {
+  return std::to_string(r.ts) + "|" + r.who + "|" + r.txt + "|" + r.label + "|" + r.src + "|" + std::to_string(r.pts.size());
+}
+
+static std::string feedDelta() {
+  std::vector<std::pair<std::string, size_t>> fresh;
+  std::unordered_set<std::string> now;
+  for (size_t i = 0; i < model.feed.size(); i++) {
+    std::string k = feedKeyOf(model.feed[i]);
+    now.insert(k);
+    if (feedPrimed && !feedSeen.count(k)) fresh.push_back({k, i});
+  }
+  Json items = Json::arr();
+  int n = 0;
+  for (auto &f : fresh) {
+    if (n >= 6) break;
+    items.push(feedItem(model.feed[f.second]));
+    feedSeen.insert(f.first);
+    n++;
+  }
+  if (!feedPrimed) feedSeen = now;
+  else {
+    for (auto it = feedSeen.begin(); it != feedSeen.end();) {
+      if (!now.count(*it)) it = feedSeen.erase(it);
+      else ++it;
+    }
+  }
+  feedPrimed = true;
+  if (items.a.empty()) return "";
+  Json o = Json::obj();
+  o["t"] = Json::str("feed");
+  o["items"] = std::move(items);
+  std::string s = o.dump();
+  if (s.size() > 24 * 1024) return "";
+  return s;
+}
+
 static void publish(bool nodesToo) {
-  Json state = buildState();
-  std::string live = state.dump();
+  Json state = buildState(true);
   state["packetsFull"] = Json::boolean(true);
   Json all = packetArray(500);
   state["packets"] = all;
   state["raw"] = std::move(all);
   std::string full = state.dump();
-  std::string raw = rawSnapshot();
+  std::string live = buildState(false).dump();
   std::string nd;
   // The directory is ~130 KB. Sending it on every heard-node tick filled the
   // socket. Once a second is enough; the queue also keeps only the latest copy.
@@ -1296,15 +1412,27 @@ static void publish(bool nodesToo) {
     nextNodesAt = wallMs() + 1000;
   }
   std::string delta;
-  Json newer = packetsSince(sentPktSeq);
+  Json newer = Json::arr();
+  int64_t upto = sentPktSeq;
+  int took = 0;
+  for (auto &it : model.pktLog) {
+    if (it.seq <= sentPktSeq || !pktKept(it)) continue;
+    if (took >= 15) break;
+    newer.push(pktJson(it));
+    if (it.seq > upto) upto = it.seq;
+    took++;
+  }
   if (!newer.a.empty()) {
-    sentPktSeq = model.pktSeq;
+    sentPktSeq = upto;
     Json d = Json::obj();
     d["t"] = Json::str("raw");
     d["full"] = Json::boolean(false);
     d["items"] = std::move(newer);
     delta = d.dump();
+    if (delta.size() > 24 * 1024) delta.clear();
   }
+  std::string chat = chatDelta();
+  std::string feed = feedDelta();
   static uint32_t lastPacketLog = 0;
   if (model.linesSeen < lastPacketLog) lastPacketLog = 0;
   if (model.linesSeen > 0 && (lastPacketLog == 0 || model.linesSeen >= lastPacketLog + 25)) {
@@ -1321,16 +1449,18 @@ static void publish(bool nodesToo) {
     std::lock_guard<std::mutex> g(pubMu);
     pubState = full;
     pubLive = live;
-    pubRaw = std::move(raw);
+    pubRaw.clear();
     if (!nd.empty()) {
       pubNodes = nd;
       publishedNodes = nodeRev;
     }
   }
-  // The directory (hop book and map markers) stays on GET /api/nodes.
-  // Putting it on this socket filled every browser: ~1 MB queued, then an idle close.
+  // Directory, chat history, and the packet log stay on HTTP. This socket
+  // carries a small state plus deltas that each fit in one frame.
   server.broadcast(live);
-  if (!delta.empty() && delta.size() < 64 * 1024) server.broadcast(delta);
+  if (!chat.empty() && chat.size() <= 24 * 1024) server.broadcast(chat);
+  if (!feed.empty() && feed.size() <= 24 * 1024) server.broadcast(feed);
+  if (!delta.empty() && delta.size() <= 24 * 1024) server.broadcast(delta);
 }
 
 static int groupIndex(std::string n) {
@@ -1922,8 +2052,100 @@ static void handleCmd(const Json &j) {
       p.pubKey = key;
       model.handlePacket(p);
     }
+    int hist = j.intv("history", 0);
+    int chans = j.intv("channels", 0);
+    int cts = j.intv("contacts", 0);
+    if (hist > 100) hist = 100;
+    if (chans < 0) chans = 0;
+    if (chans > 8) chans = 8;
+    if (cts < 0) cts = 0;
+    if (cts > 80) cts = 80;
+    const char *names[] = {"Public", "#hamradio", "#test", "#nodeops", "#utah", "#emcomm", "#wx", "#mesh"};
+    for (int c = 0; c < chans; c++) {
+      bool have = false;
+      for (auto &ch : radio.channels)
+        if (ch.idx == c) have = true;
+      if (!have) {
+        st::RChannel ch;
+        ch.idx = c;
+        ch.name = names[c];
+        ch.kind = c == 0 ? st::CK_PUBLIC : st::CK_HASHTAG;
+        radio.channels.push_back(ch);
+      }
+      for (int m = 0; m < hist; m++) {
+        st::RMsg msg;
+        msg.who = (m % 4 == 0) ? "KA7KDX - Home" : "Bench";
+        msg.mine = m % 4 == 0;
+        msg.text = "hist " + std::to_string(c) + "-" + std::to_string(m) + " " + std::string(48, 'x');
+        msg.ts = wallMs() - (int64_t)(hist - m) * 1000;
+        msg.status = msg.mine ? st::MS_SENT : st::MS_NONE;
+        radio.noteDemoChannel(c, names[c], msg);
+      }
+    }
+    while ((int)radio.contacts.size() < cts) {
+      int i = (int)radio.contacts.size();
+      st::RContact ct;
+      char key[80];
+      std::snprintf(key, sizeof key, "aa%062d", i);
+      ct.key = key;
+      ct.name = "Bench-C" + std::to_string(i);
+      ct.type = 1;
+      ct.pathLen = -1;
+      radio.contacts.push_back(std::move(ct));
+    }
+    chatSeen.clear();
+    chatPrimed = false;
+    feedSeen.clear();
+    feedPrimed = false;
     nodeRev++;
     publish(true);
+    return;
+  }
+  if (op == "scopehint" && model.cfg.demo) {
+    std::string s = j.strv("state");
+    if (s == "offline") {
+      scopeHold = 0;
+      csConn = st::CONN_ERR;
+      csLastErr = j.strv("err", "No connection to CoreScope");
+    } else if (s == "stale") {
+      scopeHold = 1;
+      csConn = st::CONN_LIVE;
+      csLastData = wallMs() - 180000;
+      csLastOk = csLastData;
+    } else if (s == "live") {
+      scopeHold = 1;
+      csConn = st::CONN_LIVE;
+      csLastData = wallMs();
+      csLastOk = csLastData;
+    } else scopeHold = -1;
+    return;
+  }
+  if (op == "dirseen" && model.cfg.demo) {
+    std::string key = j.strv("key");
+    for (char &ch : key)
+      if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    int64_t ago = (int64_t)j.intv("ago", 0);
+    int64_t at = ago > 0 ? wallMs() - ago : wallMs();
+    std::string full;
+    for (auto &c : radio.contacts)
+      if (!key.empty() && c.key.str().compare(0, key.size(), key) == 0) full = c.key.str();
+    if (full.empty())
+      for (auto &n : model.nodes)
+        if (!key.empty() && n.key.str().compare(0, key.size(), key) == 0) full = n.key.str();
+    if (full.empty() && key.size() >= 2) {
+      full.assign(64, '0');
+      for (size_t i = 0; i < key.size() && i < full.size(); i++) full[i] = key[i];
+    }
+    if (!full.empty()) {
+      double lat = j.numv("lat", 0), lon = j.numv("lon", 0);
+      bool has = j.boolv("loc", false);
+      for (auto &c : radio.contacts)
+        if (c.key.str() == full && c.hasLoc) { lat = c.lat; lon = c.lon; has = true; }
+      model.upsertNode(full, j.strv("name", "Directory hop"), "repeater", has, lat, lon, 0, 2);
+      if (st::Node *n = model.findKey(full)) n->dirSeen = at;
+    }
+    nodeRev++;
+    publish(false);
     return;
   }
   if (op == "clearNodes") {
@@ -2058,6 +2280,8 @@ static void takeCoreEvents() {
       if (e.conn >= 0) {
         csConn = e.conn;
         csMsg = e.status;
+        if (e.conn == st::CONN_ERR && !e.status.empty()) csLastErr = e.status;
+        if (e.conn == st::CONN_LIVE) csLastOk = wallMs();
       } else if (model.cfg.radioOnly()) {
         csMsg = e.status;
       }
@@ -2073,10 +2297,14 @@ static void takeCoreEvents() {
       if (model.cfg.useCoreScope) model.setObservers(std::move(e.observers));
     } else if (e.type == corescope::EV_NODES || e.type == corescope::EV_SEARCH) {
       if (!model.cfg.useCoreScope) continue;
-      for (auto &node : e.nodes)
-        // Directory last_seen is not a hear. Passing it through put every node
-        // CoreScope had seen in the last hour onto the map.
+      for (auto &node : e.nodes) {
+        // Directory last_seen is not a hear. It is stored aside for labels.
+        int64_t seen = node.last;
         model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, 0, 2);
+        if (seen > 0) model.noteDirSeen(node.key.str(), seen);
+      }
+      csLastOk = wallMs();
+      if (csLastData <= 0) csLastData = csLastOk;
       nodeRev++;
     } else if (e.type == corescope::EV_DIR_DONE) {
       if (model.cfg.useCoreScope) {
@@ -2086,7 +2314,11 @@ static void takeCoreEvents() {
         nodeRev++;
       }
     } else if (e.type == corescope::EV_PACKET) {
-      if (model.cfg.useCoreScope) model.handlePacket(e.pkt);
+      if (model.cfg.useCoreScope) {
+        model.handlePacket(e.pkt);
+        csLastData = wallMs();
+        csLastOk = csLastData;
+      }
     } else if (e.type == corescope::EV_CHANNELS) {
       if (model.cfg.useCoreScope) model.setChannels(std::move(e.channels));
     } else if (e.type == corescope::EV_HISTORY) {
@@ -2352,18 +2584,14 @@ int run(const Options &opt) {
   server.setHandler(handleHttp);
   server.onWebsocket(
       [](http::WsSend send) {
-        // The live state is small. The full packet log can fill the send queue
-        // and used to close the socket before the browser saw a single frame.
-        std::string live, nd, raw;
+        std::string live;
         {
           std::lock_guard<std::mutex> g(pubMu);
           live = pubLive;
-          nd = pubNodes;
-          raw = pubRaw;
         }
+        if (live.empty()) live = "{\"t\":\"state\",\"compact\":true}";
+        std::fprintf(stderr, "[ws] hello bytes=%zu\n", live.size());
         send(live);
-        if (!nd.empty()) send(nd);
-        if (!raw.empty()) send(raw);
       },
       [](const std::string &msg) {
         Json j;
@@ -2415,6 +2643,12 @@ int run(const Options &opt) {
       pumpFake();
     }
     if (model.cfg.demo && !model.cfg.radioOnly() && now >= nextPkt) nextPkt = now + demo.tick(model, now);
+    static uint32_t demoSeen = 0;
+    if (model.cfg.demo && scopeHold < 0 && model.linesSeen != demoSeen) {
+      demoSeen = model.linesSeen;
+      csLastData = now;
+      csLastOk = now;
+    }
     if (now >= nextRadio) {
       radio.tick();
       nextRadio = now + 200;

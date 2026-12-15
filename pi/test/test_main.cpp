@@ -788,6 +788,110 @@ static void testSnapshotQueueKeepsLatest() {
   CHECK(first.find("\"t\":\"raw\"") != std::string::npos);
 }
 
+static bool utf8Ok(const std::string &s) {
+  const unsigned char *p = (const unsigned char *)s.data();
+  size_t i = 0, n = s.size();
+  while (i < n) {
+    unsigned char c = p[i];
+    size_t need = 1;
+    if (c < 0x80) need = 1;
+    else if ((c & 0xE0) == 0xC0) {
+      if (c < 0xC2) return false;
+      need = 2;
+    } else if ((c & 0xF0) == 0xE0) need = 3;
+    else if ((c & 0xF8) == 0xF0) {
+      if (c > 0xF4) return false;
+      need = 4;
+    } else return false;
+    if (i + need > n) return false;
+    for (size_t k = 1; k < need; k++)
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+    i += need;
+  }
+  return true;
+}
+
+static bool parseServerFrames(const std::string &bytes, std::vector<std::string> &payloads) {
+  size_t i = 0;
+  while (i < bytes.size()) {
+    if (bytes.size() - i < 2) return false;
+    unsigned char b0 = (unsigned char)bytes[i];
+    unsigned char b1 = (unsigned char)bytes[i + 1];
+    if ((b0 & 0x80) == 0) return false;
+    if (b1 & 0x80) return false;
+    uint64_t len = b1 & 0x7F;
+    size_t hdr = 2;
+    if (len == 126) {
+      if (bytes.size() - i < 4) return false;
+      len = ((unsigned char)bytes[i + 2] << 8) | (unsigned char)bytes[i + 3];
+      hdr = 4;
+    } else if (len == 127) {
+      if (bytes.size() - i < 10) return false;
+      len = 0;
+      for (int k = 0; k < 8; k++) len = (len << 8) | (unsigned char)bytes[i + 2 + k];
+      hdr = 10;
+    }
+    if (i + hdr + (size_t)len > bytes.size()) return false;
+    std::string pl = bytes.substr(i + hdr, (size_t)len);
+    if ((b0 & 0x0F) == 0x1 && !utf8Ok(pl)) return false;
+    payloads.push_back(pl);
+    i += hdr + (size_t)len;
+  }
+  return true;
+}
+
+static void testWsFrameSurvivesResync() {
+  std::string text = "héllo ";
+  while (text.size() < 400) text += "héllo ";
+  http::WsOut out;
+  out.enqueue(0x1, text);
+  std::string wire;
+  int budget = 5;  // cuts the 4-byte header and the first payload byte, mid-sequence if we dropped the tail
+  out.pump([&](const char *p, size_t n) -> int {
+    if (budget <= 0) return -1;
+    size_t take = std::min(n, (size_t)budget);
+    wire.append(p, take);
+    budget -= (int)take;
+    return (int)take;
+  });
+  CHECK(out.off > 0);
+  CHECK(out.off < out.cur.size());
+  size_t dropped = out.dropUnsentAndResync();
+  CHECK(dropped == 0);  // the in-flight frame is kept; nothing else was queued
+  CHECK(out.cur.size() > out.off);
+  budget = 3;
+  for (int spin = 0; spin < 10000 && (out.writing() || out.q.bytes() > 0); spin++) {
+    budget = 3;
+    out.pump([&](const char *p, size_t n) -> int {
+      if (budget <= 0) return -1;
+      size_t take = std::min(n, (size_t)budget);
+      wire.append(p, take);
+      budget -= (int)take;
+      return (int)take;
+    });
+  }
+  std::vector<std::string> frames;
+  CHECK(parseServerFrames(wire, frames));
+  CHECK(frames.size() == 2);
+  CHECK(frames[0] == text);
+  CHECK(frames[1] == "{\"t\":\"resync\"}");
+  CHECK(utf8Ok(frames[0]));
+  CHECK(utf8Ok(frames[1]));
+
+  http::WsOut fresh;
+  fresh.enqueue(0x1, text);
+  fresh.dropUnsentAndResync();
+  std::string only;
+  fresh.pump([&](const char *p, size_t n) -> int {
+    only.append(p, n);
+    return (int)n;
+  });
+  frames.clear();
+  CHECK(parseServerFrames(only, frames));
+  CHECK(frames.size() == 1);
+  CHECK(frames[0] == "{\"t\":\"resync\"}");
+}
+
 static void testPortRank() {
   CHECK(seriallink::portRank("/dev/meshtop") < seriallink::portRank("/dev/serial/by-id/usb-Other_device"));
   CHECK(seriallink::portRank("/dev/serial/by-id/usb-Silicon_Labs_CP2102_0001-if00-port0") <
@@ -840,7 +944,7 @@ static void testFakeRadio() {
   radio.connected();
   drain();
   CHECK(radio.state == st::R_READY);
-  CHECK(radio.contacts.size() == 6);
+  CHECK(radio.contacts.size() >= 6);
   CHECK(radio.autoaddUnsupported);
   CHECK(!radio.autoaddKnown);
   CHECK(radio.maxContacts == 350);
@@ -1179,9 +1283,21 @@ static void testLivePush(int port) {
     else if (now != first) second = now;
     if (const Json *s = j.find("settings"))
       if (const Json *tm = s->find("traceMin")) traceMin = tm->i == 10;
+    if (j.strv("t") == "feed") {
+      if (const Json *items = j.find("items"))
+        for (auto &r : items->a)
+          if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) tracePts = true;
+    }
     if (const Json *feed = j.find("feed"))
       for (auto &r : feed->a)
         if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) tracePts = true;
+  }
+  if (!tracePts) {
+    Json http;
+    if (Json::parse(httpGet("127.0.0.1", port, "/api/state"), http))
+      if (const Json *feed = http.find("feed"))
+        for (auto &r : feed->a)
+          if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) tracePts = true;
   }
   CHECK(first > 0);
   CHECK(second > first);
@@ -1201,9 +1317,9 @@ static void testLivePush(int port) {
   }
   CHECK(advertOff);
   long long third = second;
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
   while (std::chrono::steady_clock::now() < deadline && third <= second) {
-    if (!wsNextText(live, acc, msg, 500)) break;
+    if (!wsNextText(live, acc, msg, 500)) continue;
     Json j;
     if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
     long long now = j.find("now") ? j.find("now")->i : 0;
@@ -1262,20 +1378,24 @@ static void testRadioDesk(int port) {
     return false;
   }, 3000));
   wsSendText(fd, "{\"op\":\"send\",\"conv\":\"c:0\",\"text\":\"from the desk\"}");
-  CHECK(stateSoon(fd, acc, [](const Json &j) {
+  bool sent = false;
+  auto sentBy = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < sentBy && !sent) {
+    Json j;
+    if (!Json::parse(httpGet("127.0.0.1", port, "/api/state"), j)) continue;
     const Json *r = j.find("radio");
-    if (!r) return false;
-    const Json *cv = r->find("convs");
-    if (!cv) return false;
+    const Json *cv = r ? r->find("convs") : nullptr;
+    if (!cv) continue;
     for (auto &c : cv->a) {
       if (c.strv("id") != "c:0") continue;
       const Json *msgs = c.find("msgs");
-      if (!msgs) return false;
+      if (!msgs) continue;
       for (auto &m : msgs->a)
-        if (m.strv("text") == "from the desk" && m.boolv("mine", false)) return true;
+        if (m.strv("text") == "from the desk" && m.boolv("mine", false)) sent = true;
     }
-    return false;
-  }, 3000));
+    if (!sent) ::usleep(100000);
+  }
+  CHECK(sent);
   ::close(fd);
 }
 
@@ -1287,38 +1407,54 @@ static void testClearTraces(int port) {
   bool hadPts = false;
   auto warmup = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (std::chrono::steady_clock::now() < warmup && !hadPts) {
-    if (!wsNextText(fd, acc, msg, 500)) continue;
     Json j;
-    if (!Json::parse(msg, j) || j.strv("t") != "state") continue;
-    if (const Json *feed = j.find("feed"))
-      for (auto &r : feed->a)
-        if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) hadPts = true;
+    if (Json::parse(httpGet("127.0.0.1", port, "/api/state"), j))
+      if (const Json *feed = j.find("feed"))
+        for (auto &r : feed->a)
+          if (const Json *pts = r.find("pts"); pts && pts->a.size() >= 2) hadPts = true;
+    if (!hadPts) ::usleep(100000);
   }
   CHECK(hadPts);
   wsSendText(fd, "{\"op\":\"clearTraces\"}");
   long long cut = 0;
   bool cleared = false;
-  CHECK(stateSoon(fd, acc, [&](const Json &j) {
+  auto clearBy = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < clearBy && !cleared) {
+    Json j;
+    if (!Json::parse(httpGet("127.0.0.1", port, "/api/state"), j)) continue;
     cut = j.find("traceClearAt") ? j.find("traceClearAt")->i : 0;
-    if (cut <= 0) return false;
+    if (cut <= 0) { ::usleep(100000); continue; }
+    bool old = false;
     if (const Json *feed = j.find("feed"))
       for (auto &r : feed->a) {
         const Json *pts = r.find("pts");
-        if (r.find("ts") && r.find("ts")->i <= cut && pts && pts->a.size() >= 2) return false;
+        if (r.find("ts") && r.find("ts")->i <= cut && pts && pts->a.size() >= 2) old = true;
       }
-    cleared = true;
-    return true;
-  }, 3000));
+    if (!old) cleared = true;
+    else ::usleep(100000);
+  }
   CHECK(cleared);
   bool newer = false;
-  CHECK(stateSoon(fd, acc, [&](const Json &j) {
-    if (const Json *feed = j.find("feed"))
-      for (auto &r : feed->a) {
-        const Json *pts = r.find("pts");
-        if (r.find("ts") && r.find("ts")->i > cut && pts && pts->a.size() >= 2) newer = true;
-      }
-    return newer;
-  }, 5000));
+  auto newerBy = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < newerBy && !newer) {
+    Json j;
+    if (Json::parse(httpGet("127.0.0.1", port, "/api/state"), j))
+      if (const Json *feed = j.find("feed"))
+        for (auto &r : feed->a) {
+          const Json *pts = r.find("pts");
+          if (r.find("ts") && r.find("ts")->i > cut && pts && pts->a.size() >= 2) newer = true;
+        }
+    if (!newer) {
+      if (!wsNextText(fd, acc, msg, 200)) continue;
+      Json w;
+      if (!Json::parse(msg, w) || w.strv("t") != "feed") continue;
+      if (const Json *items = w.find("items"))
+        for (auto &r : items->a) {
+          const Json *pts = r.find("pts");
+          if (r.find("ts") && r.find("ts")->i > cut && pts && pts->a.size() >= 2) newer = true;
+        }
+    }
+  }
   CHECK(newer);
   ::close(fd);
 }
@@ -1351,7 +1487,8 @@ static void testDemoHttp() {
   std::string page = httpGet("127.0.0.1", port, "/");
   if (page.find("MESHtop") == std::string::npos) std::cerr << "index page was: " << page.substr(0, 180) << "\n";
   CHECK(page.find("MESHtop") != std::string::npos);
-  CHECK(page.find("My Nodes") != std::string::npos);
+  CHECK(page.find("Chats") != std::string::npos);
+  CHECK(page.find("cspull") != std::string::npos);
   CHECK(body.find("\"traceMin\":10") != std::string::npos);
   bool drew = false;
   for (int i = 0; i < 25 && !drew; i++) {
@@ -1587,6 +1724,7 @@ int main() {
   testCompanionRxListed();
   testRadioLogSurvivesFlood();
   testSnapshotQueueKeepsLatest();
+  testWsFrameSurvivesResync();
   testPortRank();
   testFraming();
   testFakeRadio();

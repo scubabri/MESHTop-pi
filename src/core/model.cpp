@@ -176,6 +176,13 @@ int64_t Model::heardStamp(const std::string &key0, int64_t raw) {
 
 void Model::forgetHeardStamps() { heardRaw_.clear(); }
 
+void Model::noteDirSeen(const std::string &key0, int64_t when) {
+  if (when <= 0) return;
+  Node *n = findKey(lower(key0));
+  if (!n || when <= n->dirSeen) return;
+  n->dirSeen = when;
+}
+
 void Model::noteScope(const std::string &key0, int64_t now) {
   if (now <= 0) return;
   Node *n = findKey(lower(key0));

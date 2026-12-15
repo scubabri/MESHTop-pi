@@ -37,9 +37,7 @@ struct WsConn {
   int fd = -1;
   std::mutex mu;
   std::atomic<bool> open{true};
-  std::string out;  // the frame currently being written
-  size_t outOff = 0;
-  WsQueue q;
+  WsOut box;  // whole frames only; a frame that has started writing is finished
   std::string host;
   std::string peer;
   std::string clientIp;
@@ -98,67 +96,57 @@ static std::string wsAccept(const std::string &key) {
   return b64(md, SHA_DIGEST_LENGTH);
 }
 
-static std::string frameWs(uint8_t op, const std::string &payload) {
-  const size_t n = payload.size();
-  std::string fr;
-  fr.push_back((char)(0x80 | op));
-  if (n < 126) fr.push_back((char)n);
-  else if (n < 65536) {
-    fr.push_back((char)126);
-    fr.push_back((char)((n >> 8) & 0xFF));
-    fr.push_back((char)(n & 0xFF));
-  } else {
-    fr.push_back((char)127);
-    for (int i = 7; i >= 0; i--) fr.push_back((char)((n >> (8 * i)) & 0xFF));
-  }
-  fr.append(payload);
-  return fr;
-}
-
 static void flushWs(WsConn &c) {
-  for (;;) {
-    if (c.outOff >= c.out.size()) {
-      c.out.clear();
-      c.outOff = 0;
-      WsQueue::Item next;
-      if (!c.q.pop(next)) return;
-      c.out = frameWs(next.op, next.payload);
-    }
-    if (c.fd < 0) return;
-    ssize_t w = ::send(c.fd, c.out.data() + c.outOff, c.out.size() - c.outOff, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      // A full socket or a slow phone is a write timeout, not a dead client.
-      // Leave the socket up; the idle timer (60s, more than two pings) is what closes it.
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      if (c.why != "send") {
-        c.why = "send";
-        c.whyErrno = errno;
-        std::fprintf(stderr, "[ws] error code=0 reason=send errno=%d (%s) client=%s ua=%s\n", errno, std::strerror(errno),
-                     c.clientIp.c_str(), c.ua.c_str());
+  c.box.pump([&](const char *p, size_t n) -> int {
+    for (;;) {
+      ssize_t w = ::send(c.fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        // A full socket or a slow phone is a write timeout, not a dead client.
+        // Leave the socket up; the idle timer (60s, more than two pings) is what closes it.
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+        if (c.why != "send") {
+          c.why = "send";
+          c.whyErrno = errno;
+          std::fprintf(stderr, "[ws] error code=0 reason=send errno=%d (%s) client=%s ua=%s\n", errno, std::strerror(errno),
+                       c.clientIp.c_str(), c.ua.c_str());
+        }
+        return -1;
       }
-      return;
+      if (w == 0) {
+        c.why = "send returned 0";
+        return -1;
+      }
+      c.wroteAt = wallMs();
+      return (int)w;
     }
-    if (w == 0) {
-      c.why = "send returned 0";
-      return;
-    }
-    c.outOff += (size_t)w;
-    c.wroteAt = wallMs();
-  }
+  });
 }
 
 static bool sendWs(WsConn &c, uint8_t op, const uint8_t *d, size_t n) {
   std::lock_guard<std::mutex> g(c.mu);
   if (!c.open || c.fd < 0) return false;
-  uint64_t before = c.q.droppedSmall;
-  c.q.push(op, std::string((const char *)d, n));
-  if (c.q.droppedSmall > before) {
-    gWsDropped += c.q.droppedSmall - before;
+  uint64_t before = c.box.q.droppedSmall;
+  c.box.enqueue(op, std::string((const char *)d, n));
+  if (c.box.q.droppedSmall > before) {
+    gWsDropped += c.box.q.droppedSmall - before;
     std::fprintf(stderr, "[ws] skipped a %zu byte frame; send queue is full\n", n);
   }
   flushWs(c);
   return (bool)c.open;
+}
+
+// Over the budget: throw away frames that have not started, keep the one
+// already partly written, and queue a single resync. Never clears `cur`
+// after the first byte has been sent.
+static void resyncBacklog(WsConn &c) {
+  size_t inflight = c.box.cur.size() > c.box.off ? c.box.cur.size() - c.box.off : 0;
+  size_t queued = c.box.q.bytes();
+  if (inflight + queued <= 48 * 1024) return;
+  if (queued == 0 || c.box.q.onlyResync()) return;
+  size_t dropped = c.box.dropUnsentAndResync();
+  std::fprintf(stderr, "[ws] resync client=%s dropped=%zu\n", c.clientIp.c_str(), dropped);
+  flushWs(c);
 }
 
 static const char *mimeOf(const std::string &path) {
@@ -301,36 +289,24 @@ Server::WsStats Server::wsStats() const {
 
 void Server::broadcast(const std::string &text) {
   if (!shared_) return;
-  // A directory snapshot does not belong on this socket. Ask the browser to
-  // fetch /api/state and /api/nodes instead of queueing another copy.
-  if (text.size() > 96 * 1024) {
-    broadcast(std::string("{\"t\":\"resync\"}"));
-    return;
-  }
+  // One frame. A payload this large is fetched over HTTP instead; never split it.
+  std::string body = text.size() > 32 * 1024 ? std::string("{\"t\":\"resync\"}") : text;
   std::vector<std::shared_ptr<WsConn>> copy;
   {
     std::lock_guard<std::mutex> g(shared_->mu);
     copy = shared_->clients;
   }
-  static const std::string resync = "{\"t\":\"resync\"}";
   for (auto &c : copy) {
     if (!c->open) continue;
     std::lock_guard<std::mutex> g(c->mu);
-    size_t queued = c->out.size() > c->outOff ? c->out.size() - c->outOff : 0;
-    queued += c->q.bytes();
-    if (queued > 48 * 1024) {
-      c->out.clear();
-      c->outOff = 0;
-      c->q.small.clear();
-      c->q.smallBytes = 0;
-      c->q.hasState = c->q.hasNodes = false;
-      c->q.state = {};
-      c->q.nodes = {};
-      c->q.push(0x1, resync);
-      std::fprintf(stderr, "[ws] resync client=%s dropped=%zu\n", c->clientIp.c_str(), queued);
+    if (c->box.pending() + body.size() > 48 * 1024) {
+      resyncBacklog(*c);
+      // The frame already on the wire is left alone. Queue one resync behind it.
+      if (c->box.q.bytes() == 0) c->box.enqueue(0x1, "{\"t\":\"resync\"}");
+      flushWs(*c);
       continue;
     }
-    c->q.push(0x1, text);
+    c->box.enqueue(0x1, body);
     flushWs(*c);
   }
 }
@@ -594,7 +570,7 @@ void Server::client(int fd) {
       short ev = POLLIN;
       {
         std::lock_guard<std::mutex> g(conn->mu);
-        if (conn->outOff < conn->out.size()) ev = (short)(POLLIN | POLLOUT);
+        if (conn->box.writing()) ev = (short)(POLLIN | POLLOUT);
       }
       pollfd pfd{fd, ev, 0};
       int pr = poll(&pfd, 1, 200);
@@ -641,29 +617,16 @@ void Server::client(int fd) {
       }
       if (conn->open) {
         std::lock_guard<std::mutex> g(conn->mu);
-        size_t queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
-        queued += conn->q.bytes();
         // Still writing, so a ping may be sitting behind our own bytes. That is
         // not an idle client. Any byte the client sends (pong included) already
-        // reset seenAt.
-        if (queued > 48 * 1024) {
-          conn->out.clear();
-          conn->outOff = 0;
-          conn->q.small.clear();
-          conn->q.smallBytes = 0;
-          conn->q.hasState = conn->q.hasNodes = false;
-          conn->q.state = {};
-          conn->q.nodes = {};
-          conn->q.push(0x1, "{\"t\":\"resync\"}");
-          conn->wroteAt = wallMs();
-          std::fprintf(stderr, "[ws] resync client=%s dropped=%zu\n", conn->clientIp.c_str(), queued);
-        }
+        // reset seenAt. resyncBacklog never discards a frame that has started.
+        resyncBacklog(*conn);
       }
     }
     size_t queued = 0;
     {
       std::lock_guard<std::mutex> g(conn->mu);
-      queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
+      queued = conn->box.pending();
     }
     long long alive = conn->openedAt ? (wallMs() - conn->openedAt) / 1000 : 0;
     std::fprintf(stderr, "[ws] close code=%u reason=%s after %llds client=%s ua=%s errno=%d queued=%zu\n", conn->closeCode,

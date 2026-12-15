@@ -35,6 +35,13 @@ header {
 .pill.err { color: var(--red); border-color: #6b3034; background: #2a1416; }
 .pill.wait { color: var(--amber); border-color: #6b5424; background: #2a220f; }
 .pill.down { color: #9aa8b8; border-color: #3a4654; background: #1a222c; cursor: pointer; }
+.pill.cs-live { color: var(--green); border-color: #1f6b4a; background: #10281d; cursor: pointer; }
+.pill.cs-stale { color: var(--amber); border-color: #6b5424; background: #2a220f; cursor: pointer; }
+.pill.cs-off { color: #9aa8b8; border-color: #3a4654; background: #1a222c; cursor: pointer; }
+.pill.cs-offline { color: var(--red); border-color: var(--red); background: transparent; cursor: pointer; }
+.quiet-note { color: var(--amber); font-weight: 650; }
+.hop-detail { padding: 3px 0 6px; }
+.hop-detail + .hop-detail { border-top: 1px solid var(--line); }
 body.path-view .leaflet-marker-pane,
 body.path-view .leaflet-shadow-pane,
 body.path-view .leaflet-overlay-pane,
