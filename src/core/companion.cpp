@@ -1240,17 +1240,17 @@ void Companion::traceHeard(const uint8_t *path, int hops, int hsz, const uint8_t
   int sz = pay[8] & 3;
   int total = (int)((payLen - 9) >> sz);  // hop codes in the trace
   if (hops < 1 || hops > total) return;   // each repeater that passes it on adds one SNR
-  if (hops > trace.heardHops) {
+  if (hops >= trace.heardHops) {
     trace.heardHops = hops;
     trace.heardSnr = snr;
+    trace.snrs.clear();
+    for (int i = 0; i < hops; i++) trace.snrs.push_back((int8_t)path[i] / 4.0f);
   }
   if (hops < total) {
     say("[trace] heard hop " + std::to_string(hops) + " of " + std::to_string(total) + " pass it on");
     if (onChange) onChange();
     return;
   }
-  trace.snrs.clear();
-  for (int i = 0; i < hops; i++) trace.snrs.push_back((int8_t)path[i] / 4.0f);
   trace.finalSnr = snr;
   trace.fromRxLog = true;
   traceFinished();

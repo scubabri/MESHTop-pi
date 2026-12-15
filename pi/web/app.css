@@ -370,6 +370,20 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
   padding: 8px 10px; pointer-events: auto;
 }
 .trace-pick .row { flex-wrap: wrap; margin: 0; }
+.trace-card {
+  position: absolute; top: 128px; right: 10px; z-index: 640;
+  width: min(300px, calc(100% - 24px));
+  max-height: min(48vh, calc(100% - 150px));
+  overflow: auto; padding: 8px 10px;
+}
+.trace-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.trace-card-head .x {
+  background: transparent; border: 0; color: var(--muted); font-size: 18px; line-height: 1; padding: 0 2px; cursor: pointer;
+}
+.trace-card .row { flex-wrap: wrap; margin-top: 8px; }
+@media (max-width: 800px) {
+  .trace-card { top: 168px; max-height: min(42vh, calc(100% - 230px)); }
+}
 .hop-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; margin-bottom: 8px; }
 .hop-chip {
   display: inline-flex; align-items: center; gap: 4px;

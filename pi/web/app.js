@@ -571,6 +571,8 @@ function apply(msg) {
   }
   // Markers keep up with the stream. The feed button and the other screens do not
   // rebuild on this tick; requestPaint coalesces those.
+  noteTraceResult();
+  if (mapTrace && mapTrace.open) paintMapTrace();
   if (screen === "map" && mapReady) {
     drawNodes();
     drawStreaks();
@@ -1793,6 +1795,7 @@ function renderMap() {
   setTiles();
   refreshMapLive();
   paintTracePick();
+  paintMapTrace();
 }
 let tileStyle = "";
 function setTiles() {
@@ -5888,6 +5891,26 @@ function onTraceMarker(key) {
   paintTracePick();
   drawNodes();
 }
+let mapTrace = null;
+function traceBytesOf(t) {
+  const hop = (t && t.route && t.route.find((h) => h)) || (mapTrace && mapTrace.hops && mapTrace.hops[0]) || "";
+  const n = Math.round(String(hop).length / 2);
+  if (n === 1 || n === 2 || n === 3) return n;
+  const saved = mapTrace && Number(mapTrace.bytes);
+  if (saved === 1 || saved === 2 || saved === 3) return saved;
+  return hopBytes();
+}
+function traceWaitSec(t) {
+  const ms = t && t.finished && t.started ? Math.max(0, Number(t.finished) - Number(t.started)) : 20000;
+  return Math.max(1, Math.round(ms / 1000));
+}
+function activeMapTrace() {
+  const t = (S && S.radio && S.radio.trace) || {};
+  if (!mapTrace) return t;
+  const started = Number(t.started) || 0;
+  if (t.waiting || (started && mapTrace.sentAt && started + 1500 >= mapTrace.sentAt)) return t;
+  return { waiting: true, route: (mapTrace.hops || []).slice(), turnAt: Math.max(0, (mapTrace.hops || []).length - 1), snrs: [], heardHops: 0, started: mapTrace.sentAt };
+}
 function runTrace(hops, opts) {
   const opt = opts || {};
   const list = (hops || []).map((h) => String(h).trim().toLowerCase()).filter(Boolean);
@@ -5903,7 +5926,109 @@ function runTrace(hops, opts) {
   const mirror = opt.mirror !== false;
   send({ op: "tracepath", hops: list, bytes: bytes, mirror: mirror });
   tracePick = null;
+  if (opt.fromMap) {
+    mapTrace = { open: true, hops: list.slice(), bytes: bytes, mirror: mirror, sentAt: Number(S && S.now) || Date.now() };
+    paintTracePick();
+    if (screen !== "map") show("map");
+    else paintMapTrace();
+    return;
+  }
   show("tools");
+}
+function closeMapTrace() {
+  mapTrace = null;
+  const el = document.getElementById("tracecard");
+  if (el) el.remove();
+  if (window.traceLive && map) {
+    map.removeLayer(window.traceLive);
+    window.traceLive = null;
+  }
+}
+function paintMapTracePath(t) {
+  if (window.traceLive && map) { map.removeLayer(window.traceLive); window.traceLive = null; }
+  if (!map || !mapTrace || !mapTrace.open || pathView) return;
+  const route = (t && t.route) || [];
+  const turn = Math.max(0, Number(t && t.turnAt) || 0);
+  const outN = Math.min(route.length, turn + 1);
+  const reported = Math.max(((t && t.snrs) || []).length, Number(t && t.heardHops) || 0);
+  const heard = t && t.done && !t.failed ? outN : Math.min(outN, reported);
+  if (heard < 1) return;
+  const resolved = resolveOrdered(route.slice(0, heard), false);
+  const you = radioPoint();
+  if (!you) return;
+  const group = L.layerGroup();
+  let prev = you;
+  let gap = false;
+  resolved.forEach((h) => {
+    if (h.at && !h.dash) {
+      L.polyline([prev, h.at], {
+        color: "#ffb020", weight: gap ? 1.5 : 2.5, opacity: gap ? 0.55 : 0.85,
+        dashArray: gap ? "5 6" : null, interactive: false
+      }).addTo(group);
+      prev = h.at;
+      gap = false;
+    } else gap = true;
+  });
+  group.addTo(map);
+  window.traceLive = group;
+}
+function paintMapTrace() {
+  const wrap = document.getElementById("mapwrap");
+  if (!mapTrace || !mapTrace.open || !wrap) {
+    const gone = document.getElementById("tracecard");
+    if (gone && (!mapTrace || !mapTrace.open)) gone.remove();
+    return;
+  }
+  const t = activeMapTrace();
+  let el = document.getElementById("tracecard");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "tracecard";
+    el.className = "trace-card card";
+    wrap.appendChild(el);
+    ["pointerdown", "mousedown", "click", "dblclick", "wheel", "touchstart"].forEach((name) => {
+      el.addEventListener(name, (ev) => ev.stopPropagation());
+    });
+  }
+  const bytes = traceBytesOf(t);
+  const selfName = (S && S.radio && S.radio.selfName) || "This radio";
+  const turn = Math.max(0, Number(t.turnAt) || 0);
+  const route = t.route || [];
+  const outN = Math.min(route.length, turn + 1);
+  const reported = Math.max((t.snrs || []).length, Number(t.heardHops) || 0);
+  const heard = t.done && !t.failed ? outN : Math.min(outN, reported);
+  const resolved = resolveOrdered(route.slice(0, heard), false);
+  const snrs = t.snrs || [];
+  const down = !t.waiting && !t.failed && t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : null;
+  const start = "<div class='trace-hop'><div><b>" + esc(selfName) + "</b><div class='small'>Started the trace</div></div><div>" +
+    (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
+  const hops = resolved.map((h, i) => {
+    const snr = snrs[i] != null ? Number(snrs[i]) : null;
+    const name = h.name || ("?? " + (h.pref || ""));
+    return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
+      (h.pref ? " <span class='small'>(" + esc(h.pref) + ")</span>" : "") +
+      "</div><div>" + (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
+  }).join("");
+  let title = "<span class='spin'></span> Tracing…";
+  let tail = "";
+  if (t.failed) {
+    title = "Trace timed out";
+    tail = "<div class='trace-hop'><div><b>No response after " + traceWaitSec(t) + " s</b></div></div>";
+  } else if (t.done) {
+    title = "Trace result";
+    const dur = t.finished && t.started ? Math.max(0, Number(t.finished) - Number(t.started)) : null;
+    tail = "<div class='trace-hop'><div><b>Received trace response</b>" +
+      (dur != null ? "<div class='small'>Duration: " + dur + " ms</div>" : "") + "</div></div>";
+  }
+  el.innerHTML = "<div class='trace-card-head'><b>" + title + "</b><button type='button' class='x' id='tracecardx' aria-label='Close'>×</button></div>" +
+    "<p class='small'>Path size " + bytes + "-byte</p>" +
+    (t.note && !t.waiting ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
+    start + hops + tail +
+    "<div class='row'><button type='button' class='btn' id='tracerunagain'>Run again</button><button type='button' class='btn' id='traceopentools'>Open in Tools</button></div>";
+  el.querySelector("#tracecardx").onclick = () => closeMapTrace();
+  el.querySelector("#tracerunagain").onclick = () => runTrace(mapTrace.hops, { fromMap: true, bytes: mapTrace.bytes, mirror: mapTrace.mirror });
+  el.querySelector("#traceopentools").onclick = () => show("tools");
+  paintMapTracePath(t);
 }
 function paintTracePick() {
   const wrap = document.getElementById("mapwrap");
@@ -5933,7 +6058,7 @@ function paintTracePick() {
   });
   el.querySelector("#traceundo").onclick = () => { tracePick.hops.pop(); paintTracePick(); drawNodes(); };
   el.querySelector("#traceclear").onclick = () => { tracePick.hops = []; paintTracePick(); drawNodes(); };
-  el.querySelector("#tracerun").onclick = () => runTrace(hops.map((h) => h.prefix));
+  el.querySelector("#tracerun").onclick = () => runTrace(hops.map((h) => h.prefix), { fromMap: true, bytes: hopBytes() });
   el.querySelector("#tracemanual").onclick = () => { tracePick = null; paintTracePick(); toolPick = "manual"; show("tools"); };
   if (map) {
     const pts = [];
@@ -5958,7 +6083,7 @@ function traceResultHtml(t) {
   const resolved = resolveOrdered(out, false);
   const snrs = t.snrs || [];
   const selfName = (S.radio && S.radio.selfName) || "This radio";
-  const down = t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : (snrs.length ? Number(snrs[0]) : null);
+  const down = t.done && !t.failed && t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : null;
   const start = "<div class='trace-hop'><div><b>" + esc(selfName) + "</b><div class='small'>Started the trace</div></div><div>" +
     (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
   const hops = resolved.map((h, i) => {
@@ -5969,14 +6094,18 @@ function traceResultHtml(t) {
       (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
   }).join("");
   const dur = t.finished && t.started ? Math.max(0, Number(t.finished) - Number(t.started)) : null;
-  const end = "<div class='trace-hop'><div><b>Received trace response</b>" +
-    (dur != null ? "<div class='small'>Duration: " + dur + " ms</div>" : "") + "</div></div>";
-  const size = [1, 2, 3].map((n) => "<option value='" + n + "'" + (n === (Number(traceManualBytes) || hopBytes()) ? " selected" : "") + ">" + pathSizeText(n) + "</option>").join("");
-  return "<div class='card' id='traceresult'><b>" + (t.failed ? "Trace timed out" : t.waiting ? "Tracing…" : "Trace result") + "</b>" +
+  const end = t.failed
+    ? "<div class='trace-hop'><div><b>No response after " + traceWaitSec(t) + " s</b></div></div>"
+    : "<div class='trace-hop'><div><b>Received trace response</b>" +
+      (dur != null ? "<div class='small'>Duration: " + dur + " ms</div>" : "") + "</div></div>";
+  const ranBytes = traceBytesOf(t);
+  const size = [1, 2, 3].map((n) => "<option value='" + n + "'" + (n === ranBytes ? " selected" : "") + ">" + pathSizeText(n) + "</option>").join("");
+  const title = t.failed ? "Trace timed out" : t.waiting ? "<span class='spin'></span> Tracing…" : "Trace result";
+  return "<div class='card' id='traceresult'><b>" + title + "</b>" +
     (t.note ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
     "<label class='small'>Path Size <select id='tracesize'>" + size + "</select></label>" +
     "<p class='small'>You must be able to hear the last repeater directly.</p>" +
-    start + hops + (t.done || t.failed ? end : "") +
+    start + hops + (t.done && !t.waiting ? end : "") +
     "<button type='button' class='btn' id='traceshow'>Show on map</button></div>";
 }
 let whoHist = [];
