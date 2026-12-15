@@ -23,6 +23,10 @@ class FakeRadio {
   void tick();  // occasional incoming traffic
   // A handful of radio-heard frames so the demo has real RSSI to compare with the noise floor.
   void seedSignal();
+  // 0: ack at once. 1: never ack. 2: ack once the 1-based attempt reaches dmAckFrom.
+  int dmScript = 0;
+  int dmAckFrom = 2;
+  int dmEstMs = 4000;
 
  private:
   std::function<int64_t()> now_ = [] { return (int64_t)0; };

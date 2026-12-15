@@ -446,7 +446,8 @@ function viewSig() {
     const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
     const opaths = olast && olast.paths ? olast.paths.length : 0;
     const favs = (r.contacts || []).reduce((n, c) => n + (c.fav ? 1 : 0), 0);
-    return ["mesh", screen, meshTab, openConv, publicStream ? 1 : 0, contactTab, (S.myNodes || []).length, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths,
+    const delivery = omsgs.filter((m) => m.mine).map((m) => [m.status || 0, m.tries || 0, m.tryMax || 0, m.rttMs || 0, (m.attempts || []).length, ((m.attempts || []).slice(-1)[0] || {}).result || ""].join("/")).join(",");
+    return ["mesh", screen, meshTab, openConv, publicStream ? 1 : 0, contactTab, (S.myNodes || []).length, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths, delivery,
       (r.contacts || []).length, favs, (r.discovered || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
@@ -2650,6 +2651,54 @@ function msgClock(ts) {
   const p = (x) => String(x).padStart(2, "0");
   return p(d.getHours()) + ":" + p(d.getMinutes());
 }
+function formatRtt(ms) {
+  const n = Number(ms) || 0;
+  if (n <= 0) return "";
+  if (n < 1000) return n + " ms";
+  return (Math.round(n / 100) / 10) + " s";
+}
+function msgClockSec(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "";
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function dmRouteWord(flood) { return flood ? "flood" : "path"; }
+function dmMeta(m) {
+  const clock = msgClock(m.ts || m.sentTs);
+  const n = Number(m.tries) || ((m.attempts && m.attempts.length) || 0);
+  const max = Number(m.tryMax) || Number(S.settings && S.settings.dmTries) || 3;
+  const cur = (m.attempts && m.attempts[m.attempts.length - 1]) || {};
+  const word = dmRouteWord(!!cur.flood);
+  const st = Number(m.status);
+  if (st === 1 || st === 2) {
+    if (n <= 1) return [clock, cur.flood ? "sending · flood" : "sending"].filter(Boolean).join(" · ");
+    return [clock, "retry " + n + "/" + max + " · " + word].filter(Boolean).join(" · ");
+  }
+  if (st === 3) {
+    const bits = [clock, "delivered"];
+    if (n > 1) bits.push(n + " tries");
+    bits.push(word);
+    const rtt = formatRtt(m.rttMs);
+    if (rtt) bits.push(rtt);
+    return bits.filter(Boolean).join(" · ");
+  }
+  if (st === 4) {
+    const used = n > 0 ? n : 1;
+    return [clock, "failed after " + used + (used === 1 ? " try" : " tries")].filter(Boolean).join(" · ");
+  }
+  return clock;
+}
+function chanMeta(m) {
+  const clock = msgClock(m.ts || m.sentTs);
+  const heard = Number(m.heard) || 0;
+  if (Number(m.status) === 4) return [clock, "failed"].filter(Boolean).join(" · ");
+  if (Number(m.status) === 1) return [clock, "sending"].filter(Boolean).join(" · ");
+  const bits = [clock, "sent"];
+  if (heard > 0) bits.push("heard " + heard);
+  return bits.filter(Boolean).join(" · ");
+}
 function msgMeta(m) {
   const hops = Number(m.hops);
   const hopLabel = hops === 0 ? "Direct" : (hops > 0 ? hops + (hops === 1 ? " Hop" : " Hops") : "");
@@ -2667,15 +2716,15 @@ function mentionHtml(text) {
   }
   return out + esc(s.slice(last));
 }
-function bubbleHtml(m) {
+function bubbleHtml(m, channel) {
   const who = m.who || "";
   const color = nameColor(who || "?");
   const av = "<button type='button' class='avatar who-open' data-who='" + esc(who) + "' style='background:" + color + "'>" + esc(initials(who)) + "</button>";
-  return "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1'><div class='msg-row'>" + av +
+  const meta = (m.mine ? (channel ? chanMeta(m) : dmMeta(m)) : msgMeta(m)) + (m.copies > 1 ? " · " + m.copies + " paths" : "");
+  const retry = m.mine && !channel && Number(m.status) === 4 ? " <button type='button' class='btn act dmretry'>Retry</button>" : "";
+  return "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1' data-chan='" + (channel ? "1" : "0") + "'><div class='msg-row'>" + av +
     "<div class='tx'><button type='button' class='who who-open' data-who='" + esc(who) + "' style='color:" + color + "'>" + esc(who || "—") + "</button>" +
-    "<div>" + mentionHtml(m.text) + "</div><div class='small msg-meta'>" + esc(msgMeta(m)) +
-    (m.copies > 1 ? " · " + m.copies + " paths" : "") +
-    (m.mine ? " · " + (["", "sending", "sent", "delivered", "failed"][m.status] || "") : "") + "</div></div></div></div>";
+    "<div>" + mentionHtml(m.text) + "</div><div class='small msg-meta'>" + esc(meta) + retry + "</div></div></div></div>";
 }
 function mergeMsgs(list) {
   const out = [];
@@ -2771,7 +2820,15 @@ function closeMsgAct() {
   const box = document.getElementById("msgact");
   if (box) box.hidden = true;
 }
-function openMsgAct(m) {
+function deliveryHtml(m) {
+  const rows = (m.attempts || []).map((a) => {
+    const route = a.flood ? "flood" : ((a.hops || []).map((h) => hopName(h) || h).join(" → ") || "path");
+    const timeout = Number(a.timeoutMs) > 0 ? formatRtt(a.timeoutMs) : "—";
+    return "<div class='small deliv-row'>" + esc(msgClockSec(a.at) || "—") + " · " + esc(route) + " · timeout " + esc(timeout) + " · " + esc(a.result || "sending") + "</div>";
+  }).join("");
+  return "<div class='card' id='deliv'><b>Delivery</b>" + (rows || "<p class='small'>No attempts yet.</p>") + "</div>";
+}
+function openMsgAct(m, channel) {
   msgAct = m;
   let box = document.getElementById("msgact");
   if (!box) {
@@ -2803,6 +2860,8 @@ function openMsgAct(m) {
       return esc(rssiLine(rssi, noise, noise != null));
     })() + "</span></button>" +
     "<button type='button' class='set-row'>Hops <span>" + (Number(m.hops) === 0 ? "Direct" : (m.hops > 0 ? m.hops : "—")) + "</span></button>" +
+    (m.mine && !channel ? deliveryHtml(m) : "") +
+    (m.mine && !channel && Number(m.status) === 4 ? "<button type='button' class='set-row' data-act='retry'>Retry</button>" : "") +
     "<button type='button' class='set-row' data-act='copy'>Copy text</button>" +
     "<button type='button' class='set-row' data-act='reply'>Reply</button>" +
     "<button type='button' class='set-row' data-act='paths'>View message paths</button>" +
@@ -2811,6 +2870,11 @@ function openMsgAct(m) {
     "<button type='button' class='set-row danger' data-act='delete'>Delete</button></div>";
   box.dataset.via = via;
   box.querySelector("#msgactx").onclick = closeMsgAct;
+  const retry = box.querySelector("[data-act=retry]");
+  if (retry) retry.onclick = () => {
+    send({ op: "send", conv: openConv, text: m.text || "" });
+    closeMsgAct();
+  };
   box.querySelector("[data-act=copy]").onclick = () => {
     const text = m.text || "";
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
@@ -2855,10 +2919,17 @@ function wireMsgRows(root) {
   if (!root) return;
   root.querySelectorAll("[data-msg]").forEach((el) => {
     const open = () => {
-      const i = Number(el.dataset.msg);
       const m = el._msg;
-      if (m) openMsgAct(m);
+      if (m) openMsgAct(m, el.dataset.chan === "1");
     };
+    el.querySelectorAll(".dmretry").forEach((b) => {
+      b.onpointerdown = (ev) => ev.stopPropagation();
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        const m = el._msg;
+        if (m) send({ op: "send", conv: openConv, text: m.text || "" });
+      };
+    });
     el.onclick = open;
     let hold = 0;
     el.onpointerdown = () => { hold = setTimeout(open, 450); };
@@ -3215,7 +3286,7 @@ function meshChats(r) {
   const msgs = raw.map((m) => {
     let div = "";
     if (!divided && !m.mine && Number(m.ts) > cut) { divided = true; div = "<div class='new-msgs'>New Messages</div>"; }
-    return div + bubbleHtml(m);
+    return div + bubbleHtml(m, wantCh);
   }).join("");
   const shell = document.getElementById("msgs");
   const act = document.getElementById("msgact");
@@ -3224,6 +3295,11 @@ function meshChats(r) {
     const rows = shell.querySelectorAll("[data-msg]");
     rows.forEach((el, i) => { el._msg = raw[i]; });
     wireMsgRows(shell);
+    if (msgAct) {
+      const live = raw.find((x) => x && x.ts === msgAct.ts && x.text === msgAct.text && !!x.mine === !!msgAct.mine);
+      if (live && (live.status !== msgAct.status || (live.attempts || []).length !== (msgAct.attempts || []).length || live.rttMs !== msgAct.rttMs))
+        openMsgAct(live, wantCh);
+    }
     return null;
   }
   const openTitle = (conv && conv.title) || "";
@@ -4407,6 +4483,8 @@ function renderSettings() {
     chk("alertMyNodes", "Alert when My Nodes go quiet", !!s.alertMyNodes) +
     chk("alertNewNodes", "Alert on new nodes", !!s.alertNewNodes) +
     field("quietMin", "Quiet after (minutes)", s.quietMin, "number") +
+    field("dmTries", "Direct message attempts", s.dmTries != null ? s.dmTries : 3, "number") +
+    "<p class='small'>Default 3, the same as the MeshCore phone app. Earlier tries use the saved path. The last try forgets that path and floods. 1 to 8.</p>" +
     field("silentHours", "Silent after (hours)", s.silentHours, "number") +
     saveRow + "</form></section>" +
     "<section class='card set-sec' id='sec-scope' data-sec='scope'>" + head("scope", "CoreScope") +
@@ -4510,7 +4588,8 @@ function renderSettings() {
       area: v.area, radiusMi: Number(v.radiusMi), mapStyle: v.mapStyle, traceMin: Number(v.traceMin), tz: v.tz,
       keywords: v.keywords, mentionNames: v.mentionNames, myNodesText: v.myNodesText, mutedChannels: v.mutedChannels,
       showControl: v.showControl === "1", alertSound: v.alertSound === "1", alertMyNodes: v.alertMyNodes === "1",
-      alertNewNodes: v.alertNewNodes === "1", quietMin: Number(v.quietMin), silentHours: Number(v.silentHours)
+      alertNewNodes: v.alertNewNodes === "1", quietMin: Number(v.quietMin), silentHours: Number(v.silentHours),
+      dmTries: Math.max(1, Math.min(8, Number(v.dmTries) || 3))
     });
   });
   bindSection(document.getElementById("form-scope"), (v) => { savePi({ server: v.server }); });

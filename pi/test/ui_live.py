@@ -740,6 +740,49 @@ def main():
         # Chats, contacts, repeater tools, and the radio card now live under the five-item nav.
         cdp.ev("document.querySelector('nav button[data-s=chats]').click()")
         check(cdp.ev("!!document.querySelector('#say')") is True, "chats composer renders")
+        cdp.ev("""(() => {
+          send({op:'settings', dmTries: 4});
+          send({op:'ackscript', mode:'fail', ms: 450});
+          var c = (S.radio.contacts || []).find(function (x) { return x.type === 1 && x.pathLen >= 0; }) || (S.radio.contacts || [])[0];
+          window.__dmKey = c && c.key;
+          send({op:'send', key: c.key, text: 'retry probe'});
+          chatFocus = true;
+          var id = 'd:' + String(c.key).slice(0, 12);
+          openConv = id;
+          show('chats');
+          return id;
+        })()""")
+        retry_txt = ""
+        end = time.time() + 12
+        while time.time() < end:
+            retry_txt = cdp.ev("document.querySelector('.msg-meta') && document.querySelector('.msg-meta').textContent") or ""
+            if "retry " in retry_txt and ("· path" in retry_txt or "· flood" in retry_txt):
+                break
+            time.sleep(0.2)
+        import re as _re
+        check(bool(_re.search(r"retry \d+/4 · (path|flood)", retry_txt or "")), f"outgoing DM shows retry N/4 and path or flood ({retry_txt})")
+        failed_txt = ""
+        end = time.time() + 12
+        while time.time() < end:
+            failed_txt = cdp.ev("[...document.querySelectorAll('.msg-meta')].map(n => n.textContent).join(' | ')") or ""
+            if "failed after 4 tries" in failed_txt and cdp.ev("!!document.querySelector('.dmretry')"):
+                break
+            time.sleep(0.25)
+        has_retry = cdp.ev("!!document.querySelector('.dmretry')") is True
+        check("failed after 4 tries" in (failed_txt or "") and has_retry,
+              f"failed DM shows the try count and a Retry action ({failed_txt})")
+        if has_retry:
+            cdp.ev("document.querySelector('.dmretry').click()")
+        sent_again = ""
+        end = time.time() + 4
+        while time.time() < end:
+            sent_again = cdp.ev("[...document.querySelectorAll('.msg-meta')].map(n => n.textContent).join(' | ')") or ""
+            if "sending" in sent_again or "retry " in sent_again.split("failed after")[-1]:
+                break
+            time.sleep(0.25)
+        check("sending" in sent_again or "retry " in sent_again,
+              f"Retry sends the same text again ({sent_again})")
+        cdp.ev("send({op:'ackscript', mode:'normal'})")
         cdp.ev("document.querySelector('nav button[data-s=contacts]').click()")
         check(cdp.ev("!!document.querySelector('#view .contact button[data-act=fav]')") is True, "contacts row actions render")
         opened_tools = cdp.ev("(() => { var b = document.querySelector('#meshcontacts button[data-act=tools]'); if (!b) return false; b.click(); return true; })()")

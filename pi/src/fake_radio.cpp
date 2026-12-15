@@ -173,13 +173,24 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
         r = {0x83};
         break;
       }
-      r = {6, 0};
-      p32(r, 0xABCD1234);
-      p32(r, 4000);
-      out_.push_back(r);
-      r = {0x82};
-      p32(r, 0xABCD1234);
-      p32(r, 1800);
+      {
+        int attempt = c.size() > 2 ? (int)c[2] : 0;
+        bool give = dmScript == 0 || (dmScript == 2 && attempt + 1 >= dmAckFrom);
+        int est = dmScript == 0 ? 4000 : dmEstMs;
+        if (est < 200) est = 200;
+        uint32_t tag = 0xA1000000u + (uint32_t)(++attempt) + (uint32_t)(now() & 0xFFFF);
+        static uint32_t seq = 1;
+        tag ^= seq++ << 8;
+        r = {6, 0};
+        p32(r, tag);
+        p32(r, (uint32_t)est);
+        if (give) {
+          out_.push_back(r);
+          r = {0x82};
+          p32(r, tag);
+          p32(r, 1800);
+        }
+      }
       break;
     case 50: {
       r = {6, 0};

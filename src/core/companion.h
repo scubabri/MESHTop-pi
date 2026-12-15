@@ -82,6 +82,20 @@ struct RMsg {
   std::vector<Repeat> heard;    // repeaters your radio heard re-sending it (channel messages you sent)
   std::vector<RxPath> paths;    // someone else's message: every copy your radio heard, and the route each took
   uint32_t pkt = 0;             // direct message: id of the packet it came in (to attach later copies)
+  uint32_t post = 0;            // id of this outgoing message, stable across retries
+  int tries = 0;                // attempts started
+  int tryMax = 0;               // configured max for this message
+  int64_t rttMs = 0;            // round trip from the ACK, 0 if the radio did not say
+  struct Attempt {
+    int n = 0;
+    int64_t at = 0;
+    bool flood = false;
+    std::vector<std::string> hops;
+    int64_t timeoutMs = 0;
+    std::string result;  // sending, acked, timed out
+    int64_t rttMs = 0;
+  };
+  std::vector<Attempt> attempts;
 };
 
 struct Conv {
@@ -261,6 +275,12 @@ class Companion {
   std::function<void(const std::string &)> log;        // optional: one-line diagnostics (the panel prints them)
   std::function<void(const HeardPkt &)> onHeard;       // optional: every packet your radio hears (radio-only mode)
   std::function<void(const Conv &, const RMsg &)> onStore;  // optional: a message to keep (sent or received)
+  std::function<void(const Conv &, const RMsg &)> onDelivery;  // optional: delivery attempts changed
+  // MeshCore's phone app retries a direct message on the saved path and, on the
+  // last try, forgets that path so the radio floods. The default here is 3,
+  // the same count that app uses. Settings can raise it as far as 8. The
+  // bubble prints this message's max, not a hard-coded 3.
+  int dmMaxTries = 3;
 
   // "Leave messages for my phone": don't collect messages from the radio's inbox, so the phone app still
   // gets them. Channel messages are read from what the radio hears instead (needs the channel's key);
@@ -371,6 +391,7 @@ class Companion {
     int arg = 0;             // channel index
     std::string convId;      // for sends
     size_t msgIndex = 0;     // for sends
+    uint32_t post = 0;       // outgoing DM id
     int64_t sentAt = 0;
     std::string okMsg, errMsg;  // toast text
     std::string key;            // contact key for login/status
@@ -382,6 +403,10 @@ class Companion {
   std::vector<RContact> pendingContacts_;
 
   void queue(Cmd c);
+  uint32_t postSeq_ = 1;
+  RMsg *msgByPost(const std::string &convId, uint32_t post);
+  void noteDelivery(Conv &c, RMsg &m);
+  void queueDm(Conv &c, RMsg &m);
   void simple(std::vector<uint8_t> bytes, const std::string &ok, const std::string &err, std::function<void()> onOk = nullptr);
   void pump();
   void done();

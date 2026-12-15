@@ -17,6 +17,12 @@ struct ChatLine {
   int hops = -1;
   bool hasSnr = false;
   float snr = 0;
+  bool hasDelivery = false;
+  int status = 0;
+  int tries = 0;
+  int tryMax = 0;
+  long long rttMs = 0;
+  std::string attempts;  // compact attempt history, no raw tabs
 };
 
 inline std::string chatEsc(const std::string &s) {
@@ -52,9 +58,14 @@ inline std::string chatLineEncode(const ChatLine &l) {
     snprintf(b, sizeof b, "%.1f", l.snr);
     snr = b;
   }
-  return "v1\t" + std::string(l.isChannel ? "c" : "d") + "\t" + chatEsc(l.chanName) + "\t" + chatEsc(l.dmKey) + "\t" +
-         chatEsc(l.title) + "\t" + num + "\t" + chatEsc(l.who) + "\t" + std::to_string(l.hops) + "\t" + snr + "\t" +
-         chatEsc(l.text) + "\n";
+  std::string line = "v1\t" + std::string(l.isChannel ? "c" : "d") + "\t" + chatEsc(l.chanName) + "\t" + chatEsc(l.dmKey) + "\t" +
+                     chatEsc(l.title) + "\t" + num + "\t" + chatEsc(l.who) + "\t" + std::to_string(l.hops) + "\t" + snr + "\t" +
+                     chatEsc(l.text);
+  if (l.hasDelivery) {
+    line += "\t" + std::to_string(l.status) + "\t" + std::to_string(l.tries) + "\t" + std::to_string(l.tryMax) + "\t" +
+            std::to_string(l.rttMs) + "\t" + chatEsc(l.attempts);
+  }
+  return line + "\n";
 }
 
 inline bool chatLineDecode(const std::string &line, ChatLine &l) {
@@ -80,6 +91,16 @@ inline bool chatLineDecode(const std::string &line, ChatLine &l) {
   std::string t = f[10];
   while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
   l.text = chatUnesc(t);
+  if (f.size() >= 16) {
+    l.hasDelivery = true;
+    l.status = atoi(f[11].c_str());
+    l.tries = atoi(f[12].c_str());
+    l.tryMax = atoi(f[13].c_str());
+    l.rttMs = atoll(f[14].c_str());
+    std::string att = f[15];
+    while (!att.empty() && (att.back() == '\n' || att.back() == '\r')) att.pop_back();
+    l.attempts = chatUnesc(att);
+  }
   return l.ts > 0;
 }
 

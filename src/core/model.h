@@ -164,6 +164,9 @@ struct Settings {
   bool chatsToSd = true;         // keep your radio's chats on the SD card (survive restarts; the web page shows them)
   bool phoneMode = false;        // leave messages in the radio's inbox for the phone app
   bool alertSound = true;
+  // Direct-message tries before giving up. 3 matches the MeshCore phone app:
+  // earlier tries use the saved path, the last try resets it and floods.
+  int dmTries = 3;
   bool demo = false;
   std::string mutedChannels;  // comma list of channel names that never alert (CoreScope chatter and your radio alike)
   std::string blockedSenders; // comma list of sender names hidden in Chatter and Mesh on every browser

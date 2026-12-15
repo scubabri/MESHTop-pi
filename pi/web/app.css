@@ -328,6 +328,8 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 .spark .band.weak { fill: rgba(180, 70, 70, .32); }
 .spark .noise-line { stroke: #e6eef6; stroke-dasharray: 3 3; stroke-width: 1; }
 .spark .spark-line { fill: none; stroke: #e8eef6; stroke-width: 1.7; }
+.dmretry { margin-left: 6px; padding: 1px 8px; }
+.deliv-row { padding: 4px 0; border-bottom: 1px solid var(--line); }
 #hashsize button.on { border-color: var(--amber); color: var(--amber); }
 #tracehex { width: 100%; min-height: 4.5em; }
 .hop-arrow { color: var(--muted); }

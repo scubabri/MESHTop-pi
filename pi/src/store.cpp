@@ -57,6 +57,7 @@ bool save(const PiCfg &c) {
   putBool(o, "chatsToSd", s.chatsToSd);
   putBool(o, "phoneMode", s.phoneMode);
   putBool(o, "alertSound", s.alertSound);
+  putInt(o, "dmTries", s.dmTries < 1 ? 3 : s.dmTries);
   putBool(o, "demo", s.demo);
   putStr(o, "mutedChannels", s.mutedChannels);
   putStr(o, "blockedSenders", s.blockedSenders);
@@ -158,6 +159,12 @@ bool load(PiCfg &c) {
   if (j.find("chatsToSd")) s.chatsToSd = j.boolv("chatsToSd", s.chatsToSd);
   if (j.find("phoneMode")) s.phoneMode = j.boolv("phoneMode", s.phoneMode);
   if (j.find("alertSound")) s.alertSound = j.boolv("alertSound", s.alertSound);
+  if (j.find("dmTries")) {
+    int n = j.intv("dmTries", s.dmTries);
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    s.dmTries = n;
+  }
   if (j.find("demo")) s.demo = j.boolv("demo", s.demo);
   if (j.find("mutedChannels")) s.mutedChannels = j.strv("mutedChannels");
   if (j.find("blockedSenders")) s.blockedSenders = j.strv("blockedSenders");

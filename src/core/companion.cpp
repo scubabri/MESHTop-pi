@@ -223,7 +223,11 @@ void Companion::disconnected() {
   heardBuf_.clear();
   for (auto &c : convs)
     for (auto &m : c.msgs)
-      if (m.mine && m.status == MS_SENDING) m.status = MS_FAILED;
+      if (m.mine && (m.status == MS_SENDING || (m.status == MS_SENT && !c.isChannel && m.ackDeadline))) {
+        m.status = MS_FAILED;
+        m.ackDeadline = 0;
+        if (!m.attempts.empty() && m.attempts.back().result == "sending") m.attempts.back().result = "timed out";
+      }
   if (state != R_OFF) setState(R_CONNECTING, "Radio disconnected, reconnecting...");
 }
 
@@ -247,20 +251,30 @@ void Companion::tick() {
     if (onChange) onChange();
   }
   if (inFlight_ && !outbox_.empty() && t - outbox_.front().sentAt > 8000) {
-    Cmd &c = outbox_.front();
-    if (c.kind == K_SEND_CH || c.kind == K_SEND_DM)
-      if (Conv *cv = conv(c.convId))
-        if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = MS_FAILED;
+    Cmd c = outbox_.front();
     if (c.kind == K_AUTOADD) autoaddUnsupported = true;
     if (!c.errMsg.empty()) toast(false, c.errMsg + " (radio didn't answer)");
     done();
+    if (c.kind == K_SEND_CH)
+      if (Conv *cv = conv(c.convId))
+        if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = MS_FAILED;
+    if (c.kind == K_SEND_DM)
+      if (Conv *cv = conv(c.convId))
+        if (RMsg *m = msgByPost(c.convId, c.post)) {
+          if (!m->attempts.empty() && m->attempts.back().result == "sending") m->attempts.back().result = "timed out";
+          m->ackDeadline = 0;
+          queueDm(*cv, *m);
+        }
   }
-  for (auto &c : convs)
+  for (auto &c : convs) {
+    if (c.isChannel) continue;
     for (auto &m : c.msgs)
-      if (m.mine && m.status == MS_SENT && !c.isChannel && m.ackDeadline && t > m.ackDeadline) {
-        m.status = MS_FAILED;  // no delivery receipt
-        if (onChange) onChange();
+      if (m.mine && (m.status == MS_SENT || m.status == MS_SENDING) && m.ackDeadline && t > m.ackDeadline) {
+        if (!m.attempts.empty() && m.attempts.back().result == "sending") m.attempts.back().result = "timed out";
+        m.ackDeadline = 0;
+        queueDm(c, m);
       }
+  }
   if (trace.waiting && t > trace.deadline) {  // the trace never made it back
     say("[trace] no reply " + std::string(trace.viaSaved ? "along the saved route" : "straight to it") + "; radio heard " +
         std::to_string(trace.heardHops) + " of " + std::to_string(trace.route.size()) + " hops pass it on");
@@ -437,11 +451,91 @@ void Companion::restoreMsg(bool isChannel, const std::string &chanName, const st
     c = &dmConv(dmKey.substr(0, 12));
   }
   for (auto &x : c->msgs)
-    if (x.ts == m.ts && x.text == m.text && x.mine == m.mine) return;  // already there
+    if (x.ts == m.ts && x.text == m.text && x.mine == m.mine) {
+      if (!m.attempts.empty() || m.tryMax) {
+        x.status = m.status;
+        x.tries = m.tries;
+        x.tryMax = m.tryMax;
+        x.rttMs = m.rttMs;
+        x.attempts = m.attempts;
+        x.ackDeadline = 0;
+      }
+      return;
+    }
   auto at = std::upper_bound(c->msgs.begin(), c->msgs.end(), m.ts, [](int64_t ts, const RMsg &x) { return ts < x.ts; });
   c->msgs.insert(at, m);
   if (c->msgs.size() > 100) c->msgs.erase(c->msgs.begin());
   c->lastTs = std::max(c->lastTs, m.ts);
+}
+
+static int clampDmTries(int n) {
+  if (n < 1) return 1;
+  if (n > 8) return 8;
+  return n;
+}
+RMsg *Companion::msgByPost(const std::string &convId, uint32_t post) {
+  Conv *cv = conv(convId);
+  if (!cv || !post) return nullptr;
+  for (auto &m : cv->msgs)
+    if (m.post == post) return &m;
+  return nullptr;
+}
+void Companion::noteDelivery(Conv &c, RMsg &m) {
+  if (onDelivery) onDelivery(c, m);
+  if (onChange) onChange();
+}
+void Companion::queueDm(Conv &c, RMsg &m) {
+  int max = m.tryMax > 0 ? m.tryMax : clampDmTries(dmMaxTries);
+  m.tryMax = max;
+  if (m.tries >= max || m.status == MS_DELIVERED) {
+    if (m.status != MS_DELIVERED) {
+      if (!m.attempts.empty() && m.attempts.back().result == "sending") m.attempts.back().result = "timed out";
+      m.status = MS_FAILED;
+    }
+    m.ackDeadline = 0;
+    noteDelivery(c, m);
+    return;
+  }
+  RContact *ct = c.key.empty() ? nullptr : contactByPrefix(c.key);
+  bool hasPath = ct && ct->pathLen >= 0;
+  bool last = m.tries + 1 >= max;
+  bool flood = !hasPath || last;
+  if (flood && ct && ct->pathLen >= 0) {
+    std::vector<uint8_t> f = {CMD_RESET_PATH};
+    putKey(f, ct->key.str());
+    Cmd reset;
+    reset.kind = K_SIMPLE;
+    reset.bytes = std::move(f);
+    std::string key = ct->key.str();
+    reset.onOk = [this, key]() {
+      if (RContact *x = contactByPrefix(key)) x->pathLen = -1;
+    };
+    ct->pathLen = -1;
+    queue(std::move(reset));
+  }
+  m.tries++;
+  RMsg::Attempt a;
+  a.n = m.tries;
+  a.at = now();
+  a.flood = flood;
+  if (!flood && ct) a.hops = savedRoute(ct->key.str());
+  a.result = "sending";
+  m.attempts.push_back(std::move(a));
+  m.status = MS_SENDING;
+  m.ack = 0;
+  m.ackDeadline = 0;
+  Cmd cmd;
+  cmd.kind = K_SEND_DM;
+  cmd.convId = c.id;
+  cmd.post = m.post;
+  cmd.bytes = {CMD_SEND_TXT_MSG, 0, (uint8_t)(m.tries > 0 ? m.tries - 1 : 0)};
+  put32(cmd.bytes, m.sentTs ? m.sentTs : (uint32_t)(now() / 1000));
+  std::vector<uint8_t> k;
+  putKey(k, c.key.substr(0, 12));
+  cmd.bytes.insert(cmd.bytes.end(), k.begin(), k.end());
+  for (char ch : m.text) cmd.bytes.push_back((uint8_t)ch);
+  queue(std::move(cmd));
+  noteDelivery(c, m);
 }
 
 // ---------------------------------------------------------------- sending
@@ -458,24 +552,23 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   m.mine = true;
   m.status = MS_SENDING;
   m.sentTs = ts;
+  if (!c->isChannel) {
+    m.post = postSeq_++;
+    m.tryMax = clampDmTries(dmMaxTries);
+  }
   c->msgs.push_back(m);
   c->lastTs = m.ts;
   if (onStore) onStore(*c, c->msgs.back());
+  if (!c->isChannel) {
+    queueDm(*c, c->msgs.back());
+    return true;
+  }
   Cmd cmd;
   cmd.convId = convId;
   cmd.msgIndex = c->msgs.size() - 1;
-  if (c->isChannel) {
-    cmd.kind = K_SEND_CH;
-    cmd.bytes = {CMD_SEND_CHANNEL_TXT_MSG, 0, (uint8_t)c->chIdx};
-    put32(cmd.bytes, ts);
-  } else {
-    cmd.kind = K_SEND_DM;
-    cmd.bytes = {CMD_SEND_TXT_MSG, 0, 0};
-    put32(cmd.bytes, ts);
-    std::vector<uint8_t> k;
-    putKey(k, c->key.substr(0, 12));
-    cmd.bytes.insert(cmd.bytes.end(), k.begin(), k.end());
-  }
+  cmd.kind = K_SEND_CH;
+  cmd.bytes = {CMD_SEND_CHANNEL_TXT_MSG, 0, (uint8_t)c->chIdx};
+  put32(cmd.bytes, ts);
   for (char ch : text) cmd.bytes.push_back((uint8_t)ch);
   queue(cmd);
   if (onChange) onChange();
@@ -1610,10 +1703,19 @@ void Companion::frame(const uint8_t *d, size_t n) {
     case PUSH_SEND_CONFIRMED:
       if (n >= 5) {
         uint32_t ack = u32(d + 1);
+        int64_t rtt = n >= 9 ? (int64_t)u32(d + 5) : 0;
         for (auto &c : convs)
           for (auto &m : c.msgs)
-            if (m.mine && m.ack == ack && m.status != MS_DELIVERED) m.status = MS_DELIVERED;
-        if (onChange) onChange();
+            if (m.mine && m.ack == ack && m.status != MS_DELIVERED) {
+              m.status = MS_DELIVERED;
+              m.ackDeadline = 0;
+              if (rtt > 0) m.rttMs = rtt;
+              if (!m.attempts.empty()) {
+                m.attempts.back().result = "acked";
+                m.attempts.back().rttMs = m.rttMs;
+              }
+              noteDelivery(c, m);
+            }
       }
       return;
     case PUSH_NEW_ADVERT: {
@@ -1976,11 +2078,15 @@ void Companion::frame(const uint8_t *d, size_t n) {
       Cmd &c = outbox_.front();
       if (k == K_SEND_DM && n >= 10) {
         if (Conv *cv = conv(c.convId))
-          if (c.msgIndex < cv->msgs.size()) {
-            RMsg &m = cv->msgs[c.msgIndex];
-            m.status = MS_SENT;
-            m.ack = u32(d + 2);
-            m.ackDeadline = now() + std::max<int64_t>(u32(d + 6), 3000) * 2 + 10000;
+          if (RMsg *m = msgByPost(c.convId, c.post)) {
+            m->status = MS_SENT;
+            m->ack = u32(d + 2);
+            int64_t est = (int64_t)u32(d + 6);
+            if (est < 400) est = 400;
+            if (est > 120000) est = 120000;
+            m->ackDeadline = now() + est + 400;
+            if (!m->attempts.empty()) m->attempts.back().timeoutMs = est;
+            noteDelivery(*cv, *m);
           }
       }
       if (k == K_TRACE && n >= 10 && trace.waiting) {
@@ -2056,9 +2162,16 @@ void Companion::frame(const uint8_t *d, size_t n) {
         discovery.done = discovery.failed = true;
         discovery.note = "Your radio couldn't send the request (busy, or its firmware is too old).";
       }
-      if (c.kind == K_SEND_CH || c.kind == K_SEND_DM)
+      if (c.kind == K_SEND_CH)
         if (Conv *cv = conv(c.convId))
           if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = code == RESP_OK ? MS_SENT : MS_FAILED;
+      if (c.kind == K_SEND_DM && code == RESP_ERR)
+        if (Conv *cv = conv(c.convId))
+          if (RMsg *m = msgByPost(c.convId, c.post)) {
+            if (!m->attempts.empty() && m->attempts.back().result == "sending") m->attempts.back().result = "timed out";
+            m->ackDeadline = 0;
+            queueDm(*cv, *m);
+          }
       if (c.kind == K_LOGIN || c.kind == K_STATUS) {
         RemoteStatus &r = remote[c.key.substr(0, 12)];
         r.waitingLogin = r.waitingStatus = false;

@@ -235,6 +235,7 @@ static Json settingsJson() {
   o["chatsToSd"] = Json::boolean(s.chatsToSd);
   o["phoneMode"] = Json::boolean(s.phoneMode);
   o["alertSound"] = Json::boolean(s.alertSound);
+  o["dmTries"] = Json::integer(s.dmTries < 1 ? 3 : s.dmTries > 8 ? 8 : s.dmTries);
   o["demo"] = Json::boolean(s.demo);
   o["mutedChannels"] = Json::str(s.mutedChannels);
   o["blockedSenders"] = Json::str(s.blockedSenders);
@@ -466,6 +467,8 @@ static void applyAll(bool first) {
   }
   model.areaLabel = cfg.s.area;
   radio.leaveForPhone = cfg.s.phoneMode;
+  radio.dmMaxTries = cfg.s.dmTries < 1 ? 1 : cfg.s.dmTries > 8 ? 8 : cfg.s.dmTries;
+  cfg.s.dmTries = radio.dmMaxTries;
   if (cfg.s.demo && (!wasDemo || first)) enterDemo();
   else if (!cfg.s.demo && wasDemo && !first) {
     st::clearForSourceSwitch(model);
@@ -526,6 +529,79 @@ static Json msgPaths(const st::RMsg &m) {
   }
   return arr;
 }
+static std::string attemptBlob(const st::RMsg &m) {
+  std::string o;
+  for (auto &a : m.attempts) {
+    if (!o.empty()) o += ";";
+    o += std::to_string(a.n) + "," + std::to_string(a.at) + "," + (a.flood ? "f" : "p") + ",";
+    for (size_t i = 0; i < a.hops.size(); i++) {
+      if (i) o += "+";
+      o += a.hops[i];
+    }
+    o += "," + std::to_string(a.timeoutMs) + "," + a.result + "," + std::to_string(a.rttMs);
+  }
+  return o;
+}
+static void fillAttempts(st::RMsg &m, const std::string &blob) {
+  m.attempts.clear();
+  size_t a = 0;
+  while (a < blob.size()) {
+    size_t b = blob.find(';', a);
+    std::string one = blob.substr(a, b == std::string::npos ? std::string::npos : b - a);
+    std::vector<std::string> f;
+    size_t p = 0;
+    for (;;) {
+      size_t q = one.find(',', p);
+      f.push_back(one.substr(p, q == std::string::npos ? std::string::npos : q - p));
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+    if (f.size() >= 6) {
+      st::RMsg::Attempt at;
+      at.n = std::atoi(f[0].c_str());
+      at.at = std::atoll(f[1].c_str());
+      at.flood = f[2] == "f";
+      if (!f[3].empty()) {
+        size_t h = 0;
+        while (h < f[3].size()) {
+          size_t k = f[3].find('+', h);
+          at.hops.push_back(f[3].substr(h, k == std::string::npos ? std::string::npos : k - h));
+          if (k == std::string::npos) break;
+          h = k + 1;
+        }
+      }
+      at.timeoutMs = std::atoll(f[4].c_str());
+      at.result = f[5];
+      if (f.size() >= 7) at.rttMs = std::atoll(f[6].c_str());
+      m.attempts.push_back(std::move(at));
+    }
+    if (b == std::string::npos) break;
+    a = b + 1;
+  }
+}
+static st::ChatLine chatLineFrom(const st::Conv &c, const st::RMsg &m, bool withDelivery) {
+  st::ChatLine l;
+  l.isChannel = c.isChannel;
+  l.chanName = c.isChannel ? c.title : "";
+  l.dmKey = c.isChannel ? "" : c.key;
+  l.title = c.title;
+  l.who = m.who;
+  l.text = m.text;
+  l.ts = m.ts;
+  l.mine = m.mine;
+  l.hops = m.hops;
+  l.hasSnr = m.hasSnr;
+  l.snr = m.snr;
+  if (withDelivery && m.mine && !c.isChannel) {
+    l.hasDelivery = true;
+    l.status = (int)m.status;
+    l.tries = m.tries;
+    l.tryMax = m.tryMax;
+    l.rttMs = m.rttMs;
+    l.attempts = attemptBlob(m);
+  }
+  return l;
+}
 static void fillRadioMsg(Json &e, const st::RMsg &m) {
   e["who"] = Json::str(m.who);
   e["text"] = Json::str(m.text);
@@ -540,6 +616,24 @@ static void fillRadioMsg(Json &e, const st::RMsg &m) {
   e["noise"] = m.hasNoise ? Json::integer(m.noiseFloor) : Json::nul();
   e["heard"] = Json::integer((int)m.heard.size());
   e["paths"] = msgPaths(m);
+  e["tries"] = Json::integer(m.tries);
+  e["tryMax"] = Json::integer(m.tryMax);
+  e["rttMs"] = Json::integer(m.rttMs);
+  Json attempts = Json::arr();
+  for (auto &a : m.attempts) {
+    Json x = Json::obj();
+    x["n"] = Json::integer(a.n);
+    x["at"] = Json::integer(a.at);
+    x["flood"] = Json::boolean(a.flood);
+    Json hops = Json::arr();
+    for (auto &h : a.hops) hops.push(Json::str(h));
+    x["hops"] = std::move(hops);
+    x["timeoutMs"] = Json::integer(a.timeoutMs);
+    x["result"] = Json::str(a.result);
+    x["rttMs"] = Json::integer(a.rttMs);
+    attempts.push(std::move(x));
+  }
+  e["attempts"] = std::move(attempts);
 }
 
 static Json radioJson() {
@@ -1290,6 +1384,12 @@ static void handleCmd(const Json &j) {
     boolean("chatsToSd", cfg.s.chatsToSd);
     boolean("phoneMode", cfg.s.phoneMode);
     boolean("alertSound", cfg.s.alertSound);
+    if (p.find("dmTries")) {
+      int n = p.intv("dmTries", cfg.s.dmTries);
+      if (n < 1) n = 1;
+      if (n > 8) n = 8;
+      cfg.s.dmTries = n;
+    }
     boolean("demo", cfg.s.demo);
     str("mutedChannels", cfg.s.mutedChannels);
     str("blockedSenders", cfg.s.blockedSenders);
@@ -1609,6 +1709,21 @@ static void handleCmd(const Json &j) {
     radio.requestStats();
     return;
   }
+  if (op == "ackscript" && model.cfg.demo) {
+    std::string mode = j.strv("mode");
+    if (mode == "fail") {
+      fake.dmScript = 1;
+      fake.dmEstMs = j.intv("ms", 500);
+    } else if (mode == "ack") {
+      fake.dmScript = 2;
+      fake.dmAckFrom = j.intv("from", 2);
+      fake.dmEstMs = j.intv("ms", 500);
+    } else {
+      fake.dmScript = 0;
+      fake.dmEstMs = 4000;
+    }
+    return;
+  }
   if (op == "setname") {
     radio.setName(j.strv("name"));
     return;
@@ -1735,7 +1850,14 @@ static void restoreChats() {
     m.hops = l.hops;
     m.hasSnr = l.hasSnr;
     m.snr = l.snr;
-    if (m.mine) m.status = st::MS_SENT;
+    if (l.hasDelivery) {
+      m.status = (st::MsgStatus)l.status;
+      m.tries = l.tries;
+      m.tryMax = l.tryMax;
+      m.rttMs = l.rttMs;
+      fillAttempts(m, l.attempts);
+      if (!l.isChannel && m.mine && (m.status == st::MS_SENDING || m.status == st::MS_SENT)) m.status = st::MS_FAILED;
+    } else if (m.mine) m.status = st::MS_SENT;
     radio.restoreMsg(l.isChannel, l.chanName, l.dmKey, m);
     n++;
   }
@@ -2011,19 +2133,11 @@ int run(const Options &opt) {
   radio.onResult = [](bool ok, const std::string &t) { toast(ok, t); };
   radio.onStore = [](const st::Conv &c, const st::RMsg &m) {
     if (!model.cfg.chatsToSd || radio.selfKey.empty()) return;
-    st::ChatLine l;
-    l.isChannel = c.isChannel;
-    l.chanName = c.isChannel ? c.title : "";
-    l.dmKey = c.isChannel ? "" : c.key;
-    l.title = c.title;
-    l.who = m.who;
-    l.text = m.text;
-    l.ts = m.ts;
-    l.mine = m.mine;
-    l.hops = m.hops;
-    l.hasSnr = m.hasSnr;
-    l.snr = m.snr;
-    store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(l));
+    store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(chatLineFrom(c, m, false)));
+  };
+  radio.onDelivery = [](const st::Conv &c, const st::RMsg &m) {
+    if (!model.cfg.chatsToSd || radio.selfKey.empty()) return;
+    store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(chatLineFrom(c, m, true)));
   };
   radio.onHeard = [](const st::HeardPkt &h) {
     if (!model.cfg.radioOn) return;
