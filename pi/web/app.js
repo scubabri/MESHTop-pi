@@ -13,7 +13,7 @@ function normalizeScreen(name) {
   return ["chats", "contacts", "map", "activity", "settings"].indexOf(n) >= 0 ? n : "map";
 }
 let screen = normalizeScreen((location.hash || "#map").slice(1));
-let activityView = "raw";
+let activityView = "summary";
 let ws;
 let map, layerNodes, layerObs, layerStreaks, tileLayer;
 let mapReady = false;

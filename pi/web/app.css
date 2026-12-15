@@ -434,11 +434,12 @@ dd { margin: 0; }
     white-space: nowrap; padding: 8px 2px; font-size: 12px; min-width: 0;
   }
   main { padding-bottom: 58px; }
+  #view.chat-screen { bottom: 58px; }
   .split { grid-template-columns: 1fr; }
   #mapwrap, #view { min-height: 0; }
   #map { height: calc(100vh - 64px - 58px); }
   #mapwrap { min-height: calc(100vh - 64px - 58px); }
-  .map-feed { top: 88px; max-height: min(38vh, calc(100% - 100px)); }
+  .map-feed { top: 126px; max-height: min(36vh, calc(100% - 140px)); }
   .map-feed:not(.menu-open) { max-height: min(32vh, calc(100% - 100px)); }
   #toasts { top: auto; bottom: 66px; right: 8px; left: 8px; max-width: none; }
   .savebar { bottom: 66px; }
