@@ -14,6 +14,8 @@
 namespace st {
 
 enum RadioState : uint8_t { R_OFF = 0, R_SCANNING, R_CONNECTING, R_PAIRING, R_SYNCING, R_READY, R_ERROR };
+// Bytes in the companion path buffer (contact out_path and a trace route). Hop count is this divided by the hash size.
+static constexpr int kPathBytes = 64;
 const char *radioStateName(RadioState s);
 
 enum ContactType : uint8_t { CT_NONE = 0, CT_CHAT = 1, CT_REPEATER = 2, CT_ROOM = 3, CT_SENSOR = 4 };
@@ -24,8 +26,8 @@ struct RContact {
   uint8_t type = 0;
   uint8_t flags = 0;  // bit0 favourite
   int pathLen = -1;   // -1 = no known route yet (messages flood)
-  int64_t lastAdvert = 0;  // ms; 0 = the radio did not say
-  int64_t lastMod = 0;     // ms; contact-record time, used when last_advert is missing or absurd
+  int64_t lastAdvert = 0;  // ms from the advert payload: the sender's clock, not when we heard it
+  int64_t lastMod = 0;     // ms; contact-record time on the radio's clock
   bool hasLoc = false;
   double lat = 0, lon = 0;
   std::vector<uint8_t, ExtAlloc<uint8_t>> raw;  // the contact frame as the radio sent it (needed to update flags)
@@ -126,7 +128,7 @@ struct TraceRun {
   std::vector<std::string> route;  // this try's hop hashes, out and back
   int turnAt = 0;                  // index in route of the repeater you traced
   uint32_t tag = 0;
-  int64_t started = 0, deadline = 0;
+  int64_t started = 0, deadline = 0, finished = 0;
   bool waiting = false, done = false, failed = false;
   std::vector<float> snrs;         // SNR heard at each hop (same order as route)
   float finalSnr = 0;              // SNR your radio heard the last hop with
@@ -166,7 +168,10 @@ struct RadioStats {
   int64_t at = 0;
   int battMv = 0, errFlags = 0, queueLen = 0;
   uint32_t upSecs = 0;
-  int noiseFloor = 0, lastRssi = 0;  // dBm
+  int noiseFloor = 0, lastRssi = 0;  // dBm. noiseFloor is the radio's idle RSSI average, not RSSI−SNR.
+  int noiseRaw = 0;                  // int16 as decoded, before the -140..-50 check
+  bool noiseValid = false;
+  std::string noiseHex;              // the two raw bytes, for the status line
   float lastSnr = 0;                 // dB
   uint32_t txAirSecs = 0, rxAirSecs = 0;
   uint32_t recv = 0, sent = 0, sentFlood = 0, sentDirect = 0, recvFlood = 0, recvDirect = 0, recvErrors = 0;
@@ -200,7 +205,7 @@ struct PathDiscovery {
   std::string key;      // full key of the contact
   bool waiting = false, done = false, failed = false;
   uint32_t tag = 0;
-  int64_t started = 0, deadline = 0;
+  int64_t started = 0, deadline = 0, foundAt = 0;
   std::vector<std::string> out, back;  // hop codes (hex), from your end: the way there, and the way back
   std::string note;
 };
@@ -276,6 +281,11 @@ class Companion {
   std::function<void(const HeardPkt &)> onHeard;       // optional: every packet your radio hears (radio-only mode)
   std::function<void(const Conv &, const RMsg &)> onStore;  // optional: a message to keep (sent or received)
   std::function<void(const Conv &, const RMsg &)> onDelivery;  // optional: delivery attempts changed
+  // prefix (12 hex) and Pi-clock ms. Fires when this radio receives a packet from that node.
+  std::function<void(const std::string &, int64_t)> onPiHeard;
+  void heardFrom(const std::string &keyOrPrefix);
+  int64_t heardPi(const std::string &keyOrPrefix) const;
+  void rememberHeard(const std::string &keyOrPrefix, int64_t piMs);  // restore; does not move the time backward
   // MeshCore's phone app retries a direct message on the saved path and, on the
   // last try, forgets that path so the radio floods. The default here is 3,
   // the same count that app uses. Settings can raise it as far as 8. The
@@ -441,6 +451,7 @@ class Companion {
   void describeHeard(uint8_t ptype, bool flood, const uint8_t *path, int hops, int hsz, const uint8_t *pay, size_t payLen, float snr, int rssi);
   int64_t lastHopAt_[256] = {0};                // when a repeater with this first key byte last passed a packet straight to us
   std::map<std::string, int64_t> firstHand_;  // 12-hex key prefix -> when its own advert last came straight in
+  std::map<std::string, int64_t> heardPi_;    // 12-hex prefix -> Pi clock ms of the last packet we received from them
   void say(const std::string &m) {
     if (log) log(m);
   }

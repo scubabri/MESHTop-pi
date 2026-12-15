@@ -24,6 +24,8 @@ class FakeRadio {
   // A handful of radio-heard frames so the demo has real RSSI to compare with the noise floor.
   void seedSignal();
   // 0: ack at once. 1: never ack. 2: ack once the 1-based attempt reaches dmAckFrom.
+  int pathScript = 0;  // 0: answer with a route. 1: sent, then no path comes back
+  int pathEstMs = 30000;
   int dmScript = 0;
   int dmAckFrom = 2;
   int dmEstMs = 4000;

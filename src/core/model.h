@@ -308,6 +308,8 @@ class Model {
   void setMuted(const std::string &channel, bool muted);
   void setBlocked(const std::string &name, bool blocked);
   void testAlert();
+  // Pi-clock time this process heard the node. Does not accept a sender or radio clock.
+  void stampHeard(const std::string &key, int64_t piMs);
 
   // filters
   static Group groupOfType(const std::string &typeName, std::string &label);

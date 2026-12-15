@@ -988,14 +988,14 @@ void Model::testAlert() {
   raiseAlert(a, "test:" + std::to_string(nowMs ? nowMs() : 0));
 }
 
-void Model::noteHeard(const std::string &key) {
-  if (!isMine(key)) return;
-  int64_t now = nowMs ? nowMs() : 0;
+void Model::stampHeard(const std::string &key, int64_t t) {
+  if (key.empty() || t <= 0) return;
   int64_t prev = myLastHeard_[key];
-  myLastHeard_[key] = now;
+  if (prev >= t) return;
+  myLastHeard_[key] = t;
   silentAlerted_.erase(key);
   if (!cfg.alertMyNodes || !prev) return;
-  int64_t gap = now - prev;
+  int64_t gap = t - prev;
   if (gap >= (int64_t)cfg.quietMin * 60000) {
     Node *n = findKey(key);
     Alert a;
@@ -1010,6 +1010,10 @@ void Model::noteHeard(const std::string &key) {
     }
     raiseAlert(a, "back:" + key);
   }
+}
+void Model::noteHeard(const std::string &key) {
+  if (!isMine(key)) return;
+  stampHeard(key, nowMs ? nowMs() : 0);
 }
 
 void Model::checkSilent() {
@@ -1188,10 +1192,7 @@ void Model::setMention(const std::string &key0, const std::string &name, bool on
 void Model::setMyCards(std::vector<MyNodeCard> cards) {
   int64_t now = nowMs ? nowMs() : 0;
   for (auto &c : cards) {
-    if (c.last) {
-      int64_t &mine = myLastHeard_[c.key];
-      if (mine < c.last) mine = c.last;
-    }
+    // Directory last_seen is not a packet this radio heard. Quiet alerts stay on stampHeard.
     int64_t age = c.last ? now - c.last : INT64_MAX;
     c.status = age < 2 * 3600000LL ? 0 : age < 24 * 3600000LL ? 1 : 2;
   }

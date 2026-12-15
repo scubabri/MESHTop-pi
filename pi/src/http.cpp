@@ -42,9 +42,13 @@ struct WsConn {
   WsQueue q;
   std::string host;
   std::string peer;
+  std::string clientIp;
+  std::string ua;
   std::string why = "server stopped";
   int whyErrno = 0;
   unsigned closeCode = 0;
+  int64_t openedAt = 0;
+  int64_t seenAt = 0;   // last ping, pong, or any other frame from this client
   int64_t wroteAt = 0;  // last time a byte actually left for this client
 };
 
@@ -94,12 +98,6 @@ static std::string wsAccept(const std::string &key) {
   return b64(md, SHA_DIGEST_LENGTH);
 }
 
-static void dropWs(WsConn &c) {
-  if (!c.open) return;
-  c.open = false;
-  if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
-}
-
 static std::string frameWs(uint8_t op, const std::string &payload) {
   const size_t n = payload.size();
   std::string fr;
@@ -130,15 +128,19 @@ static void flushWs(WsConn &c) {
     ssize_t w = ::send(c.fd, c.out.data() + c.outOff, c.out.size() - c.outOff, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (w < 0) {
       if (errno == EINTR) continue;
+      // A full socket or a slow phone is a write timeout, not a dead client.
+      // Leave the socket up; the idle timer (60s, more than two pings) is what closes it.
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      c.why = "send";
-      c.whyErrno = errno;
-      dropWs(c);
+      if (c.why != "send") {
+        c.why = "send";
+        c.whyErrno = errno;
+        std::fprintf(stderr, "[ws] error code=0 reason=send errno=%d (%s) client=%s ua=%s\n", errno, std::strerror(errno),
+                     c.clientIp.c_str(), c.ua.c_str());
+      }
       return;
     }
     if (w == 0) {
       c.why = "send returned 0";
-      dropWs(c);
       return;
     }
     c.outOff += (size_t)w;
@@ -304,8 +306,25 @@ void Server::broadcast(const std::string &text) {
     std::lock_guard<std::mutex> g(shared_->mu);
     copy = shared_->clients;
   }
+  // One client's full buffer must not stop the others, and must not close them.
   for (auto &c : copy)
     if (c->open) sendWs(*c, 0x1, (const uint8_t *)text.data(), text.size());
+}
+
+void Server::dropClients() {
+  if (!shared_) return;
+  std::vector<std::shared_ptr<WsConn>> copy;
+  {
+    std::lock_guard<std::mutex> g(shared_->mu);
+    copy = shared_->clients;
+  }
+  for (auto &c : copy) {
+    std::lock_guard<std::mutex> g(c->mu);
+    c->why = "dropped";
+    c->closeCode = 1001;
+    c->open = false;
+    if (c->fd >= 0) ::shutdown(c->fd, SHUT_RDWR);
+  }
 }
 
 void Server::acceptLoop() {
@@ -435,7 +454,18 @@ void Server::client(int fd) {
         peer = std::string(ip) + ":" + std::to_string(ntohs(in->sin_port));
       }
     }
-    std::fprintf(stderr, "[ws] open peer=%s host=%s origin=%s\n", peer.c_str(), req.hdr("host").c_str(), req.hdr("origin").c_str());
+    std::string clientIp = peer;
+    std::string xff = req.hdr("x-forwarded-for");
+    if (!xff.empty()) {
+      auto comma = xff.find(',');
+      clientIp = xff.substr(0, comma == std::string::npos ? xff.size() : comma);
+      while (!clientIp.empty() && clientIp.front() == ' ') clientIp.erase(clientIp.begin());
+      while (!clientIp.empty() && clientIp.back() == ' ') clientIp.pop_back();
+    }
+    std::string ua = req.hdr("user-agent");
+    std::fprintf(stderr, "[ws] open peer=%s client=%s host=%s forwarded=%s origin=%s ua=%s\n", peer.c_str(),
+                 clientIp.c_str(), req.hdr("host").c_str(), req.hdr("x-forwarded-host").c_str(), req.hdr("origin").c_str(),
+                 ua.c_str());
     std::string peerHost = req.hdr("host");
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -443,7 +473,11 @@ void Server::client(int fd) {
     conn->fd = fd;
     conn->host = peerHost;
     conn->peer = peer;
-    conn->wroteAt = wallMs();
+    conn->clientIp = clientIp;
+    conn->ua = ua;
+    conn->openedAt = wallMs();
+    conn->seenAt = conn->openedAt;
+    conn->wroteAt = conn->openedAt;
     {
       std::lock_guard<std::mutex> g(shared_->mu);
       shared_->clients.push_back(conn);
@@ -458,6 +492,8 @@ void Server::client(int fd) {
     std::string acc, frag;
     uint8_t fragOp = 0;
     auto deliver = [&](uint8_t op, const std::string &pl) {
+      conn->seenAt = wallMs();  // ping, pong, or any data frame
+      if (op == 0xA) return;    // pong: the browser answered our ping
       if (op == 0x8) {
         unsigned code = 0;
         if (pl.size() >= 2) code = ((unsigned char)pl[0] << 8) | (unsigned char)pl[1];
@@ -570,6 +606,12 @@ void Server::client(int fd) {
         sendWs(*conn, 0x9, ping, sizeof ping);
         nextPing = wallMs() + 22000;
       }
+      // Two missed pings, not one quiet gap. 60s is more than twice the 22s ping.
+      if (conn->open && conn->seenAt && wallMs() - conn->seenAt > 60000) {
+        conn->why = "idle";
+        conn->closeCode = 1001;
+        break;
+      }
       if (conn->open) {
         std::lock_guard<std::mutex> g(conn->mu);
         size_t queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
@@ -594,8 +636,9 @@ void Server::client(int fd) {
       std::lock_guard<std::mutex> g(conn->mu);
       queued = conn->out.size() > conn->outOff ? conn->out.size() - conn->outOff : 0;
     }
-    std::fprintf(stderr, "[ws] close peer=%s code=%u reason=%s errno=%d (%s) queued=%zu\n", conn->peer.c_str(),
-                 conn->closeCode, conn->why.c_str(), conn->whyErrno, conn->whyErrno ? std::strerror(conn->whyErrno) : "-", queued);
+    long long alive = conn->openedAt ? (wallMs() - conn->openedAt) / 1000 : 0;
+    std::fprintf(stderr, "[ws] close code=%u reason=%s after %llds client=%s ua=%s errno=%d queued=%zu\n", conn->closeCode,
+                 conn->why.c_str(), alive, conn->clientIp.c_str(), conn->ua.c_str(), conn->whyErrno, queued);
     gWsDisconnects++;
     {
       std::lock_guard<std::mutex> g(conn->mu);

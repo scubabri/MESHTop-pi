@@ -67,7 +67,7 @@ void bridgeHeard(Model &m, Companion &r, const HeardPkt &h) {
   p.hasRssi = true;
   p.rssi = h.rssi;
   // Stamp the noise floor we last read from the radio, not a guess and not a later reading.
-  if (r.stats.radio) {
+  if (r.stats.radio && r.stats.noiseValid) {
     p.hasNoise = true;
     p.noiseFloor = r.stats.noiseFloor;
   }

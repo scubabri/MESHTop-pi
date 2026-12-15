@@ -900,6 +900,22 @@ def main():
         check(any("reconnecting" in str(x) or "polling" in str(x) for x in seen), f"badge shows the stream drop ({sorted(seen)})")
         later = cdp.ev("document.querySelector('#ppm').dataset.now")
         check(later and later != before_now, "polling or a new stream keeps the desk moving")
+        wait_until(cdp, "document.querySelector('#pill') && document.querySelector('#pill').textContent === 'demo'", 8, "socket is live again")
+        t_drop = time.time()
+        cdp.ev("send({op:'dropws'}); true")
+        saw_down = False
+        back = False
+        while time.time() - t_drop < 6:
+            txt = cdp.ev("(document.querySelector('#pill') || {}).textContent") or ""
+            if "reconnecting" in str(txt) or "polling" in str(txt):
+                saw_down = True
+            if saw_down and str(txt).strip() == "demo":
+                back = True
+                break
+            time.sleep(0.05)
+        tip = cdp.ev("(document.querySelector('#pill') || {}).title") or ""
+        check(saw_down and back, f"server-side socket drop reconnects within 6s ({time.time() - t_drop:.1f}s, tip={tip})")
+        check("Last close" in str(tip) and "Was live" in str(tip), f"pill tooltip has the close and how long it was live ({tip})")
         cdp.ev("document.getElementById('settingsbtn').click()")
         wait_until(cdp, "document.querySelector('#rdhash')", 4, "path hash control")
         ph = cdp.ev("""(() => {
@@ -1099,6 +1115,151 @@ def main():
               and held.get("streamed") is True and held.get("searchKept") is True and held.get("still") is True
               and held.get("valveOn") is True and held.get("valveOff") is True,
               f"packets keep streaming unless the pointer is down, a select is open, or text was just typed ({held})")
+        bars = cdp.ev("""(() => {
+          return {a: sigClass(-5), b: sigClass(2), c: sigClass(8),
+            ha: sigBars(-5).indexOf('bars weak') >= 0,
+            hb: sigBars(2).indexOf('bars marginal') >= 0,
+            hc: sigBars(8).indexOf('bars good') >= 0};
+        })()""")
+        check(bars and bars.get("a") == "weak" and bars.get("b") == "marginal" and bars.get("c") == "good"
+              and bars.get("ha") and bars.get("hb") and bars.get("hc"),
+              f"signal bars use the SNR bands ({bars})")
+        who = cdp.ev("""(() => {
+          var c = (S.radio.contacts || []).find(function (x) { return x.type === 1; });
+          if (!c) return '';
+          window.__heardName = c.name;
+          send({op:'injectdm', key: c.key, text: 'heard just now', advertAgo: 13 * 3600000});
+          return c.name;
+        })()""")
+        time.sleep(0.8)
+        heard = cdp.ev("""(() => {
+          var name = window.__heardName;
+          var c = (S.radio.contacts || []).find(function (x) { return x.name === name; });
+          show('contacts');
+          contactTab = 'all';
+          renderMesh();
+          var row = [...document.querySelectorAll('#meshcontacts .contact')].find(function (n) { return (n.innerText || '').indexOf(name) >= 0; });
+          return {name: name, heard: c && c.heard, advert: c && c.advert, now: S.now, text: row ? row.innerText : ''};
+        })()""")
+        recent = heard and heard.get("heard") and heard.get("now") and (heard["now"] - heard["heard"]) < 120000
+        old_advert = heard and heard.get("advert") and heard.get("now") and (heard["now"] - heard["advert"]) > 12 * 3600000
+        check(recent and old_advert and "sender clock" not in (heard.get("text") or "") and "13h" not in (heard.get("text") or ""),
+              f"a recent DM replaces an old advert clock ({heard})")
+        cdp.ev("send({op:'ackscript', mode:'normal'})")
+        cdp.ev("""(() => {
+          send({op:'send', conv:'c:0', text:'channel status check'});
+          openConv = 'c:0';
+          chatFocus = true;
+          show('channels');
+          return true;
+        })()""")
+        ch = ""
+        end = time.time() + 8
+        while time.time() < end:
+            ch = cdp.ev("[...document.querySelectorAll('.msg-meta')].map(n => n.textContent).join(' | ')") or ""
+            if "sent" in ch or "sending" in ch:
+                break
+            time.sleep(0.25)
+        check(("sent" in ch) or ("sending" in ch), f"channel bubble shows sending or sent ({ch})")
+        cdp.ev("send({op:'injectheard'})")
+        rep = ""
+        end = time.time() + 6
+        while time.time() < end:
+            rep = cdp.ev("[...document.querySelectorAll('.msg-meta')].map(n => n.textContent).join(' | ')") or ""
+            if "repeat" in rep:
+                break
+            time.sleep(0.25)
+        check("repeat" in (rep or ""), f"channel bubble counts a heard repeat ({rep})")
+        icons = cdp.ev("!!document.querySelector('.bubble.mine .st-ico')")
+        check(icons is True, "outgoing bubbles carry a status icon")
+        routes = cdp.ev("""(() => {
+          show('contacts'); detailKey = '';
+          var want = {};
+          (S.radio.contacts || []).forEach(function (c) {
+            want[c.name] = { lab: routeLabel(c), len: c.pathLen, hash: c.routeHash, hops: (c.route || []).map(function (h) { return h.length; }) };
+          });
+          return JSON.stringify(want);
+        })()""")
+        import json as _json
+        got = _json.loads(routes or "{}")
+        check(got.get("N0CALL Base", {}).get("lab") == "flood" and got.get("N0CALL Base", {}).get("len") == -1, "flood contact is not labeled direct")
+        check(got.get("Ridge-RPT", {}).get("lab") == "direct" and got.get("Ridge-RPT", {}).get("len") == 0, "zero-hop contact is direct")
+        two = next((v for v in got.values() if v.get("len") == 2 and v.get("hash") == 1 and v.get("hops") == [2, 2]), None)
+        check(two is not None and str(two.get("lab") or "").startswith("2 hops"), f"1-byte path is 2 hops ({two})")
+        wide = got.get("Wide-Path Mobile", {})
+        check(wide.get("lab") == "3 hops" and wide.get("len") == 3 and wide.get("hash") == 2 and wide.get("hops") == [4, 4, 4],
+              f"2-byte path length 0x43 is 3 hops ({wide})")
+        same = cdp.ev("""(() => {
+          var c = (S.radio.contacts || []).find(function (x) { return x.name === 'N0CALL Base'; });
+          detailKey = c.key;
+          show('contacts');
+          var card = ((document.querySelector('#pathstate') || {}).textContent || '').trim();
+          var id = 'd:' + c.key.slice(0, 12);
+          if (!(S.radio.convs || []).some(function (v) { return v.id === id; })) {
+            S.radio.convs = (S.radio.convs || []).concat([{ id: id, title: c.name, channel: false, msgs: [], last: Date.now() }]);
+          }
+          openConv = id;
+          show('chats');
+          var head = ((document.querySelector('#chatroute') || {}).textContent || '').trim();
+          senderSheet = { who: 'Ridge-RPT', msg: {} };
+          paintSender();
+          var sheet = ((document.querySelector('#senderroute') || {}).textContent || '').trim();
+          senderSheet = null; paintSender();
+          return card + '|' + head + '|' + sheet;
+        })()""") or ""
+        check(same == "flood|flood|direct", f"route label matches on the card, chatter header, and sender sheet ({same})")
+        cdp.ev("""(() => {
+          send({op:'pathscript', mode:'ok'});
+          var c = (S.radio.contacts || []).find(function (x) { return x.type === 1 && String(x.key || '').length >= 64; });
+          detailKey = c.key;
+          show('contacts');
+          return c.key;
+        })()""")
+        time.sleep(0.4)
+        cdp.ev("var b=document.querySelector('#discoverpath'); if (b) b.click();")
+        found = ""
+        end = time.time() + 8
+        while time.time() < end:
+            found = cdp.ev("(document.querySelector('#pathstate') || {}).textContent || ''") or ""
+            if "hop" in found and "Discovering" not in found:
+                break
+            time.sleep(0.25)
+        check("hop" in (found or "") and "Discovering" not in (found or ""), f"discover path shows the route ({found})")
+        cdp.ev("""(() => { send({op:'pathscript', mode:'fail', ms: 700}); var b=document.querySelector('#discoverpath'); if (b) b.click(); return true; })()""")
+        missing = ""
+        end = time.time() + 8
+        while time.time() < end:
+            missing = cdp.ev("(document.querySelector('#pathstate') || {}).textContent || ''") or ""
+            if "No route found" in missing:
+                break
+            time.sleep(0.25)
+        check("No route found" in (missing or ""), f"discover path reports no route ({missing})")
+        cdp.ev("send({op:'pathscript', mode:'ok'})")
+        filters = cdp.ev("JSON.stringify({paths: !!(mapF && mapF.paths), radio: !!(mapF && mapF.radioPaths), source: (mapF && mapF.source) || ''})")
+        cdp.ev("""enterPathView({kind:'Message path', who:'BOTn', hops:['11','44'], inbound:true, hashBytes:1, backScreen:'chats'})""")
+        time.sleep(0.4)
+        view = cdp.ev("""(() => {
+          var pane = document.querySelector('.leaflet-pathfocus-pane');
+          var dim = document.querySelector('.leaflet-marker-pane');
+          return JSON.stringify({
+            on: document.body.classList.contains('path-view'),
+            opacity: dim ? getComputedStyle(dim).opacity : '',
+            lines: document.querySelectorAll('.path-focus-line').length,
+            badges: document.querySelectorAll('.hop-badge').length,
+            banner: (document.querySelector('#pathbannertext') || {}).textContent || '',
+            menu: !!liveMenuOpen
+          });
+        })()""") or ""
+        import json as _json2
+        pv = _json2.loads(view or "{}")
+        check(pv.get("on") is True and float(pv.get("opacity") or 1) < 0.5 and pv.get("lines", 0) >= 1 and pv.get("badges", 0) >= 1 and pv.get("menu") is False,
+              f"path view draws only this route and dims the map ({pv})")
+        check("You" in (pv.get("banner") or "") and "1 " in (pv.get("banner") or ""), f"path banner names the hops ({pv.get('banner')})")
+        cdp.ev("exitPathView(false)")
+        time.sleep(0.2)
+        restored = cdp.ev("JSON.stringify({paths: !!(mapF && mapF.paths), radio: !!(mapF && mapF.radioPaths), source: (mapF && mapF.source) || ''})")
+        still = cdp.ev("document.body.classList.contains('path-view')")
+        check(still is False and restored == filters, f"exit path view restores the map filters ({filters} -> {restored}, on={still})")
         check(cdp.ev("performance.getEntriesByType('navigation').length") == navs, "no reload during the whole pass")
 
         # Three sockets. One does not read for 60s. The others must stay live.

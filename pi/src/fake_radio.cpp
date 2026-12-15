@@ -119,6 +119,12 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
       out_.push_back(contactFrame(3, 0x44, "Tower-RPT", 2, 1, 41.75, -88.15, now()));
       out_.push_back(contactFrame(3, 0x55, "Chicagoland Room", 3, 2, 41.88, -87.63, now()));
       out_.push_back(contactFrame(3, 0x66, "Sarah HT", 1, 3, 0, 0, now()));
+      // 3 hops with 2-byte hashes: length byte 0x43, not the raw value 67.
+      auto wide = contactFrame(3, 0x88, "Wide-Path Mobile", 1, 3, 41.7, -87.5, now());
+      wide[35] = 0x43;
+      const uint8_t widePath[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+      for (int i = 0; i < 6; i++) wide[36 + i] = widePath[i];
+      out_.push_back(wide);
       // Heard advert that is not in the table. PUSH_CODE_NEW_ADVERT (0x8A).
       out_.push_back(contactFrame(0x8A, 0x77, "Lakeshore Sensor", 4, 1, 41.86, -87.61, now()));
       r = {4};
@@ -218,7 +224,8 @@ void FakeRadio::write(const std::vector<uint8_t> &c) {
     case 52: {
       r = {6, 1};
       p32(r, 0x5252);
-      p32(r, 6000);
+      p32(r, (uint32_t)(pathScript ? pathEstMs : 6000));
+      if (pathScript) break;
       out_.push_back(r);
       r = {0x8D, 0};
       for (int i = 0; i < 6 && 2 + i < (int)c.size(); i++) r.push_back(c[2 + i]);

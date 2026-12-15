@@ -35,6 +35,7 @@ class Server {
   void setHandler(Handler h) { handler_ = std::move(h); }
   void onWebsocket(std::function<void(WsSend)> open, std::function<void(const std::string &)> message);
   void broadcast(const std::string &text);
+  void dropClients();  // close every socket; each client thread logs the close
   struct WsStats {
     int clients = 0;
     uint64_t connects = 0, disconnects = 0, droppedFrames = 0;

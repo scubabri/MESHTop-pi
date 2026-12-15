@@ -50,7 +50,9 @@ let lastPush = 0;
 let pollTimer = null;
 let connectTimer = null;
 let wsStarted = 0;
-let reconnectDelay = 1000;
+let reconnectStep = 0;
+let lastClose = null;
+let wsLiveSince = 0;
 let via = "ws";
 let wsNote = "starting";
 let traceClearAt = 0;
@@ -104,6 +106,37 @@ const SIG_GREEN_SNR = 5;
 const SIG_GREEN_MARGIN = 10;
 const SIG_YELLOW_SNR = 0;
 const SIG_SPARK = 48;
+function sigClass(snr) {
+  const s = Number(snr);
+  if (!Number.isFinite(s)) return "";
+  if (s < SIG_YELLOW_SNR) return "weak";
+  if (s < SIG_GREEN_SNR) return "marginal";
+  return "good";
+}
+function sigBars(snr, rssi, noise, local) {
+  if (snr == null || !Number.isFinite(Number(snr))) return "";
+  const s = Number(snr);
+  const cls = sigClass(s);
+  let n = 1;
+  if (cls === "marginal") n = 2;
+  else if (cls === "good") n = s < SIG_GREEN_SNR + 5 ? 3 : 4;
+  const tip = ["SNR " + s.toFixed(1) + " dB", rssi != null && rssi !== "" ? "RSSI " + rssi + " dBm" : "", local && noise != null && noise !== "" ? marginText(rssi, noise) : ""].filter(Boolean).join(" · ");
+  const marks = [1, 2, 3, 4].map((i) => "<i class='" + (i <= n ? "on" : "") + "'></i>").join("");
+  return "<span class='bars " + cls + "' title='" + esc(tip) + "'>" + marks + "</span>";
+}
+function pathBuf() { return Number(S && S.radio && S.radio.pathBytes) || 64; }
+function maxHopsFor(bytes) { return Math.floor(pathBuf() / (Number(bytes) || 1)); }
+function pathSizeText(bytes) { return bytes + "-byte (max " + maxHopsFor(bytes) + " hops)"; }
+function latestSig(key) {
+  const k = String(key || "").toLowerCase();
+  if (!k) return null;
+  const all = (S && S.sig) || [];
+  for (let i = all.length - 1; i >= 0; i--) {
+    const id = String(all[i].key || "").toLowerCase();
+    if (id && (id.indexOf(k.slice(0, 12)) === 0 || k.indexOf(id.slice(0, 12)) === 0)) return all[i];
+  }
+  return null;
+}
 function marginDb(rssi, noise) {
   if (rssi == null || noise == null || noise === "") return null;
   const n = Number(rssi) - Number(noise);
@@ -125,6 +158,12 @@ function rssiLine(rssi, noise, local) {
     if (extra) s += " · " + extra;
   }
   return s;
+}
+function noiseFloorText() {
+  const st = (S && S.radio && S.radio.stats) || {};
+  if (st.noiseKnown) return st.noise + " dBm · raw " + st.noiseRaw + " · bytes " + (st.noiseHex || "");
+  if (st.noiseReported && st.noiseRaw != null) return "unavailable — radio reported " + st.noiseRaw + " dBm (bytes " + (st.noiseHex || "") + "), outside -140 to -50";
+  return "unavailable — this radio did not report it";
 }
 function noiseKnownNow() {
   const st = (S && S.radio && S.radio.stats) || {};
@@ -291,10 +330,16 @@ function paintChrome() {
     const age = lastPush ? Math.max(0, Math.round((Date.now() - lastPush) / 1000)) : null;
     const why = link === "polling" ? "polling" : "reconnecting";
     pill.textContent = why + (wsNote ? " (" + wsNote + ")" : "") + (age != null ? " · " + age + "s" : "");
+    let tip = "Reconnect now";
+    if (lastClose) tip += ". Last close " + lastClose.code + (lastClose.reason ? " " + lastClose.reason : "");
+    if (lastClose && lastClose.liveSec != null) tip += ". Was live " + lastClose.liveSec + "s";
+    pill.title = tip;
   } else {
     pill.className = "pill " + (S.conn || "wait");
     pill.textContent = S.conn === "demo" ? "demo" : S.conn === "live" ? "live" : S.conn === "err" ? "offline" : "connecting";
+    pill.title = lastClose ? ("Last close " + lastClose.code + (lastClose.liveSec != null ? ". Was live " + lastClose.liveSec + "s" : "")) : "";
   }
+  pill.onclick = () => { if (link !== "live") reconnectNow(); };
   const src = S.source === "radio" ? "Radio only" : S.source === "corescope" ? "CoreScope only" : "CoreScope + radio";
   $("#src").textContent = src + (S.radio && S.radio.selfName ? " · " + S.radio.selfName : "");
   const ppm = $("#ppm");
@@ -446,8 +491,12 @@ function viewSig() {
     const olast = omsgs.length ? omsgs[omsgs.length - 1] : null;
     const opaths = olast && olast.paths ? olast.paths.length : 0;
     const favs = (r.contacts || []).reduce((n, c) => n + (c.fav ? 1 : 0), 0);
-    const delivery = omsgs.filter((m) => m.mine).map((m) => [m.status || 0, m.tries || 0, m.tryMax || 0, m.rttMs || 0, (m.attempts || []).length, ((m.attempts || []).slice(-1)[0] || {}).result || ""].join("/")).join(",");
-    return ["mesh", screen, meshTab, openConv, publicStream ? 1 : 0, contactTab, (S.myNodes || []).length, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths, delivery,
+    const detail = (r.contacts || []).find((c) => c.key === detailKey);
+    const pd = r.path || {};
+    const pathSig = [detailKey, detail ? detail.pathLen : "", ((detail && detail.route) || []).join("."), pd.waiting ? 1 : 0, pd.done ? 1 : 0, pd.failed ? 1 : 0, (pd.out || []).join("."), (pd.back || []).join("."), pd.foundAt || 0].join(":");
+    const routeSig = (r.contacts || []).map((c) => (c.pathLen == null || c.pathLen < 0 ? "f" : String(c.pathLen))).join(",");
+    const delivery = omsgs.filter((m) => m.mine).map((m) => [m.status || 0, m.tries || 0, m.tryMax || 0, m.rttMs || 0, m.heard || 0, (m.attempts || []).length, ((m.attempts || []).slice(-1)[0] || {}).result || ""].join("/")).join(",");
+    return ["mesh", screen, meshTab, openConv, publicStream ? 1 : 0, contactTab, (S.myNodes || []).length, r.state, r.selfName || "", r.selfKey || "", convs, olast ? olast.ts || 0 : 0, olast ? olast.status || 0 : 0, opaths, delivery, pathSig, routeSig,
       (r.contacts || []).length, favs, (r.discovered || []).length, r.pathHashKnown ? 1 : 0, r.pathHashBytes, r.fwCode].join("|");
   }
   if (screen === "status") {
@@ -607,11 +656,14 @@ function renderPackets() {
   const radioHeard = Number(S && S.pktFromRadio) || 0;
   const coreHeard = Number(S && S.pktFromCore) || 0;
   const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
+    const local = r.src === "radio";
+    const bars = local ? sigBars(r.snr, r.rssi, r.noise, true) : "";
     const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
-    const rssi = r.rssi == null ? "" : " · " + rssiLine(r.rssi, r.src === "radio" ? r.noise : null, r.src === "radio");
+    const rssi = r.rssi == null ? "" : " · " + rssiLine(r.rssi, local ? r.noise : null, local);
     return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
-      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
-      "<div class='small'>" + esc(r.hops || "no path") + "</div>" +
+      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + bars + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
+      "<div class='small'>" + esc(r.hops || "no path") +
+      ((r.path && r.path.length >= 2) || (r.hops && /[0-9a-f]{2}/i.test(r.hops)) ? " <button type='button' class='btn act' data-showpath='" + r.seq + "'>Show on map</button>" : "") + "</div>" +
       "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
   }).join("");
   const empty = rows ? "" : (viewRows.length
@@ -645,6 +697,7 @@ function renderPackets() {
       rawOpen = rawOpen === seq ? 0 : seq;
       renderPackets();
     });
+    wirePacketPath();
     follow();
     return;
   }
@@ -682,6 +735,16 @@ function renderPackets() {
   if (reset) reset.onclick = () => { rawSrc = "all"; rawType = "all"; rawInRadius = false; rawQuery = ""; renderPackets(); };
   wirePacketSearch();
 }
+function wirePacketPath() {
+  document.querySelectorAll("[data-showpath]").forEach((b) => b.onclick = (ev) => {
+    ev.stopPropagation();
+    const seq = Number(b.dataset.showpath);
+    const r = (rawLog || []).find((x) => Number(x.seq) === seq);
+    if (!r) return;
+    const prefs = String(r.hops || "").split(/[^0-9a-f]+/i).filter((t) => t.length === 2 || t.length === 4 || t.length === 6);
+    enterPathView({ kind: "Packet path", who: r.from || "Sender", hops: prefs, inbound: true, hashBytes: prefs[0] ? prefs[0].length / 2 : 0, backScreen: "packets" });
+  });
+}
 function wirePacketSearch() {
   const input = document.getElementById("rawq");
   const clear = document.getElementById("rawx");
@@ -718,6 +781,7 @@ function wirePacketSearch() {
     rawOpen = rawOpen === seq ? 0 : seq;
     renderPackets();
   });
+  wirePacketPath();
 }
 function syncPane() {
   const wrap = document.getElementById("mapwrap");
@@ -784,6 +848,7 @@ function ensureMap() {
   document.addEventListener("keydown", (ev) => {
     const k = ev.key || ev.code || "";
     if ((k !== "Escape" && k !== "Esc") || !map) return;
+    if (pathView) { exitPathView(false); return; }
     const open = [];
     map.eachLayer((layer) => { if (layer instanceof L.Popup) open.push(layer); });
     for (const m of nodeMarkers.values()) if (m.isPopupOpen && m.isPopupOpen()) open.push(m.getPopup());
@@ -2532,7 +2597,7 @@ function feedRow(r) {
   const side = channel ? "" : (" <span class='small'>" + esc(r.txt || "") + "</span>");
   return "<div class='feed-item'><span class='tag' style='color:" + esc(r.color) + "'>" + esc(r.label || r.group) + "</span>" +
     "<b>" + esc(title) + "</b>" + side +
-    "<div class='small'>" + esc(r.obs || "") + (r.snr != null ? " · " + Number(r.snr).toFixed(1) + " dB" : "") +
+    "<div class='small'>" + (r.src === "radio" ? sigBars(r.snr, r.rssi, r.noise, true) : "") + esc(r.obs || "") + (r.snr != null ? " · " + Number(r.snr).toFixed(1) + " dB" : "") +
     (r.rssi != null ? " · " + rssiLine(r.rssi, r.src === "radio" ? r.noise : null, r.src === "radio") : "") +
     " · " + (r.hops >= 0 ? r.hops + " hops" : "") + " · " + ago(r.ts) + "</div></div>";
 }
@@ -2664,6 +2729,20 @@ function msgClockSec(ts) {
   const p = (x) => String(x).padStart(2, "0");
   return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
 }
+function statusIcon(kind) {
+  if (kind === "sending") return "<span class='st-ico wait' title='sending'>&#9719;</span>";
+  if (kind === "sent") return "<span class='st-ico sent' title='sent'>&#10003;</span>";
+  if (kind === "delivered") return "<span class='st-ico ok' title='delivered'>&#10003;&#10003;</span>";
+  if (kind === "failed") return "<span class='st-ico bad' title='failed'>!</span>";
+  return "";
+}
+function mineKind(m, channel) {
+  const st = Number(m.status) || 0;
+  if (st === 4) return "failed";
+  if (channel) return st === 1 || st === 0 ? "sending" : "sent";
+  if (st === 3) return "delivered";
+  return "sending";
+}
 function dmRouteWord(flood) { return flood ? "flood" : "path"; }
 function dmMeta(m) {
   const clock = msgClock(m.ts || m.sentTs);
@@ -2688,16 +2767,16 @@ function dmMeta(m) {
     const used = n > 0 ? n : 1;
     return [clock, "failed after " + used + (used === 1 ? " try" : " tries")].filter(Boolean).join(" · ");
   }
-  return clock;
+  return [clock, "sending"].filter(Boolean).join(" · ");
 }
 function chanMeta(m) {
   const clock = msgClock(m.ts || m.sentTs);
   const heard = Number(m.heard) || 0;
-  if (Number(m.status) === 4) return [clock, "failed"].filter(Boolean).join(" · ");
-  if (Number(m.status) === 1) return [clock, "sending"].filter(Boolean).join(" · ");
-  const bits = [clock, "sent"];
-  if (heard > 0) bits.push("heard " + heard);
-  return bits.filter(Boolean).join(" · ");
+  const st = Number(m.status) || 0;
+  if (st === 4) return [clock, "failed"].filter(Boolean).join(" · ");
+  if (st === 1 || st === 0) return [clock, "sending…"].filter(Boolean).join(" · ");
+  if (heard > 0) return [clock, "heard " + heard + (heard === 1 ? " repeat" : " repeats")].filter(Boolean).join(" · ");
+  return [clock, "sent"].filter(Boolean).join(" · ");
 }
 function msgMeta(m) {
   const hops = Number(m.hops);
@@ -2721,10 +2800,12 @@ function bubbleHtml(m, channel) {
   const color = nameColor(who || "?");
   const av = "<button type='button' class='avatar who-open' data-who='" + esc(who) + "' style='background:" + color + "'>" + esc(initials(who)) + "</button>";
   const meta = (m.mine ? (channel ? chanMeta(m) : dmMeta(m)) : msgMeta(m)) + (m.copies > 1 ? " · " + m.copies + " paths" : "");
-  const retry = m.mine && !channel && Number(m.status) === 4 ? " <button type='button' class='btn act dmretry'>Retry</button>" : "";
+  const bars = m.snr != null ? sigBars(m.snr, m.rssi, m.noise, m.noise != null) : "";
+  const ico = m.mine ? statusIcon(mineKind(m, channel)) : "";
+  const retry = m.mine && Number(m.status) === 4 ? " <button type='button' class='btn act dmretry'>Retry</button>" : "";
   return "<div class='bubble" + (m.mine ? " mine" : "") + "' data-msg='1' data-chan='" + (channel ? "1" : "0") + "'><div class='msg-row'>" + av +
     "<div class='tx'><button type='button' class='who who-open' data-who='" + esc(who) + "' style='color:" + color + "'>" + esc(who || "—") + "</button>" +
-    "<div>" + mentionHtml(m.text) + "</div><div class='small msg-meta'>" + esc(meta) + retry + "</div></div></div></div>";
+    "<div>" + mentionHtml(m.text) + "</div><div class='small msg-meta'>" + ico + bars + esc(meta) + retry + "</div></div></div></div>";
 }
 function mergeMsgs(list) {
   const out = [];
@@ -2786,34 +2867,200 @@ function pathLines(m) {
       "<div>" + (hops || "Direct") + "</div></div>";
   }).join("");
 }
-function drawMsgPath(m) {
-  if (!map) { show("map"); }
-  const radio = (S.radio && S.radio.hasLoc) ? [Number(S.radio.lat), Number(S.radio.lon)] : (S.center || null);
-  if (!radio || !map) return;
-  const limit = 50 / 1.609344;
-  if (window.msgPathLayer) { map.removeLayer(window.msgPathLayer); window.msgPathLayer = null; }
-  const group = L.layerGroup();
-  const paths = (m.paths && m.paths.length) ? m.paths : [{ hops: [] }];
-  const nodes = [];
-  for (const c of (S.radio && S.radio.contacts) || []) {
-    if (c.hasLoc) nodes.push(c);
-  }
-  for (const p of paths) {
-    let at = radio.slice();
-    let gap = false;
-    for (const hop of p.hops || []) {
-      const pref = String(hop).toLowerCase();
-      const hits = nodes.filter((n) => String(n.key || "").toLowerCase().indexOf(pref) === 0 && miles(at, [n.lat, n.lon]) <= limit);
-      if (hits.length !== 1) { gap = true; continue; }
-      const ll = [hits[0].lat, hits[0].lon];
-      L.polyline([at, ll], { color: "#e0a04a", weight: 3, dashArray: gap ? "7 5" : null, pane: "paths", interactive: false }).addTo(group);
-      at = ll;
-      gap = false;
+let pathView = null;
+function radioPoint() {
+  const radio = (S && S.radio) || {};
+  if (radio.hasLoc && finiteLL([radio.lat, radio.lon])) return [Number(radio.lat), Number(radio.lon)];
+  if (S && S.center && finiteLL(S.center)) return [Number(S.center[0]), Number(S.center[1])];
+  return null;
+}
+function repeaterPool() {
+  const out = [];
+  const seen = {};
+  const add = (key, name, lat, lon) => {
+    if (!finiteLL([lat, lon])) return;
+    const id = String(key || "").toLowerCase();
+    if (!id || seen[id]) return;
+    seen[id] = 1;
+    out.push({ key: id, name: name || id.slice(0, 8), lat: Number(lat), lon: Number(lon) });
+  };
+  (nodes || []).forEach((n) => {
+    const kind = stationKind(n[2]);
+    if (kind === "repeater" || kind === "room") add(n[0], n[1], n[3], n[4]);
+  });
+  ((S.radio && S.radio.contacts) || []).forEach((c) => {
+    if (c.type === 2 || c.type === 3) add(c.key, c.name, c.lat, c.lon);
+  });
+  return out;
+}
+function resolveOrdered(prefixes, inbound) {
+  const pool = repeaterPool();
+  const list = (prefixes || []).map((p) => String(p || "").toLowerCase()).filter(Boolean);
+  const slots = list.map((p) => ({ pref: p, name: "", dash: true, at: null }));
+  let at = radioPoint();
+  let anchorOk = !!at;
+  const order = [];
+  for (let i = 0; i < list.length; i++) order.push(inbound ? list.length - 1 - i : i);
+  order.forEach((i) => {
+    const p = list[i];
+    if (!anchorOk || !at) return;
+    const hits = pool.filter((n) => n.key.indexOf(p) === 0 && miles(at, [n.lat, n.lon]) <= HOP_MI);
+    if (hits.length === 1) {
+      slots[i] = { pref: p, name: hits[0].name, dash: false, at: [hits[0].lat, hits[0].lon], key: hits[0].key };
+      at = slots[i].at.slice();
+    } else {
+      slots[i] = { pref: p, name: "", dash: true, at: null, ambiguous: hits.length > 1 };
+      anchorOk = false;
     }
+  });
+  return slots;
+}
+function fillGapPoints(items) {
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].at) continue;
+    let prev = i - 1, next = i + 1;
+    while (prev >= 0 && !items[prev].at) prev--;
+    while (next < items.length && !items[next].at) next++;
+    if (prev < 0 || next >= items.length) continue;
+    const t = (i - prev) / (next - prev);
+    const a = items[prev].at, b = items[next].at;
+    items[i].at = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    items[i].gap = true;
   }
-  group.addTo(map);
-  window.msgPathLayer = group;
+}
+function bearingDeg(a, b) {
+  const r = Math.PI / 180;
+  const y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r);
+  const x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r);
+  return Math.atan2(y, x) / r;
+}
+function clearPathLayer() {
+  if (window.pathFocus && map) { map.removeLayer(window.pathFocus); window.pathFocus = null; }
+}
+function exitPathView(goBack) {
+  const pv = pathView;
+  pathView = null;
+  clearPathLayer();
+  document.body.classList.remove("path-view");
+  const banner = document.getElementById("pathbanner");
+  if (banner) banner.remove();
+  if (pv && pv.saved) {
+    setLiveMenu(pv.saved.liveMenu);
+    livePanelOpen = pv.saved.livePanel;
+    try { localStorage.setItem("meshtop-live-panel", livePanelOpen ? "1" : "0"); } catch (e) {}
+    if (map && pv.saved.center) map.setView(pv.saved.center, pv.saved.zoom, { animate: false });
+    if (screen === "map") refreshMapLive();
+  }
+  if (goBack && pv) {
+    if (pv.backScreen) show(pv.backScreen);
+    if (pv.reopen) pv.reopen();
+  }
+}
+function enterPathView(spec) {
+  spec = spec || {};
+  closeMsgAct();
+  if (typeof senderSheet !== "undefined" && senderSheet) { senderSheet = null; paintSender(); }
+  pathDialog = false;
+  const hops = spec.hops || [];
+  const inbound = spec.inbound !== false;
+  const resolved = resolveOrdered(hops, inbound);
+  const you = radioPoint();
+  const who = spec.who || "Sender";
+  const sender = contactByName(who);
+  const senderAt = sender && sender.hasLoc ? [Number(sender.lat), Number(sender.lon)] : (spec.senderAt || null);
+  const items = [];
+  if (inbound) {
+    items.push({ kind: "end", label: who, at: senderAt, dash: !senderAt });
+    resolved.forEach((h, i) => items.push({ kind: "hop", n: i + 1, label: h.dash ? "??" : (h.name || h.pref), at: h.at, dash: h.dash, pref: h.pref }));
+    items.push({ kind: "you", label: "You", at: you, dash: !you });
+  } else {
+    items.push({ kind: "you", label: "You", at: you, dash: !you });
+    resolved.forEach((h, i) => items.push({ kind: "hop", n: i + 1, label: h.dash ? "??" : (h.name || h.pref), at: h.at, dash: h.dash, pref: h.pref }));
+    items.push({ kind: "end", label: who, at: senderAt, dash: !senderAt });
+  }
+  fillGapPoints(items);
+  const bytes = spec.hashBytes || (hops[0] ? Math.round(String(hops[0]).length / 2) : 0);
+  const chain = items.map((it) => it.kind === "hop" ? (it.n + " " + it.label) : it.label).join(" → ");
+  const bannerText = (spec.kind || "Message path") + ": " + chain + " · " + resolved.length + " hop" + (resolved.length === 1 ? "" : "s") + (bytes ? " · " + bytes + "-byte" : "");
+  if (!pathView) {
+    const c = map && map.getCenter();
+    pathView = {
+      saved: {
+        liveMenu: liveMenuOpen,
+        livePanel: livePanelOpen,
+        center: c ? [c.lat, c.lng] : null,
+        zoom: map ? map.getZoom() : null
+      }
+    };
+  }
+  pathView.backScreen = spec.backScreen || screen;
+  pathView.reopen = spec.reopen || null;
+  pathView.banner = bannerText;
+  setLiveMenu(false);
+  if (narrowMap()) livePanelOpen = false;
   show("map");
+  document.body.classList.add("path-view");
+  const wrap = document.getElementById("mapwrap") || document.body;
+  let banner = document.getElementById("pathbanner");
+  if (!banner) { banner = document.createElement("div"); banner.id = "pathbanner"; banner.className = "path-banner"; wrap.appendChild(banner); }
+  banner.innerHTML = "<div class='path-banner-text' id='pathbannertext'></div>" +
+    "<button type='button' class='btn' id='pathback'>Back to message</button><button type='button' class='btn' id='pathexit'>Exit path view</button>";
+  document.getElementById("pathbannertext").textContent = bannerText;
+  document.getElementById("pathback").onclick = () => exitPathView(true);
+  document.getElementById("pathexit").onclick = () => exitPathView(false);
+  if (map) {
+    if (!map.getPane("pathfocus")) {
+      const pane = map.createPane("pathfocus");
+      pane.style.zIndex = "670";
+      pane.style.pointerEvents = "none";
+    }
+    clearPathLayer();
+    const group = L.layerGroup();
+    for (let i = 0; i < items.length - 1; i++) {
+      const a = items[i], b = items[i + 1];
+      if (!a.at || !b.at) continue;
+      const dashed = a.dash || b.dash || a.gap || b.gap;
+      L.polyline([a.at, b.at], { color: "#ffb020", weight: 7, opacity: 1, dashArray: dashed ? "12 8" : null, pane: "pathfocus", interactive: false, className: "path-focus-line" }).addTo(group);
+      const mid = [a.at[0] + (b.at[0] - a.at[0]) * 0.62, a.at[1] + (b.at[1] - a.at[1]) * 0.62];
+      const deg = bearingDeg(a.at, b.at);
+      L.marker(mid, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-arrow-wrap", html: "<div class='path-arrow' style='transform:rotate(" + deg.toFixed(0) + "deg)'>▲</div>", iconSize: [16, 16], iconAnchor: [8, 8] }) }).addTo(group);
+    }
+    items.forEach((it) => {
+      if (!it.at) return;
+      if (it.kind === "hop") {
+        const cls = it.dash || it.gap ? "hop-badge gap" : "hop-badge";
+        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "hop-badge-wrap", html: "<div class='" + cls + "'>" + it.n + " " + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 22] }) }).addTo(group);
+      } else {
+        const cls = it.kind === "you" ? "path-end you" : "path-end";
+        L.marker(it.at, { pane: "pathfocus", interactive: false, icon: L.divIcon({ className: "path-end-wrap", html: "<div class='" + cls + "'>" + esc(it.label) + "</div>", iconSize: [8, 8], iconAnchor: [4, 22] }) }).addTo(group);
+      }
+    });
+    group.addTo(map);
+    window.pathFocus = group;
+    const pts = items.filter((it) => it.at).map((it) => it.at);
+    if (pts.length >= 2) {
+      const phone = narrowMap();
+      map.fitBounds(L.latLngBounds(pts), {
+        paddingTopLeft: phone ? [28, 96] : [380, 96],
+        paddingBottomRight: phone ? [28, 36] : [48, 36],
+        maxZoom: 12,
+        animate: false
+      });
+    } else if (pts.length === 1) map.setView(pts[0], 11, { animate: false });
+    refreshMapLive();
+  }
+}
+function drawMsgPath(m) {
+  const p = (m && m.paths && m.paths[0]) || {};
+  enterPathView({
+    kind: "Message path",
+    who: (m && m.who) || "Sender",
+    hops: p.hops || [],
+    inbound: true,
+    hashBytes: p.hashBytes || 0,
+    backScreen: screen,
+    reopen: null
+  });
 }
 function closeMsgAct() {
   msgAct = null;
@@ -2848,7 +3095,7 @@ function openMsgAct(m, channel) {
     "<button type='button' class='set-row'>Sent <span>" + esc(m.sentTs ? msgWhen(m.sentTs) : "—") + "</span></button>" +
     "<button type='button' class='set-row'>Received <span>" + esc(msgWhen(m.ts) || "—") + "</span></button>" +
     "<button type='button' class='set-row'>Path hash size <span>" + (bytes ? bytes + "-byte" : "—") + "</span></button>" +
-    "<button type='button' class='set-row'>SNR <span>" + (m.snr != null ? Number(m.snr).toFixed(1) + " dB" : "—") + "</span></button>" +
+    "<button type='button' class='set-row'>SNR <span>" + (m.snr != null ? sigBars(m.snr, m.rssi, m.noise, m.noise != null) + Number(m.snr).toFixed(1) + " dB" : "—") + "</span></button>" +
     "<button type='button' class='set-row'>RSSI <span>" + (function () {
       const paths = (m.paths || []);
       let rssi = m.rssi, noise = m.noise;
@@ -2896,7 +3143,11 @@ function openMsgAct(m, channel) {
     slot.innerHTML = "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + (h.dash ? " · dashed" : "") + "</span></li>").join("") + "</ol>" +
       "<button type='button' class='btn act' id='msgdraw'>Show on map</button>";
     const draw = document.getElementById("msgdraw");
-    if (draw) draw.onclick = () => drawMsgPath(m);
+    if (draw) draw.onclick = () => enterPathView({
+      kind: "Message path", who: m.who || "Sender", hops: (m.paths && m.paths[0] && m.paths[0].hops) || [],
+      inbound: true, hashBytes: (m.paths && m.paths[0] && m.paths[0].hashBytes) || 0, backScreen: screen,
+      reopen: () => openMsgAct(m, channel)
+    });
   };
   box.querySelector("[data-act=block]").onclick = () => {
     if (!m.who) return;
@@ -2959,15 +3210,13 @@ function renderChatter() {
     let div = "";
     if (!divided && !m.mine && Number(m.ts) > cut) { divided = true; div = "<div class='new-msgs'>New Messages</div>"; }
     const copies = m.copies > 1 ? " · " + m.copies + " paths" : "";
-    return div + "<div class='bubble' data-msg='1'><div class='tx'><b>" + esc(m.who) + "</b><div>" + esc(m.text) + "</div>" +
-      "<div class='small msg-meta'>" + esc(msgMeta(m) + copies) + "</div></div></div>";
+    return div + (m.mine ? bubbleHtml(m, true) : "<div class='bubble' data-msg='1'><div class='tx'><b>" + esc(m.who) + "</b><div>" + esc(m.text) + "</div>" +
+      "<div class='small msg-meta'>" + esc(msgMeta(m) + copies) + "</div></div></div>");
   }).join("") ||
     "<div class='pad muted'>" + (hist.length && !shown.length ? "Nothing in this view. Try All messages." : "Open a channel to load its recent messages.") + "</div>";
   const radioCh = ((S.radio && S.radio.channels) || []).find((c) => (c.name || "").replace(/^#/, "").toLowerCase() === key);
   const radioConv = radioCh && ((S.radio.convs) || []).find((c) => c.channel && c.id === "c:" + radioCh.idx);
-  const statusName = ["", "sending", "sent", "delivered", "failed"];
-  const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => "<div class='small'>" + esc(m.text) + " · " +
-    esc(statusName[m.status] || "") + "</div>").join("");
+  const mine = ((radioConv && radioConv.msgs) || []).filter((m) => m.mine).slice(-6).map((m) => bubbleHtml(m, true)).join("");
   const composer = "<div class='chat-foot'>" + (radioCh
     ? "<form class='composer' id='chatsay'><input name='text' placeholder='Send on " + esc(radioCh.name) + "' autocomplete='off'><button>Send</button></form>" +
       (mine ? "<div class='pad chat-note'>" + mine + "</div>" : "")
@@ -3170,6 +3419,11 @@ function retainOk(name, ts) {
   const now = (S && S.now) ? Number(S.now) : Date.now();
   return !ts || now - Number(ts) <= (RETAIN_MS[c] || RETAIN_MS["12h"]);
 }
+function heardLabel(c) {
+  if (c && Number(c.heard) > 0) return piAgo(c.heard);
+  if (c && Number(c.advert) > 0) return "advert " + piAgo(c.advert) + " (sender clock)";
+  return "never heard";
+}
 function piAgo(ts) {
   if (!ts) return "never";
   const now = (S && S.now) ? Number(S.now) : Date.now();
@@ -3267,7 +3521,7 @@ function meshChats(r) {
   const convs = timeSort(r.convs || [], (c) => c.last, "mesh-convs").filter((c) => !!c.channel === wantCh);
   if (!convs.some((c) => c.id === openConv)) openConv = convs[0] ? convs[0].id : "";
   const side = convs.map((c) => "<div class='conv" + (c.id === openConv ? " on" : "") + "' data-id='" + esc(c.id) + "'><b>" + esc(c.title) +
-    "</b>" + (c.channel ? " <span class='small'>channel</span>" : " <span class='small'>direct</span>") +
+    "</b> <span class='small route-lab'>" + esc(c.channel ? "channel" : routeLabel(contactForConv(c))) + "</span>" +
     (c.unread ? " <span class='tag'>" + c.unread + "</span>" : "") + "</div>").join("") || "<div class='pad muted'>No conversations yet.</div>";
   const conv = (r.convs || []).find((c) => c.id === openConv);
   let raw = mergeMsgs(timeSort((conv && conv.msgs) || [], (m) => m.ts, "mesh-msgs"));
@@ -3317,7 +3571,8 @@ function meshChats(r) {
       "<div class='retain-row'><span class='pill'>" + esc(retainLabel(openTitle)) + "</span></div>"
     : "<div class='chan-head'><button type='button' class='btn chat-back' id='chatback'>‹" + (unreadOthers ? "<span class='tag'>" + unreadOthers + "</span>" : "") + "</button>" +
       "<button type='button' class='avatar who-open' data-who='" + esc(openTitle) + "' style='background:" + nameColor(openTitle || "?") + "'>" + esc(initials(openTitle)) + "</button>" +
-      "<div class='chan-titles'><b class='who-open' data-who='" + esc(openTitle) + "'>" + esc(openTitle || "Chat") + "</b></div>" +
+      "<div class='chan-titles'><b class='who-open' data-who='" + esc(openTitle) + "'>" + esc(openTitle || "Chat") + "</b>" +
+      "<div class='small route-lab' id='chatroute'>" + esc(routeLabel(contactForConv(conv))) + "</div></div>" +
       "<button type='button' class='btn icon' id='chatinfo' title='Contact details'>i</button></div>";
   return "<div class='split" + (chatFocus ? " chat-open" : "") + "'><div class='side' id='meshside'>" + sideTools + side +
     "</div><div class='thread'>" + head + "<div class='msgs' id='msgs'>" + (msgs || "<div class='muted'>Pick a chat.</div>") +
@@ -3349,20 +3604,24 @@ function contactDetailHtml(r, c) {
     "<form class='row' id='cli'><input name='cmd' placeholder='ver, clock, …'><button>Send</button></form></div>" : "";
   return "<div class='pad detail'><button type='button' class='btn' id='detailback'>Back</button>" +
     "<div class='chan-hero'><span class='chan-ico lg' style='background:" + nameColor(c.name || "?") + "'>" + esc(initials(c.name)) + "</span>" +
-    "<h2>" + esc(c.name || "Contact") + "</h2><p class='small'>" + esc(types[c.type] || "contact") + " · " + esc(piAgo(c.last)) + "</p></div>" +
+    "<h2>" + esc(c.name || "Contact") + "</h2><p class='small'>" + esc(types[c.type] || "contact") + " · " + esc(heardLabel(c)) + "</p></div>" +
     "<div class='card'><div class='small'>Public key</div><div class='share-text' id='detailkey'>" + esc(c.key) + "</div><button type='button' class='btn' id='copykey'>Copy</button></div>" +
     "<div class='card'><div class='small'>Share link</div><div class='share-text'>" + esc(link) + "</div>" +
     "<button type='button' class='btn' data-act='qr' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>QR</button></div>" +
     "<div class='card'><div class='small'>Location</div><p>" + (c.hasLoc ? esc(Number(c.lat).toFixed(5) + ", " + Number(c.lon).toFixed(5)) : "No position") +
     (dist ? " · " + dist + " from this radio" : "") + "</p>" +
     (c.hasLoc ? "<button type='button' class='btn' id='showmap'>Show on map</button>" : "") +
-    (snr != null || rssi != null ? "<p class='small'>" + (snr != null ? Number(snr).toFixed(1) + " dB" : "") + (rssi != null ? " · " + rssiLine(rssi, noise, noise != null) : "") + "</p>" : "") +
+    (snr != null || rssi != null ? "<p class='small'>" + (snr != null ? sigBars(snr, rssi, noise, noise != null) + Number(snr).toFixed(1) + " dB" : "") + (rssi != null ? " · " + rssiLine(rssi, noise, noise != null) : "") + "</p>" : "") +
     "<div class='sig-head'><span class='small'>" + (sigFor(c.key).some((s) => String(s.key || "").length) && sigFor(c.key) !== (S.sig || []) ? "This contact, as this radio heard it" : "Recent RSSI this radio heard") + "</span>" +
     sparkSvg(sigFor(c.key), noise != null ? noise : noiseNow()) + "</div></div>" +
-    "<div class='card'><h2>Out path</h2><p class='small'>" + (c.routeHash ? c.routeHash + "-byte hashes" : "Path hash size follows the radio") + "</p>" +
-    (c.pathLen < 0 ? "<p>Flood</p>" : "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + "</span></li>").join("") + "</ol>") +
-    "<div class='row'><button class='btn' id='resetpath'>Reset path</button><button class='btn' id='setpath'>Set path</button>" +
-    "<button class='btn' id='discoverpath'>Discover path</button>" + (rep ? "<button class='btn' id='trace2'>Trace</button>" : "") + "</div></div>" +
+    (function () {
+      const id = "d:" + String(c.key || "").slice(0, 12);
+      const conv = (r.convs || []).find((x) => x.id === id);
+      const msgs = ((conv && conv.msgs) || []).slice(-4);
+      if (!msgs.length) return "";
+      return "<div class='card'><h2>Messages</h2>" + msgs.map((m) => bubbleHtml(m, false)).join("") + "</div>";
+    })() +
+    outPathCard(c, rep) +
     "<div class='row'>" +
     "<button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='fav' data-k='" + esc(c.key) + "' data-on='" + (c.fav ? "0" : "1") + "'>" + (c.fav ? "Unfavourite" : "Favourite") + "</button>" +
@@ -3371,6 +3630,79 @@ function contactDetailHtml(r, c) {
     "<button class='btn' data-act='share' data-k='" + esc(c.key) + "'>Share nearby</button>" +
     "<button class='btn' data-act='drop' data-k='" + esc(c.key) + "'>Remove</button></div>" + tools +
     (pathDialog ? pathDialogHtml(c) : "") + "</div>";
+}
+function contactForConv(conv) {
+  if (!conv || conv.channel) return null;
+  const pref = String(conv.id || "").replace(/^d:/i, "").toLowerCase();
+  if (pref.length < 4) return null;
+  return ((S.radio && S.radio.contacts) || []).find((c) => String(c.key || "").toLowerCase().indexOf(pref) === 0) || null;
+}
+function contactByName(name) {
+  const n = String(name || "").trim().toLowerCase();
+  if (!n) return null;
+  return ((S.radio && S.radio.contacts) || []).find((c) => String(c.name || "").trim().toLowerCase() === n) || null;
+}
+// out_path_len is already decoded: -1 flood (0xFF), 0 direct, N hops (low 6 bits only).
+// An empty hop list is not a hop count. Missing pathLen stays flood, never direct.
+function routeLabel(c) {
+  if (!c || c.pathLen == null || Number(c.pathLen) < 0) return "flood";
+  const n = Number(c.pathLen);
+  if (!n) return "direct";
+  let s = n + (n === 1 ? " hop" : " hops");
+  const first = (c.route || [])[0];
+  if (first) {
+    const w = resolveHopWalk([first]);
+    if (w[0] && !w[0].dash && w[0].label && w[0].label !== w[0].pref) s += " · " + w[0].label;
+  }
+  return s;
+}
+function hopList(hops) {
+  const walked = resolveHopWalk(hops || []);
+  if (!walked.length) return "<p class='small'>No hops</p>";
+  return "<ol class='trace-ol'>" + walked.map((h) => {
+    const label = h.dash ? ("?? " + (h.pref || "")) : (h.label || h.pref);
+    return "<li>" + esc(label) + " <span class='small'>" + esc(h.pref) + "</span></li>";
+  }).join("") + "</ol>";
+}
+function drawHopPath(hops) {
+  if (!map) show("map");
+  const radio = (S.radio && S.radio.hasLoc) ? [Number(S.radio.lat), Number(S.radio.lon)] : (S.center || null);
+  if (!radio || !map) return;
+  if (window.msgPathLayer) { map.removeLayer(window.msgPathLayer); window.msgPathLayer = null; }
+  const group = L.layerGroup();
+  let at = radio.slice();
+  const walked = resolveHopWalk(hops || []);
+  walked.forEach((h) => {
+    if (!h.at) return;
+    L.polyline([at, h.at], { color: "#e0a04a", weight: 3, dashArray: h.dash ? "7 5" : null, pane: "paths", interactive: false }).addTo(group);
+    at = h.at.slice();
+  });
+  group.addTo(map);
+  window.msgPathLayer = group;
+  show("map");
+}
+function outPathCard(c, rep) {
+  const pd = (S.radio && S.radio.path) || {};
+  const mine = String(pd.key || "").toLowerCase().slice(0, 12) === String(c.key || "").toLowerCase().slice(0, 12);
+  const waiting = !!(mine && pd.waiting);
+  let body = "";
+  if (waiting) body = "<p id='pathstate'><span class='spin'></span> Discovering route…</p>";
+  else if (mine && pd.done && (pd.failed || !(pd.out || []).length)) body = "<p id='pathstate'>No route found, still using flood</p>";
+  else if (mine && pd.done && (pd.out || []).length) {
+    body = "<p id='pathstate'>" + pd.out.length + " hop" + (pd.out.length === 1 ? "" : "s") +
+      (pd.foundAt ? " · found " + piAgo(pd.foundAt) : "") + "</p>" +
+      "<div class='small'>Out</div>" + hopList(pd.out) +
+      ((pd.back || []).length ? "<div class='small'>Return</div>" + hopList(pd.back) : "") +
+      "<button type='button' class='btn' id='pathmap'>Show on map</button>";
+  } else if (c.pathLen == null || Number(c.pathLen) < 0) body = "<p id='pathstate' class='route-lab'>flood</p>";
+  else if (Number(c.pathLen) === 0) body = "<p id='pathstate' class='route-lab'>direct</p>";
+  else body = "<p id='pathstate' class='route-lab'>" + esc(routeLabel(c)) + "</p>" + hopList(c.route || []);
+  const label = waiting ? "Discovering…" : (mine && pd.done && pd.failed ? "Try again" : "Discover path");
+  return "<div class='card' id='outpath'><h2>Out path</h2><p class='small'>" + (c.routeHash ? c.routeHash + "-byte hashes" : "Path hash size follows the radio") + "</p>" +
+    body +
+    "<div class='row'><button class='btn' id='resetpath'>Reset path</button><button class='btn' id='setpath'>Set path</button>" +
+    "<button class='btn' id='discoverpath'" + (waiting ? " disabled" : "") + ">" + label + "</button>" +
+    (rep ? "<button class='btn' id='trace2'>Trace</button>" : "") + "</div></div>";
 }
 function pathDialogHtml(c) {
   const reps = ((S.radio && S.radio.contacts) || []).filter((x) => (x.type === 2 || x.type === 3) && x.key !== c.key);
@@ -3387,14 +3719,19 @@ function paintSender() {
   const m = senderSheet.msg || {};
   const hops = (m.paths && m.paths[0] && m.paths[0].hops) || [];
   const walked = resolveHopWalk(hops);
+  const ct = contactByName(senderSheet.who);
   box.innerHTML = "<div class='msg-sheet-card'><div class='msg-act-bar'><b>Sender</b><button type='button' id='senderx'>×</button></div>" +
-    "<h2>" + esc(senderSheet.who || "Unknown") + "</h2><p class='small'>Not in contacts" +
-    (hops[0] ? " · " + esc(hops[0]) : "") + " · " + esc(piAgo(m.ts)) + "</p>" +
-    "<p class='small'>" + (m.snr != null ? Number(m.snr).toFixed(1) + " dB · " : "") + (Number(m.hops) > 0 ? m.hops + " hops" : "") + "</p>" +
+    "<h2>" + esc(senderSheet.who || "Unknown") + "</h2><p class='small route-lab' id='senderroute'>" + esc(routeLabel(ct)) + "</p>" +
+    (ct ? "" : "<p class='small'>Not in contacts" + (hops[0] ? " · " + esc(hops[0]) : "") + " · " + esc(piAgo(m.ts)) + "</p>") +
+    "<p class='small'>" + (m.mine ? statusIcon(mineKind(m, false)) + esc(dmMeta(m)) + " · " : "") + (m.snr != null ? sigBars(m.snr, m.rssi, m.noise, m.noise != null) + Number(m.snr).toFixed(1) + " dB · " : "") + (Number(m.hops) > 0 ? m.hops + " hops" : "") + "</p>" +
     "<ol class='trace-ol'>" + walked.map((h) => "<li>" + esc(h.label) + " <span class='small'>" + esc(h.pref) + "</span></li>").join("") + "</ol>" +
     "<div class='row'><button type='button' class='btn' id='senderdraw'>Show on map</button><button type='button' class='btn' id='senderadd'>Add contact</button></div></div>";
   box.querySelector("#senderx").onclick = () => { senderSheet = null; paintSender(); };
-  box.querySelector("#senderdraw").onclick = () => { drawMsgPath(m); senderSheet = null; paintSender(); };
+  box.querySelector("#senderdraw").onclick = () => {
+    const who = senderSheet.who;
+    senderSheet = null; paintSender();
+    enterPathView({ kind: "Message path", who: who || "Sender", hops: hops, inbound: true, backScreen: screen });
+  };
   box.querySelector("#senderadd").onclick = () => { senderSheet = null; paintSender(); addOpen = true; show("contacts"); };
 }
 function meshContacts(r) {
@@ -3406,11 +3743,12 @@ function meshContacts(r) {
   const now = (S && S.now) ? Number(S.now) : Date.now();
   const day = 86400000;
   const heardOk = (c) => {
-    const age = c.last ? now - Number(c.last) : Infinity;
+    const heard = Number(c.heard) || 0;
+    const age = heard ? now - heard : Infinity;
     if (meshCHeard === "1d") return age <= day;
     if (meshCHeard === "7d") return age <= 7 * day;
     if (meshCHeard === "30d") return age <= 30 * day;
-    if (meshCHeard === "older") return !c.last || age > 30 * day;
+    if (meshCHeard === "older") return !heard || age > 30 * day;
     return true;
   };
   const q = meshCQuery.trim().toLowerCase();
@@ -3422,15 +3760,16 @@ function meshContacts(r) {
     if (contactTab === "watch") return watched(c.key);
     return true;
   };
-  const rows = timeSort(r.contacts || [], (c) => c.last, "mesh-contacts").filter((c) => heardOk(c) && queryOk(c) && tabOk(c)).map((c) => {
+  const rows = timeSort(r.contacts || [], (c) => Number(c.heard) || 0, "mesh-contacts").filter((c) => heardOk(c) && queryOk(c) && tabOk(c)).map((c) => {
     const open = rowMenuKey === c.key;
     const rep = c.type === 2 || c.type === 3;
     return "<div class='contact' data-key='" + esc(c.key) + "'><div class='row'>" +
       (manageOpen ? "<label class='row'><input type='checkbox' class='csel' data-k='" + esc(c.key) + "'></label>" : "") +
       "<button class='btn primary' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button><b>" + esc(c.name) +
       "</b> <span class='small'>" + ["", "companion", "repeater", "room", "sensor"][c.type] + (c.fav ? " · favourite" : "") +
-      (watched(c.key) ? " · watched" : "") + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") +
-      (c.last ? " · " + ago(c.last) : " · never heard") + "</span>" +
+      (watched(c.key) ? " · watched" : "") + " · <span class='route-lab'>" + esc(routeLabel(c)) + "</span>" +
+      (function () { const s = latestSig(c.key); return s && s.snr != null ? " · " + sigBars(s.snr, s.rssi, s.noise, true) + Number(s.snr).toFixed(1) + " dB" : ""; })() +
+      " · " + heardLabel(c) + "</span>" +
       "<button type='button' class='btn' data-act='more' data-k='" + esc(c.key) + "'>More</button></div>" +
       "<div class='row row-menu'" + (open ? "" : " hidden") + ">" +
       "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
@@ -3477,7 +3816,7 @@ function meshRepeaters(r) {
   const prefix = (pickedRepeater || "").slice(0, 12);
   const remote = (r.remote && r.remote[prefix]) || {};
   const opts = reps.map((c) => "<option value='" + esc(c.key) + "'" + (c.key === pickedRepeater ? " selected" : "") + ">" + esc(c.name) + "</option>").join("");
-  const neigh = timeSort(remote.neigh || [], (n) => -(Number(n.ago) || 0), "neighbours").map((n) => "<div class='feed-item'>" + esc(n.name || n.prefix) + " <span class='small'>" +
+  const neigh = timeSort(remote.neigh || [], (n) => -(Number(n.ago) || 0), "neighbours").map((n) => "<div class='feed-item'>" + sigBars(n.snr, null, null, false) + esc(n.name || n.prefix) + " <span class='small'>" +
     Number(n.snr).toFixed(1) + " dB · " + n.ago + "s ago</span></div>").join("");
   const cliLines = (remote.cli || []).map((l, i) => ({ l, i }));
   const cli = timeSort(cliLines, (x) => x.i, "repeater-log").map((x) => esc(x.l)).join("\n");
@@ -3486,7 +3825,8 @@ function meshRepeaters(r) {
     "<div class='card'><div class='row'><input id='rpw' type='password' placeholder='Repeater password'><button class='btn' id='login'>Log in</button>" +
     "<button class='btn' id='rstat'>Status</button><button class='btn' id='rneigh'>Neighbours</button></div>" +
     "<p class='small'>" + (remote.loggedIn ? (remote.admin ? "Logged in as admin" : "Logged in as guest") : "Not logged in") +
-    (remote.hasStats ? " · " + (remote.battMv / 1000).toFixed(2) + " V · up " + Math.round((remote.uptime || 0) / 3600) + " h · noise " + remote.noise + " dBm" : "") + "</p>" +
+    (remote.hasStats ? " · " + (remote.battMv / 1000).toFixed(2) + " V · up " + Math.round((remote.uptime || 0) / 3600) + " h · noise " + (remote.noise <= -50 && remote.noise >= -140 ? remote.noise + " dBm" : "unavailable") : "") +
+    (remote.lastSnr != null ? " · " + sigBars(remote.lastSnr, remote.lastRssi, null, false) + Number(remote.lastSnr).toFixed(1) + " dB" : "") + "</p>" +
     (remote.note ? "" : "") + "</div>" +
     "<div class='card'><h2>Neighbours</h2><div class='row'>" + sortButton("neighbours") + "</div>" + (neigh || "<div class='muted'>Ask for neighbours after a login.</div>") + "</div>" +
     "<form class='card' id='cli'><div class='row'><input name='cmd' placeholder='ver, clock, …'><button>Send</button>" + sortButton("repeater-log") + "</div><pre class='mono'>" + cli + "</pre></form>" +
@@ -3612,7 +3952,7 @@ function radioDesk(r) {
     "<button class='btn' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
     "<div class='muted'>No channels on the radio yet.</div>";
   const people = timeSort(r.contacts || [], (c) => c.last, "radio-contacts").map((c) => "<div class='contact'><b>" + esc(c.name) + "</b> <span class='small'>" +
-    ["", "companion", "repeater", "room", "sensor"][c.type] + (c.pathLen < 0 ? " · flood" : " · " + c.pathLen + " hop path") + "</span>" +
+    ["", "companion", "repeater", "room", "sensor"][c.type] + " · <span class='route-lab'>" + esc(routeLabel(c)) + "</span></span>" +
     "<div class='row' style='margin-top:6px'>" +
     "<button class='btn' data-act='dm' data-k='" + esc(c.key) + "'>Chat</button>" +
     "<button class='btn' data-act='rename' data-k='" + esc(c.key) + "' data-name='" + esc(c.name || "") + "'>Rename</button>" +
@@ -3628,8 +3968,8 @@ function radioDesk(r) {
     "<div class='small'>" + esc(r.model || "") + " " + esc(r.fw || "") + (r.fwCode ? " · firmware code " + r.fwCode : "") + "</div>" +
     "<div class='small'>" + (r.battMv > 0 ? (r.battMv / 1000).toFixed(2) + " V" + (pct != null ? " · ~" + pct + "%" : "") : "Battery not reported yet") + "</div>" +
     "<div class='small mono'>" + esc(r.selfKey || "") + "</div>" +
-    "<div class='small'>Noise " + (st.noiseKnown ? st.noise + " dBm" : "unavailable") + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
-    " · SNR " + (st.lastSnr != null ? st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
+    "<div class='small'>Noise " + esc(noiseFloorText()) + " · RSSI " + (st.lastRssi != null ? st.lastRssi : "—") +
+    " · SNR " + (st.lastSnr != null ? sigBars(st.lastSnr, st.lastRssi, st.noise, !!st.noiseKnown) + st.lastSnr : "—") + " · up " + (st.uptime ? Math.round(st.uptime / 3600) + " h" : "—") +
     "<br>Heard " + (st.recv != null ? st.recv : "—") + " · sent " + (st.sent != null ? st.sent : "—") + "</div>" +
     "<div class='row'><button class='btn' id='rdstats'>Refresh stats</button><button class='btn' id='rdclock'>Set clock from the Pi</button>" +
     "<button class='btn' id='rdreboot'>Reboot radio</button></div>" +
@@ -4006,7 +4346,13 @@ function wireMesh(r) {
   const setp = document.getElementById("setpath");
   if (setp) setp.onclick = () => { pathDialog = true; renderMesh(); };
   const disc = document.getElementById("discoverpath");
-  if (disc) disc.onclick = () => { send({ op: "path", key: detailKey }); toast("Finding a route", ""); };
+  if (disc) disc.onclick = () => { if (disc.disabled) return; send({ op: "path", key: detailKey }); };
+  const pathmap = document.getElementById("pathmap");
+  if (pathmap) pathmap.onclick = () => {
+    const pd = (S.radio && S.radio.path) || {};
+    const c = ((S.radio && S.radio.contacts) || []).find((x) => x.key === detailKey);
+    enterPathView({ kind: "Out path", who: (c && c.name) || "Contact", hops: pd.out || [], inbound: false, hashBytes: c && c.routeHash, senderAt: c && c.hasLoc ? [Number(c.lat), Number(c.lon)] : null, backScreen: "contacts" });
+  };
   const tr2 = document.getElementById("trace2");
   if (tr2) tr2.onclick = () => { pickedRepeater = detailKey; send({ op: "trace", key: detailKey }); toast("Tracing", ""); };
   const pathx = document.getElementById("pathx");
@@ -4092,7 +4438,7 @@ function renderStatus() {
     ["Map packs", (S.maps || []).join(", ") || "none (online tiles)"],
     ["Version", S.v],
     ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
-    ["Noise floor", (r.stats && r.stats.noiseKnown) ? (r.stats.noise + " dBm") : "unavailable — this radio did not report it"]
+    ["Noise floor", noiseFloorText()]
   ];
   const w = S.weather || {};
   const wxRows = w.ok ? [["Temperature", w.temp], ["Humidity", w.rh], ["Barometer", w.baro], ["Wind", w.wind], ["Rain today", w.rain], ["Beacon", w.line], ["Status", (w.stale ? "stale — " : "") + (w.status || "")]] :
@@ -4412,7 +4758,7 @@ function renderSettings() {
     ["Radio", (r.selfName || "—") + " · " + radioLinkView(r).text],
     ["Version", S.v],
     ["WebSocket", wsNote + (S.wsClients != null ? " · server sockets " + S.wsClients : "")],
-    ["Noise floor", (r.stats && r.stats.noiseKnown) ? (r.stats.noise + " dBm") : "unavailable — this radio did not report it"]
+    ["Noise floor", noiseFloorText()]
   ];
   $("#view").innerHTML = "<div class='pad grid' id='settings-root'><h2>Settings</h2>" +
     "<div class='need-banner' id='needbanner' hidden></div>" +
@@ -4913,22 +5259,27 @@ function traceResultHtml(t) {
   const out = route.slice(0, turn + 1);
   const resolved = resolveHopWalk(out);
   const snrs = t.snrs || [];
-  const failedAt = t.failed ? Math.min(out.length, Number(t.heardHops) || 0) : -1;
-  const rows = resolved.map((h, i) => {
-    const inn = snrs[i];
-    const outS = snrs[i + 1] != null ? snrs[i + 1] : (i === resolved.length - 1 ? t.finalSnr : null);
-    const bad = failedAt === i;
-    return "<li" + (bad ? " class='bad'" : "") + ">" + esc(h.label) +
-      " <span class='small'>" + esc(h.pref) + (inn != null ? " · SNR in " + Number(inn).toFixed(1) + " dB" : "") +
-      (outS != null ? " · SNR out " + Number(outS).toFixed(1) + " dB" : "") +
-      (bad ? " · no reply" : "") + "</span></li>";
+  const selfName = (S.radio && S.radio.selfName) || "This radio";
+  const down = t.finalSnr != null && t.finalSnr !== "" ? Number(t.finalSnr) : (snrs.length ? Number(snrs[0]) : null);
+  const start = "<div class='trace-hop'><div><b>" + esc(selfName) + "</b><div class='small'>Started the trace</div></div><div>" +
+    (down != null && Number.isFinite(down) ? sigBars(down) + esc(down.toFixed(1) + " dB") : "") + "</div></div>";
+  const hops = resolved.map((h, i) => {
+    const snr = snrs[i] != null ? Number(snrs[i]) : null;
+    const name = h.label && h.label.indexOf("??") === 0 ? h.label : (h.label || ("?? " + (h.pref || "")));
+    return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
+      "<div class='small'>Repeated the packet" + (h.pref ? " · " + esc(h.pref) : "") + "</div></div><div>" +
+      (snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
   }).join("");
-  const ms = t.started && t.done && !t.waiting ? "" : "";
-  const rtt = (t.started && (t.done || t.failed) && S && S.now) ? Math.max(0, Math.round((Number(S.now) - Number(t.started)) / 100) / 10) + " s" : "";
-  return "<div class='card'><b>" + (t.failed ? "Trace timed out" : t.waiting ? "Tracing…" : "Trace result") + "</b>" +
+  const dur = t.finished && t.started ? Math.max(0, Number(t.finished) - Number(t.started)) : null;
+  const end = "<div class='trace-hop'><div><b>Received trace response</b>" +
+    (dur != null ? "<div class='small'>Duration: " + dur + " ms</div>" : "") + "</div></div>";
+  const size = [1, 2, 3].map((n) => "<option value='" + n + "'" + (n === (Number(traceManualBytes) || hopBytes()) ? " selected" : "") + ">" + pathSizeText(n) + "</option>").join("");
+  return "<div class='card' id='traceresult'><b>" + (t.failed ? "Trace timed out" : t.waiting ? "Tracing…" : "Trace result") + "</b>" +
     (t.note ? "<p class='small'>" + esc(t.note) + "</p>" : "") +
-    (rtt ? "<p class='small'>Round trip " + esc(rtt) + "</p>" : "") +
-    "<ol class='trace-ol'>" + rows + "</ol></div>";
+    "<label class='small'>Path size <select id='tracesize'>" + size + "</select></label>" +
+    "<p class='small'>You must be able to hear the last repeater directly.</p>" +
+    start + hops + (t.done || t.failed ? end : "") +
+    "<button type='button' class='btn' id='traceshow'>Show on map</button></div>";
 }
 function renderTools() {
   noteTraceResult();
@@ -4942,7 +5293,8 @@ function renderTools() {
   const manual = toolPick === "manual"
     ? "<div class='card' id='tracemanual'><b>Trace · manual</b>" +
       "<p class='small'>Paste a path, or pick repeaters. Commas, spaces, or new lines. 2, 4, or 6 hex characters per hop.</p>" +
-      "<div class='row' id='hashsize'><button type='button' data-bytes='1'>1-byte</button><button type='button' data-bytes='2'>2-byte</button><button type='button' data-bytes='3'>3-byte</button><span class='small' id='hashdetect'></span></div>" +
+      "<div class='row' id='hashsize'><button type='button' data-bytes='1'>" + pathSizeText(1) + "</button><button type='button' data-bytes='2'>" + pathSizeText(2) + "</button><button type='button' data-bytes='3'>" + pathSizeText(3) + "</button><span class='small' id='hashdetect'></span></div>" +
+      "<p class='small'>You must be able to hear the last repeater directly.</p>" +
       "<div class='hop-strip' id='hopstrip'></div>" +
       "<textarea id='tracehex' rows='3' placeholder='3d,3f,6f or 3d92,3f89 or 3d92a1,3f8902'></textarea>" +
       "<p class='small' id='traceerr' hidden></p>" +
@@ -4995,6 +5347,8 @@ function renderTools() {
   const tq = document.getElementById("toolq");
   if (tq) { tq.oninput = fillContacts; fillContacts(); }
   if (toolPick === "manual") wireManualTrace(reps);
+  const tsize = document.getElementById("tracesize");
+  if (tsize) tsize.onchange = () => { traceManualBytes = Number(tsize.value) || 1; traceManualLock = true; };
 }
 let traceManualBytes = 1;
 let traceManualLock = false;
@@ -5074,6 +5428,13 @@ function wireManualTrace(reps) {
   };
   const mapb = document.getElementById("tracemap");
   if (mapb) mapb.onclick = () => startTraceMap();
+  const traceshow = document.getElementById("traceshow");
+  if (traceshow) traceshow.onclick = () => {
+    const t = (S.radio && S.radio.trace) || {};
+    const turn = Number(t.turnAt) || 0;
+    const route = (t.route || []).slice(0, turn ? turn + 1 : (t.route || []).length);
+    enterPathView({ kind: "Trace", who: (S.radio && S.radio.selfName) || "Target", hops: route, inbound: false, hashBytes: hopBytes(), backScreen: "tools" });
+  };
 }
 
 function show(name) {
@@ -5141,7 +5502,8 @@ function startPoll() {
 function connect() {
   if (ws && ws.readyState === 1) return;
   if (ws && ws.readyState === 0) {
-    if (Date.now() - wsStarted < 8000) return;
+    // A slow proxy handshake is not an idle client. Idle close is 60s, more than two 22s pings.
+    if (Date.now() - wsStarted < 60000) return;
     try { ws.close(); } catch (e) {}
     ws = null;
   }
@@ -5155,14 +5517,18 @@ function connect() {
   wsNote = "opening " + page;
   sock.onopen = () => {
     if (sock !== ws) return;
-    wsNote = "open " + page + ", waiting for a frame";
+    reconnectStep = 0;
+    wsLiveSince = Date.now();
+    wsNote = "open " + page;
+    link = "live";
+    stopPoll();
     if (S) paintChrome();
   };
   sock.onmessage = (ev) => {
     if (sock !== ws) return;
     via = "ws";
     lastPush = Date.now();
-    reconnectDelay = 1000;
+    reconnectStep = 0;
     wsNote = "live " + page;
     if (link !== "live") {
       link = "live";
@@ -5175,6 +5541,9 @@ function connect() {
     if (sock !== ws) return;
     ws = null;
     const code = ev && ev.code != null ? ev.code : "";
+    const liveSec = wsLiveSince ? Math.max(0, Math.round((Date.now() - wsLiveSince) / 1000)) : null;
+    lastClose = { code: code, reason: (ev && ev.reason) || "", liveSec: liveSec };
+    wsLiveSince = 0;
     wsNote = "closed " + code + (ev && ev.reason ? " " + ev.reason : "");
     link = "reconnecting";
     if (S) paintChrome();
@@ -5186,21 +5555,35 @@ function connect() {
     try { sock.close(); } catch (e) {}
   };
 }
+function reconnectNow() {
+  reconnectStep = 0;
+  if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+  if (ws && ws.readyState === 1) return;
+  if (ws) {
+    try { ws.close(); } catch (e) {}
+    ws = null;
+  }
+  connect();
+}
 function scheduleConnect() {
   if (connectTimer) return;
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
-  const base = reconnectDelay;
-  reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.7));
-  const wait = Math.max(200, Math.round(base * (0.75 + Math.random() * 0.5)));
+  const steps = [1000, 2000, 3000, 5000];
+  const base = steps[Math.min(reconnectStep, steps.length - 1)];
+  if (reconnectStep < steps.length - 1) reconnectStep++;
+  const wait = Math.max(200, Math.round(base * (0.85 + Math.random() * 0.3)));
   connectTimer = setTimeout(() => { connectTimer = null; connect(); }, wait);
+}
+function wakeSocket() {
+  if (ws && ws.readyState === 1) return;
+  reconnectNow();
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
-  if (ws && ws.readyState === 1) return;
-  reconnectDelay = 250;
-  if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
-  connect();
+  wakeSocket();
 });
+window.addEventListener("focus", wakeSocket);
+window.addEventListener("online", wakeSocket);
 setInterval(() => {
   // A quiet stretch is not a disconnect. Pings are not delivered as messages,
   // and a backgrounded phone tab freezes timers. Only a closed socket reconnects.

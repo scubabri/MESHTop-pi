@@ -80,7 +80,8 @@ enum : uint8_t {
   PUSH_CONTACT_DELETED = 0x8F,
   PUSH_CONTACTS_FULL = 0x90,
 };
-static constexpr int PUB_KEY = 32, MAX_PATH = 64;
+static constexpr int PUB_KEY = 32;
+static constexpr int MAX_PATH = kPathBytes;
 static const char *ERR_TEXT[] = {"", "not supported by this radio", "not found", "radio storage is full", "radio is busy", "radio file error",
                                  "invalid value"};
 
@@ -247,7 +248,7 @@ void Companion::tick() {
   if (pathDisc.waiting && t > pathDisc.deadline) {
     pathDisc.waiting = false;
     pathDisc.done = pathDisc.failed = true;
-    pathDisc.note = "No answer within a minute. They may be out of range or offline.";
+    pathDisc.note = "No route found";
     if (onChange) onChange();
   }
   if (inFlight_ && !outbox_.empty() && t - outbox_.front().sentAt > 8000) {
@@ -257,7 +258,10 @@ void Companion::tick() {
     done();
     if (c.kind == K_SEND_CH)
       if (Conv *cv = conv(c.convId))
-        if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = MS_FAILED;
+        if (c.msgIndex < cv->msgs.size()) {
+          cv->msgs[c.msgIndex].status = MS_FAILED;
+          noteDelivery(*cv, cv->msgs[c.msgIndex]);
+        }
     if (c.kind == K_SEND_DM)
       if (Conv *cv = conv(c.convId))
         if (RMsg *m = msgByPost(c.convId, c.post)) {
@@ -294,6 +298,7 @@ void Companion::tick() {
     } else {
       trace.waiting = false;
       trace.done = trace.failed = true;
+      trace.finished = now();
       trace.note = trace.secondTry ? "No reply along the saved route, or straight to it. It may be out of range, offline, or set not to repeat."
                                    : "No reply. It may be out of range, offline, or set not to repeat.";
       if (onChange) onChange();
@@ -434,6 +439,14 @@ void Companion::addIncoming(Conv &c, RMsg m) {
   if (onStore) onStore(c, c.msgs.back());
   if (c.msgs.size() > 100) c.msgs.erase(c.msgs.begin());
   c.unread++;
+  if (!c.isChannel) heardFrom(c.key);
+  else if (!m.who.empty()) {
+    RContact *hit = nullptr;
+    int nmatch = 0;
+    for (auto &ct : contacts)
+      if (strcasecmp(ct.name.c_str(), m.who.c_str()) == 0) { hit = &ct; nmatch++; }
+    if (nmatch == 1 && hit) heardFrom(hit->key.str());
+  }
   std::string id = c.id;
   sortConvs();
   if (Conv *cv = conv(id))
@@ -452,12 +465,13 @@ void Companion::restoreMsg(bool isChannel, const std::string &chanName, const st
   }
   for (auto &x : c->msgs)
     if (x.ts == m.ts && x.text == m.text && x.mine == m.mine) {
-      if (!m.attempts.empty() || m.tryMax) {
+      if (m.status != MS_NONE || !m.attempts.empty() || !m.heard.empty()) {
         x.status = m.status;
         x.tries = m.tries;
         x.tryMax = m.tryMax;
         x.rttMs = m.rttMs;
         x.attempts = m.attempts;
+        if (m.heard.size() > x.heard.size()) x.heard = m.heard;
         x.ackDeadline = 0;
       }
       return;
@@ -782,7 +796,10 @@ void Companion::resetPath(const std::string &key) {
   std::vector<uint8_t> f = {CMD_RESET_PATH};
   putKey(f, key);
   simple(f, "Route forgotten. The next message will search the whole mesh.", "Couldn't reset the route", [this, key]() {
-    if (RContact *c = contactByPrefix(key)) c->pathLen = -1;
+    if (RContact *c = contactByPrefix(key)) {
+      c->pathLen = -1;
+      if ((int)c->raw.size() > 1 + PUB_KEY + 2) c->raw[1 + PUB_KEY + 2] = 0xFF;
+    }
     if (onChange) onChange();
   });
 }
@@ -894,7 +911,7 @@ bool Companion::discoverPath(const std::string &key) {
   pathDisc.key = key;
   pathDisc.waiting = true;
   pathDisc.started = now();
-  pathDisc.deadline = now() + 60000;
+  pathDisc.deadline = now() + 30000;
   c.errMsg = "Couldn't start finding a route";
   queue(c);
   if (onChange) onChange();
@@ -1090,6 +1107,7 @@ void Companion::traceFinished() {
       (trace.fromRxLog ? " (heard on air)" : ""));
   trace.waiting = false;
   trace.done = true;
+  trace.finished = now();
   if (onChange) onChange();
 }
 
@@ -1107,6 +1125,7 @@ void Companion::sendTrace(const TraceTry &way) {
   if (randomBytes) randomBytes(tb, 4);
   trace.tag = ((uint32_t)tb[0] | (uint32_t)tb[1] << 8 | (uint32_t)tb[2] << 16 | (uint32_t)tb[3] << 24) ^ (uint32_t)(now() & 0x7FFFFFFF);
   trace.started = now();
+  trace.finished = 0;
   trace.deadline = trace.started + 20000;
   trace.waiting = true;
   trace.done = trace.failed = false;
@@ -1338,6 +1357,42 @@ void Companion::reboot() {
 }
 
 // ---------------------------------------------------------------- receiving
+static std::string hearKey(const std::string &s) {
+  std::string o;
+  for (char c : s) {
+    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) o.push_back(c);
+  }
+  if (o.size() > 12) o.resize(12);
+  return o;
+}
+void Companion::heardFrom(const std::string &keyOrPrefix) {
+  std::string k = hearKey(keyOrPrefix);
+  if (k.size() < 2) return;
+  int64_t t = now();
+  if (t <= 0) return;
+  auto it = heardPi_.find(k);
+  if (it != heardPi_.end() && it->second >= t) return;
+  heardPi_[k] = t;
+  if (onPiHeard) onPiHeard(k, t);
+}
+int64_t Companion::heardPi(const std::string &keyOrPrefix) const {
+  std::string k = hearKey(keyOrPrefix);
+  if (k.size() < 2) return 0;
+  auto it = heardPi_.find(k);
+  if (it != heardPi_.end()) return it->second;
+  // a stored full key and a 12-hex prefix should still meet
+  for (auto &kv : heardPi_)
+    if (kv.first.compare(0, std::min(kv.first.size(), k.size()), k, 0, std::min(kv.first.size(), k.size())) == 0)
+      return kv.second;
+  return 0;
+}
+void Companion::rememberHeard(const std::string &keyOrPrefix, int64_t piMs) {
+  std::string k = hearKey(keyOrPrefix);
+  if (k.size() < 2 || piMs <= 0) return;
+  auto it = heardPi_.find(k);
+  if (it == heardPi_.end() || it->second < piMs) heardPi_[k] = piMs;
+}
 void Companion::parseContact(const uint8_t *d, size_t n, RContact &c) {
   // [code][pubkey 32][type][flags][out_path_len][out_path 64][name 32][last_advert 4][lat 4][lon 4][lastmod 4]
   if (n < 1 + PUB_KEY + 3 + MAX_PATH + 32 + 12) return;
@@ -1441,6 +1496,23 @@ void Companion::describeHeard(uint8_t ptype, bool flood, const uint8_t *path, in
     if (h.channel.empty() && payLen > 0) h.chanPrefix = pay[0];
   } else if (ptype == 0x02 && payLen >= 2) {
     h.srcHash = pay[1];
+  }
+  if (!h.key.empty()) heardFrom(h.key);
+  else if (h.srcHash >= 0) {
+    RContact *hit = nullptr;
+    int nmatch = 0;
+    char hx[4];
+    std::snprintf(hx, sizeof hx, "%02x", h.srcHash & 0xFF);
+    for (auto &c : contacts)
+      if (c.key.size() >= 2 && strncasecmp(c.key.c_str(), hx, 2) == 0) { hit = &c; nmatch++; }
+    if (nmatch == 1 && hit) heardFrom(hit->key.str());
+  }
+  if (!h.sender.empty()) {
+    RContact *hit = nullptr;
+    int nmatch = 0;
+    for (auto &c : contacts)
+      if (strcasecmp(c.name.c_str(), h.sender.c_str()) == 0) { hit = &c; nmatch++; }
+    if (nmatch == 1 && hit) heardFrom(hit->key.str());
   }
   onHeard(h);
 }
@@ -1553,7 +1625,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
   rp.snr = snr;
   rp.rssi = rssi;
   rp.at = t;
-  if (stats.radio) {
+  if (stats.radio && stats.noiseValid) {
     rp.hasNoise = true;
     rp.noiseFloor = stats.noiseFloor;
   }
@@ -1616,7 +1688,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
           r.at = t;
           m.heard.push_back(r);
           if (m.status == MS_SENDING) m.status = MS_SENT;
-          if (onChange) onChange();
+          noteDelivery(*c, m);
           return;
         }
         std::string full = m.who.empty() ? m.text : m.who + ": " + m.text;
@@ -1636,7 +1708,7 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
       m.snr = snr;
       m.hasRssi = true;
       m.rssi = rssi;
-      if (stats.radio) {
+      if (stats.radio && stats.noiseValid) {
         m.hasNoise = true;
         m.noiseFloor = stats.noiseFloor;
       }
@@ -1724,6 +1796,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
       if (!c.key.empty()) {
         if (RContact *old = contactByPrefix(c.key)) *old = c;
         else noteAdvert(c.key.str(), c.name.str(), c.type, c.hasLoc, c.lat, c.lon, d, n);
+        heardFrom(c.key.str());  // the radio just received this advert; the payload clock is the sender's
         if (onChange) onChange();
       }
       return;
@@ -1807,9 +1880,11 @@ void Companion::frame(const uint8_t *d, size_t n) {
       bool ok = readPath(o, out) && readPath(o, back);
       pathDisc.waiting = false;
       pathDisc.done = true;
-      pathDisc.failed = !ok;
+      pathDisc.failed = !ok || out.empty();
       pathDisc.out = out;   // as stored for sending to them: from your end
       pathDisc.back = back; // the way their answer came: from their end
+      if (!pathDisc.failed) pathDisc.foundAt = now();
+      else pathDisc.note = "No route found";
       std::reverse(pathDisc.back.begin(), pathDisc.back.end());  // from your end too
       say("[path] " + std::to_string(out.size()) + " hops there, " + std::to_string(back.size()) + " back");
       if (onChange) onChange();
@@ -2100,7 +2175,10 @@ void Companion::frame(const uint8_t *d, size_t n) {
       }
       if (k == K_PATHDISC && n >= 10 && pathDisc.waiting) {
         pathDisc.tag = u32(d + 2);
-        pathDisc.deadline = now() + std::min<int64_t>(u32(d + 6), 90000) + 20000;
+        int64_t est = (int64_t)u32(d + 6);
+        if (est <= 0) est = 30000;
+        if (est > 90000) est = 90000;
+        pathDisc.deadline = now() + est;
       }
       if ((k == K_LOGIN || k == K_STATUS) && n >= 10) {
         RemoteStatus &r = remote[c.key.substr(0, 12)];
@@ -2122,12 +2200,35 @@ void Companion::frame(const uint8_t *d, size_t n) {
           stats.queueLen = d[10];
           stats.core = true;
         } else if (d[1] == 1 && n >= 14) {
-          stats.noiseFloor = (int16_t)u16(2);
+          // STATS_TYPE_RADIO: noise_floor is a little-endian int16 in dBm (MeshCore
+          // docs/stats_binary_frames.md). It is the radio's idle RSSI average, not
+          // packet RSSI minus SNR. last_rssi is the next int8, last_snr the int8 after that, /4.
+          int16_t raw = (int16_t)u16(2);
+          char hex[8];
+          std::snprintf(hex, sizeof hex, "%02x %02x", d[2], d[3]);
+          stats.noiseRaw = raw;
+          stats.noiseHex = hex;
+          stats.noiseValid = raw <= -50 && raw >= -140;
+          stats.noiseFloor = stats.noiseValid ? raw : 0;
           stats.lastRssi = (int8_t)d[4];
           stats.lastSnr = (int8_t)d[5] / 4.0f;
           stats.txAirSecs = u32(d + 6);
           stats.rxAirSecs = u32(d + 10);
           stats.radio = true;
+          static bool logged = false;
+          if (!logged) {
+            logged = true;
+            std::string dump;
+            for (size_t i = 0; i < n && i < 20; i++) {
+              char b[4];
+              std::snprintf(b, sizeof b, "%02x", d[i]);
+              if (i) dump += " ";
+              dump += b;
+            }
+            std::fprintf(stderr, "[stats] radio frame %s noise_floor int16=%d (%s) %s last_rssi=%d last_snr=%.2f\n",
+                         dump.c_str(), (int)raw, hex, stats.noiseValid ? "ok" : "ignored, outside -140..-50",
+                         (int)stats.lastRssi, stats.lastSnr);
+          }
         } else if (d[1] == 2 && n >= 30) {
           uint32_t *v[] = {&stats.recv, &stats.sent, &stats.sentFlood, &stats.sentDirect, &stats.recvFlood, &stats.recvDirect, &stats.recvErrors};
           for (int k = 0; k < 7; k++) *v[k] = u32(d + 2 + 4 * k);
@@ -2164,7 +2265,10 @@ void Companion::frame(const uint8_t *d, size_t n) {
       }
       if (c.kind == K_SEND_CH)
         if (Conv *cv = conv(c.convId))
-          if (c.msgIndex < cv->msgs.size()) cv->msgs[c.msgIndex].status = code == RESP_OK ? MS_SENT : MS_FAILED;
+          if (c.msgIndex < cv->msgs.size()) {
+            cv->msgs[c.msgIndex].status = code == RESP_OK ? MS_SENT : MS_FAILED;
+            noteDelivery(*cv, cv->msgs[c.msgIndex]);
+          }
       if (c.kind == K_SEND_DM && code == RESP_ERR)
         if (Conv *cv = conv(c.convId))
           if (RMsg *m = msgByPost(c.convId, c.post)) {

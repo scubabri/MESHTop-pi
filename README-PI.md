@@ -191,13 +191,16 @@ meshtop-pi --data /var/lib/meshtop --listen 127.0.0.1 --port 8787
 
 The page and the live socket are the same origin. Put the proxy in front of port 8787 and forward both HTTP and the WebSocket on `/ws`. The browser will not stay on **live** if the proxy closes an idle socket or strips the upgrade.
 
-nginx (the hostname below is an example):
+nginx:
 
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:8787;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $http_connection;
     proxy_read_timeout 3600s;
@@ -205,9 +208,26 @@ location / {
 }
 ```
 
-`Upgrade` and `Connection` have to be passed through or the WebSocket handshake never completes. `proxy_read_timeout` must be longer than the server's ping (about 22 seconds). An hour is a safe default; 60s will drop quiet phones and the badge will show reconnecting. Caddy does this with `reverse_proxy 127.0.0.1:8787` and does not need the headers spelled out.
+Caddy:
 
-The service logs each socket as `[ws] open peer=<ip>:<port>` and `[ws] close peer=<ip>:<port> code=<n> reason=...` on stderr, which `journalctl -u meshtop-pi` shows.
+```caddy
+bs-meshtop.fl240.com {
+    reverse_proxy 127.0.0.1:8787 {
+        header_up Host {host}
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        transport http {
+            read_timeout 3600s
+            write_timeout 3600s
+        }
+    }
+}
+```
+
+`proxy_http_version 1.1` plus the `Upgrade` and `Connection` headers are what complete the WebSocket handshake. `proxy_read_timeout 3600s` has to be longer than the server's 22 second ping. A 60 second proxy timeout still drops a quiet phone, and the badge stays on reconnecting. The service accepts `Origin` for `bs-meshtop.fl240.com` and for whatever `Host` or `X-Forwarded-Host` the proxy sends, so the upgrade is not rejected as a cross-site request.
+
+The service logs each socket on stderr (`journalctl -u meshtop-pi`): `[ws] open ... client=<ip>` and `[ws] close code=<n> reason=... after <n>s client=<ip> ua=...`.
 
 ## Data source
 

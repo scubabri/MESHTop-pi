@@ -22,6 +22,7 @@ struct ChatLine {
   int tries = 0;
   int tryMax = 0;
   long long rttMs = 0;
+  int heard = 0;         // channel: times this radio heard its own send repeated
   std::string attempts;  // compact attempt history, no raw tabs
 };
 
@@ -63,7 +64,7 @@ inline std::string chatLineEncode(const ChatLine &l) {
                      chatEsc(l.text);
   if (l.hasDelivery) {
     line += "\t" + std::to_string(l.status) + "\t" + std::to_string(l.tries) + "\t" + std::to_string(l.tryMax) + "\t" +
-            std::to_string(l.rttMs) + "\t" + chatEsc(l.attempts);
+            std::to_string(l.rttMs) + "\t" + chatEsc(l.attempts) + "\t" + std::to_string(l.heard);
   }
   return line + "\n";
 }
@@ -100,6 +101,11 @@ inline bool chatLineDecode(const std::string &line, ChatLine &l) {
     std::string att = f[15];
     while (!att.empty() && (att.back() == '\n' || att.back() == '\r')) att.pop_back();
     l.attempts = chatUnesc(att);
+    if (f.size() >= 17) {
+      std::string h = f[16];
+      while (!h.empty() && (h.back() == '\n' || h.back() == '\r')) h.pop_back();
+      l.heard = atoi(h.c_str());
+    }
   }
   return l.ts > 0;
 }

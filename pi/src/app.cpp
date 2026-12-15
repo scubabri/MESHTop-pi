@@ -153,11 +153,39 @@ static bool authed(const http::Request &req) {
   return std::find(sessions.begin(), sessions.end(), tok) != sessions.end();
 }
 
+static std::string hostOnly(std::string h) {
+  while (!h.empty() && h.front() == ' ') h.erase(h.begin());
+  auto comma = h.find(',');
+  if (comma != std::string::npos) h.resize(comma);
+  while (!h.empty() && h.back() == ' ') h.pop_back();
+  auto scheme = h.find("://");
+  if (scheme != std::string::npos) h = h.substr(scheme + 3);
+  auto slash = h.find('/');
+  if (slash != std::string::npos) h.resize(slash);
+  auto at = h.rfind('@');
+  if (at != std::string::npos) h = h.substr(at + 1);
+  if (!h.empty() && h.front() == '[') {
+    auto br = h.find(']');
+    if (br != std::string::npos) return h.substr(1, br - 1);
+  }
+  auto colon = h.rfind(':');
+  if (colon != std::string::npos) h.resize(colon);
+  for (char &c : h)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return h;
+}
 static bool originOk(const http::Request &req) {
   std::string o = req.hdr("origin");
   if (o.empty()) return true;
-  std::string host = req.hdr("host");
-  return !host.empty() && o.find(host) != std::string::npos;
+  std::string oh = hostOnly(o);
+  if (oh.empty()) return true;
+  // The public name, even when the proxy's Host is the upstream address.
+  if (oh == "bs-meshtop.fl240.com") return true;
+  std::string forwarded = hostOnly(req.hdr("x-forwarded-host"));
+  std::string host = hostOnly(req.hdr("host"));
+  if (!forwarded.empty() && oh == forwarded) return true;
+  if (!host.empty() && oh == host) return true;
+  return false;
 }
 
 static void loadPacks() {
@@ -592,13 +620,14 @@ static st::ChatLine chatLineFrom(const st::Conv &c, const st::RMsg &m, bool with
   l.hops = m.hops;
   l.hasSnr = m.hasSnr;
   l.snr = m.snr;
-  if (withDelivery && m.mine && !c.isChannel) {
+  if (withDelivery && m.mine) {
     l.hasDelivery = true;
     l.status = (int)m.status;
     l.tries = m.tries;
     l.tryMax = m.tryMax;
     l.rttMs = m.rttMs;
-    l.attempts = attemptBlob(m);
+    l.heard = (int)m.heard.size();
+    if (!c.isChannel) l.attempts = attemptBlob(m);
   }
   return l;
 }
@@ -669,6 +698,7 @@ static Json radioJson() {
   o["pathHashKnown"] = Json::boolean(radio.pathHashKnown);
   o["pathHashMode"] = Json::integer(radio.pathHashMode);
   o["pathHashBytes"] = Json::integer(radio.pathHashKnown ? radio.pathHashMode + 1 : 0);
+  o["pathBytes"] = Json::integer(st::kPathBytes);
   o["transport"] = Json::str(transportLabel);
   o["link"] = Json::str(linkMsg);
   if (usingSerial) {
@@ -703,7 +733,10 @@ static Json radioJson() {
     e["hasLoc"] = Json::boolean(c.hasLoc);
     e["lat"] = Json::num(c.lat);
     e["lon"] = Json::num(c.lon);
-    e["last"] = Json::integer(c.lastAdvert);
+    int64_t heard = radio.heardPi(c.key.str());
+    e["heard"] = Json::integer(heard);
+    e["advert"] = Json::integer(c.lastAdvert);
+    e["last"] = Json::integer(heard);
     contacts.push(std::move(e));
   }
   o["contacts"] = std::move(contacts);
@@ -757,6 +790,7 @@ static Json radioJson() {
   tr["viaSaved"] = Json::boolean(radio.trace.viaSaved);
   tr["heardHops"] = Json::integer(radio.trace.heardHops);
   tr["started"] = Json::integer(radio.trace.started);
+  tr["finished"] = Json::integer(radio.trace.finished);
   tr["turnAt"] = Json::integer(radio.trace.turnAt);
   tr["finalSnr"] = Json::num(radio.trace.finalSnr);
   Json route = Json::arr();
@@ -794,6 +828,7 @@ static Json radioJson() {
   for (auto &h : radio.pathDisc.back) back.push(Json::str(h));
   path["out"] = std::move(out);
   path["back"] = std::move(back);
+  path["foundAt"] = Json::integer(radio.pathDisc.foundAt);
   o["path"] = std::move(path);
   Json remote = Json::obj();
   for (auto &kv : radio.remote) {
@@ -828,8 +863,11 @@ static Json radioJson() {
   Json stj = Json::obj();
   stj["battMv"] = Json::integer(radio.stats.battMv);
   stj["uptime"] = Json::integer(radio.stats.upSecs);
-  stj["noiseKnown"] = Json::boolean(radio.stats.radio);
-  stj["noise"] = radio.stats.radio ? Json::integer(radio.stats.noiseFloor) : Json::nul();
+  stj["noiseKnown"] = Json::boolean(radio.stats.radio && radio.stats.noiseValid);
+  stj["noiseReported"] = Json::boolean(radio.stats.radio);
+  stj["noise"] = radio.stats.noiseValid ? Json::integer(radio.stats.noiseFloor) : Json::nul();
+  stj["noiseRaw"] = radio.stats.radio ? Json::integer(radio.stats.noiseRaw) : Json::nul();
+  stj["noiseHex"] = Json::str(radio.stats.noiseHex);
   stj["lastRssi"] = Json::integer(radio.stats.lastRssi);
   stj["lastSnr"] = Json::num(radio.stats.lastSnr);
   stj["recv"] = Json::integer(radio.stats.recv);
@@ -932,8 +970,8 @@ static Json buildState() {
   o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
   o["pktSeq"] = Json::integer(model.pktSeq);
   o["weather"] = weather::statusJson(wallMs());
-  o["noiseKnown"] = Json::boolean(radio.stats.radio);
-  o["noiseFloor"] = radio.stats.radio ? Json::integer(radio.stats.noiseFloor) : Json::nul();
+  o["noiseKnown"] = Json::boolean(radio.stats.radio && radio.stats.noiseValid);
+  o["noiseFloor"] = radio.stats.noiseValid ? Json::integer(radio.stats.noiseFloor) : Json::nul();
   Json sig = Json::arr();
   size_t sigFrom = model.sig.size() > 60 ? model.sig.size() - 60 : 0;
   for (size_t i = sigFrom; i < model.sig.size(); i++) {
@@ -1100,7 +1138,8 @@ static Json buildState() {
     e["key"] = Json::str(c.key);
     e["name"] = Json::str(c.name);
     e["role"] = Json::str(st::roleName(c.role));
-    e["last"] = Json::integer(c.last);
+    int64_t piHeard = radio.heardPi(c.key);
+    e["last"] = Json::integer(piHeard);
     e["snr"] = c.hasSnr ? Json::num(c.avgSnr) : Json::nul();
     e["today"] = Json::integer(c.today);
     e["observers"] = Json::integer(c.observers);
@@ -1709,6 +1748,69 @@ static void handleCmd(const Json &j) {
     radio.requestStats();
     return;
   }
+  if (op == "dropws" && model.cfg.demo) {
+    server.dropClients();
+    return;
+  }
+  if (op == "pathscript" && model.cfg.demo) {
+    std::string mode = j.strv("mode");
+    fake.pathScript = mode == "fail" ? 1 : 0;
+    fake.pathEstMs = j.intv("ms", fake.pathScript ? 800 : 30000);
+    if (fake.pathEstMs < 200) fake.pathEstMs = 200;
+    return;
+  }
+  if (op == "injectheard" && model.cfg.demo) {
+    st::Conv *cv = nullptr;
+    for (auto &c : radio.convs)
+      if (c.isChannel && !c.msgs.empty() && c.msgs.back().mine) cv = &c;
+    if (!cv)
+      for (auto &c : radio.convs)
+        if (c.isChannel) {
+          for (auto &m : c.msgs)
+            if (m.mine) cv = &c;
+        }
+    if (!cv) {
+      toast(false, "No outgoing channel message to mark");
+      return;
+    }
+    for (int i = (int)cv->msgs.size() - 1; i >= 0; --i) {
+      if (!cv->msgs[i].mine) continue;
+      st::Repeat r;
+      r.hop = "ab";
+      r.hops = 1;
+      r.at = wallMs();
+      cv->msgs[i].heard.push_back(r);
+      if (cv->msgs[i].status == st::MS_SENDING) cv->msgs[i].status = st::MS_SENT;
+      if (radio.onDelivery) radio.onDelivery(*cv, cv->msgs[i]);
+      break;
+    }
+    return;
+  }
+  if (op == "injectdm" && model.cfg.demo) {
+    st::RContact *c = radio.contactByPrefix(j.strv("key"));
+    if (!c || c->key.size() < 12) {
+      toast(false, "That contact isn't on the radio");
+      return;
+    }
+    int64_t ago = j.intv("advertAgo", 13 * 3600000);
+    if (ago < 0) ago = 0;
+    c->lastAdvert = wallMs() - ago;
+    std::vector<uint8_t> f = {7};
+    for (int i = 0; i < 6; i++) {
+      unsigned v = 0;
+      std::sscanf(c->key.c_str() + i * 2, "%2x", &v);
+      f.push_back((uint8_t)v);
+    }
+    f.push_back(0);
+    f.push_back(0);
+    uint32_t ts = (uint32_t)(c->lastAdvert / 1000);
+    for (int i = 0; i < 4; i++) f.push_back((uint8_t)(ts >> (8 * i)));
+    std::string text = j.strv("text");
+    if (text.empty()) text = "heard just now";
+    f.insert(f.end(), text.begin(), text.end());
+    radio.frame(f.data(), f.size());
+    return;
+  }
   if (op == "ackscript" && model.cfg.demo) {
     std::string mode = j.strv("mode");
     if (mode == "fail") {
@@ -1856,12 +1958,32 @@ static void restoreChats() {
       m.tryMax = l.tryMax;
       m.rttMs = l.rttMs;
       fillAttempts(m, l.attempts);
+      if (l.heard > 0) m.heard.resize((size_t)l.heard);
       if (!l.isChannel && m.mine && (m.status == st::MS_SENDING || m.status == st::MS_SENT)) m.status = st::MS_FAILED;
     } else if (m.mine) m.status = st::MS_SENT;
     radio.restoreMsg(l.isChannel, l.chanName, l.dmKey, m);
     n++;
   }
   if (n) std::fprintf(stderr, "[chats] restored %d lines for %s\n", n, radio.selfKey.substr(0, 8).c_str());
+  std::string heardFile = store::chatPath(radio.selfKey) + ".heard";
+  std::string body = store::readFile(heardFile);
+  size_t a = 0;
+  while (a < body.size()) {
+    size_t b = body.find('\n', a);
+    std::string line = body.substr(a, b == std::string::npos ? std::string::npos : b - a);
+    auto tab = line.find('\t');
+    if (tab != std::string::npos) {
+      std::string key = line.substr(0, tab);
+      int64_t t = std::atoll(line.c_str() + tab + 1);
+      radio.rememberHeard(key, t);
+    }
+    if (b == std::string::npos) break;
+    a = b + 1;
+  }
+  for (auto &k : model.myKeys) {
+    int64_t t = radio.heardPi(k);
+    if (t) model.stampHeard(k, t);
+  }
 }
 
 static void takeRadioEvents() {
@@ -2139,6 +2261,13 @@ int run(const Options &opt) {
     if (!model.cfg.chatsToSd || radio.selfKey.empty()) return;
     store::appendFile(store::chatPath(radio.selfKey), st::chatLineEncode(chatLineFrom(c, m, true)));
   };
+  radio.onPiHeard = [](const std::string &prefix, int64_t t) {
+    if (radio.selfKey.empty() || prefix.empty() || t <= 0) return;
+    store::appendFile(store::chatPath(radio.selfKey) + ".heard", prefix + "\t" + std::to_string(t) + "\n");
+    for (auto &k : model.myKeys)
+      if (k.size() >= prefix.size() && strncasecmp(k.c_str(), prefix.c_str(), prefix.size()) == 0)
+        model.stampHeard(k, t);
+  };
   radio.onHeard = [](const st::HeardPkt &h) {
     if (!model.cfg.radioOn) return;
     if (!model.cfg.demo) {
@@ -2156,9 +2285,14 @@ int run(const Options &opt) {
     p.hasRssi = true;
     p.rssi = h.rssi;
     p.observerName = "Your radio";
-    if (radio.stats.radio) {
+    if (radio.stats.radio && radio.stats.noiseValid) {
       p.hasNoise = true;
       p.noiseFloor = radio.stats.noiseFloor;
+    }
+    if (!radio.contacts.empty()) {
+      auto &who = radio.contacts[p.rssi < 0 ? ((unsigned)(-p.rssi) % radio.contacts.size()) : 0];
+      p.pubKey = who.key.str();
+      p.name = who.name.str();
     }
     model.handlePacket(p);
   };
