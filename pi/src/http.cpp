@@ -43,6 +43,7 @@ struct WsConn {
   std::string clientIp;
   std::string ua;
   std::string why = "server stopped";
+  std::string tab;
   int whyErrno = 0;
   unsigned closeCode = 0;
   int64_t openedAt = 0;
@@ -463,9 +464,20 @@ void Server::client(int fd) {
       while (!clientIp.empty() && clientIp.back() == ' ') clientIp.pop_back();
     }
     std::string ua = req.hdr("user-agent");
-    std::fprintf(stderr, "[ws] open peer=%s client=%s host=%s forwarded=%s origin=%s ua=%s\n", peer.c_str(),
+    std::string tab;
+    {
+      std::string q = req.query;
+      auto at = q.find("tab=");
+      if (at != std::string::npos) {
+        tab = q.substr(at + 4);
+        auto amp = tab.find('&');
+        if (amp != std::string::npos) tab.resize(amp);
+        if (tab.size() > 64) tab.resize(64);
+      }
+    }
+    std::fprintf(stderr, "[ws] open peer=%s client=%s host=%s forwarded=%s origin=%s ua=%s tab=%s\n", peer.c_str(),
                  clientIp.c_str(), req.hdr("host").c_str(), req.hdr("x-forwarded-host").c_str(), req.hdr("origin").c_str(),
-                 ua.c_str());
+                 ua.c_str(), tab.c_str());
     std::string peerHost = req.hdr("host");
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -475,11 +487,22 @@ void Server::client(int fd) {
     conn->peer = peer;
     conn->clientIp = clientIp;
     conn->ua = ua;
+    conn->tab = tab;
     conn->openedAt = wallMs();
     conn->seenAt = conn->openedAt;
     conn->wroteAt = conn->openedAt;
     {
       std::lock_guard<std::mutex> g(shared_->mu);
+      if (!tab.empty()) {
+        for (auto &old : shared_->clients) {
+          if (old->tab == tab && old->open) {
+            old->why = "replaced by a new socket from the same tab";
+            old->closeCode = 1001;
+            old->open = false;
+            if (old->fd >= 0) ::shutdown(old->fd, SHUT_RDWR);
+          }
+        }
+      }
       shared_->clients.push_back(conn);
     }
     if (wsOpen_) {
@@ -565,7 +588,7 @@ void Server::client(int fd) {
     // For an upgrade, Content-Length is absent and `rest` may already hold frames.
     if (need == 0 && !rest.empty()) takeFrames(rest);
     char tmp[4096];
-    int64_t nextPing = wallMs() + 22000;
+    int64_t nextPing = wallMs() + 20000;
     while (conn->open && run_) {
       short ev = POLLIN;
       {
@@ -607,10 +630,11 @@ void Server::client(int fd) {
       if (conn->open && wallMs() >= nextPing) {
         static const uint8_t ping[] = {'h', 'b'};
         sendWs(*conn, 0x9, ping, sizeof ping);
-        nextPing = wallMs() + 22000;
+        nextPing = wallMs() + 20000;
       }
-      // Two missed pings, not one quiet gap. 60s is more than twice the 22s ping.
-      if (conn->open && conn->seenAt && wallMs() - conn->seenAt > 60000) {
+      // A background tab can be throttled to about one timer a minute, and a
+      // proxy may swallow ping/pong. 180s still drops a socket that is really gone.
+      if (conn->open && conn->seenAt && wallMs() - conn->seenAt > 180000) {
         conn->why = "idle";
         conn->closeCode = 1001;
         break;

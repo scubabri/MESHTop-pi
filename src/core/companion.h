@@ -85,6 +85,8 @@ struct RMsg {
   std::vector<RxPath> paths;    // someone else's message: every copy your radio heard, and the route each took
   uint32_t pkt = 0;             // direct message: id of the packet it came in (to attach later copies)
   uint32_t post = 0;            // id of this outgoing message, stable across retries
+  std::string id;               // stable id for every browser to reconcile the same message
+  uint64_t rev = 0;             // bumps whenever this message is stored or its status changes
   int tries = 0;                // attempts started
   int tryMax = 0;               // configured max for this message
   int64_t rttMs = 0;            // round trip from the ACK, 0 if the radio did not say
@@ -309,6 +311,9 @@ class Companion {
 
   // messaging
   bool sendText(const std::string &convId, const std::string &text);
+  uint64_t chatRev = 0;  // last message revision; clients ask for anything newer over HTTP
+  // Demo only: record that a repeater repeated the latest own message in this conversation.
+  bool demoStampRepeat(const std::string &convId, const std::vector<std::string> &hops, float snr, int rssi);
   struct SendTrace {
     bool channel = false;
     int idx = -1;
@@ -425,6 +430,8 @@ class Companion {
   uint32_t postSeq_ = 1;
   RMsg *msgByPost(const std::string &convId, uint32_t post);
   void noteDelivery(Conv &c, RMsg &m);
+  void stamp(RMsg &m);
+  uint64_t msgUid_ = 1;
   void queueDm(Conv &c, RMsg &m);
   void simple(std::vector<uint8_t> bytes, const std::string &ok, const std::string &err, std::function<void()> onOk = nullptr);
   void pump();

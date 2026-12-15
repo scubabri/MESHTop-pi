@@ -77,6 +77,7 @@ const LIVE_NAMED = ["advert", "channel", "direct", "data", "path", "ack"];
 const LIVE_LABEL = { advert: "Advert", channel: "Channel", direct: "Direct", data: "Data", path: "Path/Trace", ack: "Ack" };
 let rawLog = [];
 let rawFrozen = null;
+let chatRev = 0;
 let rawSeq = 0;
 let rawClearAt = 0;
 let rawPaused = false;
@@ -84,16 +85,74 @@ let rawSrc = "all";
 let rawType = "all";
 let rawOpen = 0;
 
+function noteRev(m) {
+  const n = Number(m && m.rev) || 0;
+  if (n > chatRev) chatRev = n;
+}
+function dropMsg(id) {
+  if (!id || !S || !S.radio) return;
+  for (const c of S.radio.convs || []) c.msgs = (c.msgs || []).filter((m) => m.id !== id);
+  const hist = S.histories || {};
+  Object.keys(hist).forEach((k) => { hist[k] = (hist[k] || []).filter((m) => m.id !== id); });
+}
+function placeMsg(m) {
+  if (!m || !S) return;
+  noteRev(m);
+  S.radio = S.radio || {};
+  S.radio.convs = S.radio.convs || [];
+  S.histories = S.histories || {};
+  let conv = S.radio.convs.find((c) => c.id === m.conv);
+  if (!conv && m.conv) {
+    conv = { id: m.conv, title: m.title || "", channel: !!m.channel, msgs: [] };
+    S.radio.convs.push(conv);
+  }
+  const same = (x) => (m.id && x.id === m.id) || (!m.id && Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
+  if (conv) {
+    conv.msgs = conv.msgs || [];
+    const i = conv.msgs.findIndex(same);
+    if (i >= 0) conv.msgs[i] = Object.assign({}, conv.msgs[i], m);
+    else conv.msgs.push(m);
+  }
+  const title = String(m.title || (conv && conv.title) || "");
+  const key = title.replace(/^#/, "").toLowerCase();
+  if (key) {
+    const arr = S.histories[key] || S.histories[title] || [];
+    const j = arr.findIndex(same);
+    if (j >= 0) arr[j] = Object.assign({}, arr[j], m);
+    else arr.push(m);
+    S.histories[key] = arr;
+    if (title && title !== key) S.histories[title] = arr;
+  }
+  if (msgAct && m.id && msgAct.id === m.id) openMsgAct(Object.assign({}, msgAct, m), !!(m.channel || (conv && conv.channel)));
+}
 function send(op) {
   const body = JSON.stringify(op);
   // Channel and direct messages must not ride the live socket. A backed-up
   // stream was dropping them with no error. HTTP answers ok or the reason.
+  // The stored message comes back in the response so this tab can draw it
+  // before the broadcast reaches the other browsers.
   if (op && op.op === "send") {
+    const pending = {
+      id: "pending-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      conv: op.conv, channel: String(op.conv || "").indexOf("c:") === 0,
+      who: (S && S.radio && S.radio.selfName) || "me", text: op.text || "", mine: true,
+      ts: Date.now(), status: 1, pending: true
+    };
+    placeMsg(pending);
+    requestPaint();
     fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json", "X-MESHtop": "1" }, body })
-      .then((res) => res.json().catch(() => ({})).then((j) => {
-        if (!res.ok || (j && j.ok === false)) toast((j && j.error) || "Couldn't send that", "");
-      }))
-      .catch(() => toast("Couldn't send that", ""));
+      .then((res) => res.json().catch(() => ({})).then((j) => ({ res, j })))
+      .then(({ res, j }) => {
+        dropMsg(pending.id);
+        if (!res.ok || (j && j.ok === false)) {
+          toast((j && j.error) || "Couldn't send that", "");
+          requestPaint();
+          return;
+        }
+        if (j && j.msg) placeMsg(j.msg);
+        requestPaint();
+      })
+      .catch(() => { dropMsg(pending.id); toast("Couldn't send that", ""); requestPaint(); });
     return;
   }
   const socketLive = ws && ws.readyState === 1 && link === "live" && ws.bufferedAmount < 65536;
@@ -268,30 +327,8 @@ function apply(msg) {
   }
   if (msg.t === "chat") {
     if (!S) return;
-    S.radio = S.radio || {};
-    S.radio.convs = S.radio.convs || [];
-    S.histories = S.histories || {};
-    for (const m of msg.items || []) {
-      let conv = S.radio.convs.find((c) => c.id === m.conv);
-      if (!conv) {
-        conv = { id: m.conv, title: m.title || "", channel: !!m.channel, msgs: [] };
-        S.radio.convs.push(conv);
-      }
-      conv.msgs = conv.msgs || [];
-      const i = conv.msgs.findIndex((x) => Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
-      if (i >= 0) conv.msgs[i] = Object.assign({}, conv.msgs[i], m);
-      else conv.msgs.push(m);
-      const title = String(m.title || "");
-      const key = title.replace(/^#/, "").toLowerCase();
-      if (key) {
-        const arr = S.histories[key] || S.histories[title] || [];
-        const j = arr.findIndex((x) => Number(x.ts) === Number(m.ts) && x.who === m.who && x.text === m.text && !!x.mine === !!m.mine);
-        if (j >= 0) arr[j] = Object.assign({}, arr[j], m);
-        else arr.push(m);
-        S.histories[key] = arr;
-        if (title && title !== key) S.histories[title] = arr;
-      }
-    }
+    for (const m of msg.items || []) placeMsg(m);
+    if (Number(msg.rev) > chatRev) chatRev = Number(msg.rev);
     paintChrome();
     requestPaint();
     return;
@@ -3362,7 +3399,7 @@ function openMsgAct(m, channel) {
     slot.hidden = false;
     const walked = resolveOrdered((m.paths && m.paths[0] && m.paths[0].hops) || [], true);
     slot.innerHTML = "<ol class='trace-ol' id='msgpathlist'>" + walked.map((h) => "<li>" + esc(hopRow(h)) + "</li>").join("") + "</ol>" +
-      "<button type='button' class='btn act' id='msgdraw'>Show on map</button>";
+      "<button type='button' class='set-row' id='msgdraw'>Show on map</button>";
     const draw = document.getElementById("msgdraw");
     if (draw) draw.onclick = () => enterPathView({
       kind: "Message path", who: m.who || "Sender", hops: (m.paths && m.paths[0] && m.paths[0].hops) || [],
@@ -5803,6 +5840,19 @@ function pullNodes(force) {
   nodeRevSeen = rev;
   fetch("/api/nodes", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => { nodeRevSeen = -1; });
 }
+function tabToken() {
+  try {
+    let t = sessionStorage.getItem("meshtop-tab");
+    if (!t) {
+      t = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      sessionStorage.setItem("meshtop-tab", t);
+    }
+    return t;
+  } catch (e) { return "tab"; }
+}
+function pullGap() {
+  fetch("/api/gap?since=" + chatRev, { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => { if (j) apply(j); }).catch(() => {});
+}
 function closeSocket() {
   const old = ws;
   ws = null;
@@ -5821,7 +5871,7 @@ function connect() {
   closeSocket();
   const proto = location.protocol === "https:" ? "wss" : "ws";
   let sock;
-  try { sock = new WebSocket(proto + "://" + location.host + "/ws"); }
+  try { sock = new WebSocket(proto + "://" + location.host + "/ws?tab=" + encodeURIComponent(tabToken())); }
   catch (e) { wsOpening = false; link = "reconnecting"; startPoll(); scheduleConnect(); return; }
   ws = sock;
   wsStarted = Date.now();
@@ -5835,6 +5885,7 @@ function connect() {
     wsNote = "open " + page;
     link = "live";
     stopPoll();
+    pullGap();
     if (S) paintChrome();
   };
   sock.onmessage = (ev) => {
@@ -5898,6 +5949,9 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("focus", wakeSocket);
 window.addEventListener("online", wakeSocket);
 setInterval(() => {
+  if (ws && ws.readyState === 1) send({ op: "hb" });
+}, 20000);
+setInterval(() => {
   // A quiet stretch is not a disconnect. Pings are not delivered as messages,
   // and a backgrounded phone tab freezes timers. Only a closed socket reconnects.
   if (!wsOpening && (!ws || ws.readyState > 1)) {
@@ -5919,6 +5973,10 @@ async function boot() {
   const nr = await fetch("/api/nodes", { cache: "no-store" });
   if (nr.ok) apply(await nr.json());
   via = "ws";
+  const walkRev = (list) => { for (const m of list || []) noteRev(m); };
+  for (const c of (S.radio && S.radio.convs) || []) walkRev(c.msgs);
+  for (const k of Object.keys(S.histories || {})) walkRev(S.histories[k]);
+  if (Number(S.chatRev) > chatRev) chatRev = Number(S.chatRev);
   connect();
 }
 $("#loginForm").onsubmit = async (ev) => {

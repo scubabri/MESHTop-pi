@@ -663,6 +663,8 @@ static st::ChatLine chatLineFrom(const st::Conv &c, const st::RMsg &m, bool with
   return l;
 }
 static void fillRadioMsg(Json &e, const st::RMsg &m) {
+  e["id"] = Json::str(m.id);
+  e["rev"] = Json::integer((long long)m.rev);
   e["who"] = Json::str(m.who);
   e["text"] = Json::str(m.text);
   e["ts"] = Json::integer(m.ts);
@@ -742,6 +744,7 @@ static Json radioJson(bool withMsgs) {
     o["device"] = Json::str("");
     o["deviceShort"] = Json::str("");
   }
+  {
   Json contacts = Json::arr();
   for (auto &c : radio.contacts) {
     Json e = Json::obj();
@@ -771,6 +774,8 @@ static Json radioJson(bool withMsgs) {
     contacts.push(std::move(e));
   }
   o["contacts"] = std::move(contacts);
+  }
+  if (withMsgs) {
   Json heard = Json::arr();
   for (auto &d : radio.discovered) {
     if (radio.contactByPrefix(d.key)) continue;
@@ -783,13 +788,14 @@ static Json radioJson(bool withMsgs) {
     heard.push(std::move(e));
   }
   o["discovered"] = std::move(heard);
+  }
   Json chans = Json::arr();
   for (auto &c : radio.channels) {
     Json e = Json::obj();
     e["idx"] = Json::integer(c.idx);
     e["name"] = Json::str(c.name);
     e["kind"] = Json::integer((int)c.kind);
-    e["share"] = Json::str(c.shareLink());
+    if (withMsgs) e["share"] = Json::str(c.shareLink());
     chans.push(std::move(e));
   }
   o["channels"] = std::move(chans);
@@ -866,6 +872,7 @@ static Json radioJson(bool withMsgs) {
   path["back"] = std::move(back);
   path["foundAt"] = Json::integer(radio.pathDisc.foundAt);
   o["path"] = std::move(path);
+  if (withMsgs) {
   Json remote = Json::obj();
   for (auto &kv : radio.remote) {
     Json e = Json::obj();
@@ -896,6 +903,7 @@ static Json radioJson(bool withMsgs) {
     remote[kv.first] = std::move(e);
   }
   o["remote"] = std::move(remote);
+  }
   Json stj = Json::obj();
   stj["battMv"] = Json::integer(radio.stats.battMv);
   stj["uptime"] = Json::integer(radio.stats.upSecs);
@@ -1033,19 +1041,21 @@ static Json buildState(bool full) {
   o["weather"] = weather::statusJson(wallMs());
   o["noiseKnown"] = Json::boolean(radio.stats.radio && radio.stats.noiseValid);
   o["noiseFloor"] = radio.stats.noiseValid ? Json::integer(radio.stats.noiseFloor) : Json::nul();
-  Json sig = Json::arr();
-  size_t sigFrom = model.sig.size() > 60 ? model.sig.size() - 60 : 0;
-  for (size_t i = sigFrom; i < model.sig.size(); i++) {
-    auto &s = model.sig[i];
-    Json e = Json::obj();
-    e["ts"] = Json::integer(s.ts);
-    e["rssi"] = Json::integer(s.rssi);
-    e["snr"] = s.hasSnr ? Json::num(s.snr) : Json::nul();
-    e["noise"] = s.hasNoise ? Json::integer(s.noise) : Json::nul();
-    e["key"] = Json::str(s.key);
-    sig.push(std::move(e));
+  if (full) {
+    Json sig = Json::arr();
+    size_t sigFrom = model.sig.size() > 60 ? model.sig.size() - 60 : 0;
+    for (size_t i = sigFrom; i < model.sig.size(); i++) {
+      auto &s = model.sig[i];
+      Json e = Json::obj();
+      e["ts"] = Json::integer(s.ts);
+      e["rssi"] = Json::integer(s.rssi);
+      e["snr"] = s.hasSnr ? Json::num(s.snr) : Json::nul();
+      e["noise"] = s.hasNoise ? Json::integer(s.noise) : Json::nul();
+      e["key"] = Json::str(s.key);
+      sig.push(std::move(e));
+    }
+    o["sig"] = std::move(sig);
   }
-  o["sig"] = std::move(sig);
   Json groups = Json::arr();
   for (int i = 0; i < st::G_COUNT; i++) groups.push(Json::boolean(model.groupOn[i]));
   o["groups"] = std::move(groups);
@@ -1085,6 +1095,7 @@ static Json buildState(bool full) {
       if (cv && !cv->msgs.empty()) {
         auto &m = cv->msgs.back();
         last = m.text;
+        if (!full && last.size() > 48) last.resize(48);
         who = m.who;
         ts = m.ts;
         n = (int)cv->msgs.size();
@@ -1103,7 +1114,12 @@ static Json buildState(bool full) {
       e["hash"] = Json::str(cv.title);
       e["name"] = Json::str(cv.title.empty() ? (cv.chIdx == 0 ? "Public" : "Channel " + std::to_string(cv.chIdx)) : cv.title);
       e["idx"] = Json::integer(cv.chIdx);
-      e["last"] = Json::str(cv.msgs.empty() ? "" : cv.msgs.back().text);
+      e["last"] = Json::str([&] {
+        if (cv.msgs.empty()) return std::string();
+        std::string t = cv.msgs.back().text;
+        if (!full && t.size() > 48) t.resize(48);
+        return t;
+      }());
       e["who"] = Json::str(cv.msgs.empty() ? "" : cv.msgs.back().who);
       e["count"] = Json::integer((int)cv.msgs.size());
       e["ts"] = Json::integer(cv.lastTs);
@@ -1116,7 +1132,11 @@ static Json buildState(bool full) {
       Json e = Json::obj();
       e["hash"] = Json::str(c.hash);
       e["name"] = Json::str(c.name);
-      e["last"] = Json::str(c.last);
+      e["last"] = Json::str([&] {
+        std::string t = c.last;
+        if (!full && t.size() > 48) t.resize(48);
+        return t;
+      }());
       e["who"] = Json::str(c.who);
       e["count"] = Json::integer(c.count);
       e["ts"] = Json::integer(c.ts);
@@ -1158,6 +1178,39 @@ static Json buildState(bool full) {
     if (alerts.a.size() >= 20) break;
   }
   o["alerts"] = std::move(alerts);
+  if (!full) {
+    o["radio"] = radioJson(false);
+    o["compact"] = Json::boolean(true);
+    time_t sec = (time_t)(wallMs() / 1000);
+    std::tm g{};
+    localtime_r(&sec, &g);
+    char clk[16];
+    std::snprintf(clk, sizeof clk, "%02d:%02d:%02d", g.tm_hour, g.tm_min, g.tm_sec);
+    o["clock"] = Json::str(clk);
+    o["chatRev"] = Json::integer((long long)radio.chatRev);
+    o["nodeRev"] = Json::integer((long long)nodeRev);
+    Json sent = Json::obj();
+    sent["channel"] = Json::boolean(radio.lastSend.channel);
+    sent["idx"] = Json::integer(radio.lastSend.idx);
+    sent["name"] = Json::str(radio.lastSend.name);
+    sent["len"] = Json::integer(radio.lastSend.len);
+    sent["result"] = Json::str(radio.lastSend.result);
+    if (usingFake) {
+      sent["radioIdx"] = Json::integer(fake.lastChIdx);
+      sent["radioLen"] = Json::integer(fake.lastChLen);
+    }
+    o["lastSend"] = std::move(sent);
+    Json ts = Json::arr();
+    for (auto &t : toasts) {
+      Json e = Json::obj();
+      e["text"] = Json::str(t.text);
+      e["ok"] = Json::boolean(t.ok);
+      e["ts"] = Json::integer(t.ts);
+      ts.push(std::move(e));
+    }
+    o["toasts"] = std::move(ts);
+    return o;
+  }
   Json cards = Json::arr();
   for (auto &c : model.myCards) {
     Json e = Json::obj();
@@ -1318,7 +1371,8 @@ static std::string chatDelta() {
       r.key = c.id + "|" + std::to_string(m.ts) + "|" + m.who + "|" + (m.mine ? "1" : "0") + "|" + m.text;
       r.fp = std::to_string((int)m.status) + ":" + std::to_string(m.heard.size()) + ":" + std::to_string(m.tries) + ":" +
              std::to_string(m.rttMs) + ":" + std::to_string(m.hops) + ":" + std::to_string(m.paths.size()) + ":" +
-             std::to_string(m.attempts.size()) + ":" + (m.attempts.empty() ? "" : m.attempts.back().result);
+             std::to_string(m.attempts.size()) + ":" + (m.attempts.empty() ? "" : m.attempts.back().result) + ":" +
+             std::to_string(m.rev);
       auto it = chatSeen.find(r.key);
       r.changed = chatPrimed && (it == chatSeen.end() || it->second != r.fp);
       if (r.changed) {
@@ -1548,6 +1602,7 @@ static void wxPump(int64_t now) {
 
 static void handleCmd(const Json &j) {
   std::string op = j.strv("op");
+  if (op == "hb") return;
   if (op == "source") {
     setSource(j.strv("mode", "both"));
     return;
@@ -1773,7 +1828,22 @@ static void handleCmd(const Json &j) {
     }
     bool ok = radio.sendText(id, j.strv("text"));
     if (!ok) toast(false, "Couldn't send that");
-    cmdReply = ok ? "{\"ok\":true}" : std::string("{\"ok\":false,\"error\":\"") + (radio.lastSend.result.empty() ? "Couldn't send that" : radio.lastSend.result) + "\"}";
+    if (!ok) {
+      cmdReply = std::string("{\"ok\":false,\"error\":\"") + (radio.lastSend.result.empty() ? "Couldn't send that" : radio.lastSend.result) + "\"}";
+      return;
+    }
+    Json reply = Json::obj();
+    reply["ok"] = Json::boolean(true);
+    if (st::Conv *c = radio.conv(id))
+      if (!c->msgs.empty()) {
+        Json m = Json::obj();
+        fillRadioMsg(m, c->msgs.back());
+        m["conv"] = Json::str(c->id);
+        m["title"] = Json::str(c->title);
+        m["channel"] = Json::boolean(c->isChannel);
+        reply["msg"] = std::move(m);
+      }
+    cmdReply = reply.dump();
     return;
   }
   if (op == "markread") {
@@ -2101,6 +2171,25 @@ static void handleCmd(const Json &j) {
     publish(true);
     return;
   }
+  if (op == "injectrepeat" && model.cfg.demo) {
+    std::vector<std::string> hops;
+    const Json *a = j.find("hops");
+    if (a && a->isArr())
+      for (auto &x : a->a)
+        if (x.isStr()) hops.push_back(x.s);
+    if (hops.empty()) hops = {"11", "44"};
+    std::string id = j.strv("conv");
+    if (id.empty()) {
+      for (auto &c : radio.convs)
+        if (c.isChannel) {
+          for (auto &m : c.msgs)
+            if (m.mine) id = c.id;
+        }
+    }
+    if (!radio.demoStampRepeat(id, hops, (float)j.numv("snr", 6.5), j.intv("rssi", -81)))
+      toast(false, "No outgoing message to mark");
+    return;
+  }
   if (op == "scopehint" && model.cfg.demo) {
     std::string s = j.strv("state");
     if (s == "offline") {
@@ -2415,6 +2504,29 @@ static bool handleHttp(const http::Request &req, http::Response &resp) {
     resp.body = "{\"wsClients\":" + std::to_string(s.clients) + ",\"wsConnects\":" + std::to_string(s.connects) +
                 ",\"wsDisconnects\":" + std::to_string(s.disconnects) + ",\"wsDroppedFrames\":" + std::to_string(s.droppedFrames) +
                 ",\"wsPath\":\"/ws\"}";
+    return true;
+  }
+  if (req.path == "/api/gap") {
+    long long since = 0;
+    auto at = req.query.find("since=");
+    if (at != std::string::npos) since = std::atoll(req.query.c_str() + at + 6);
+    Json items = Json::arr();
+    for (auto &c : radio.convs)
+      for (auto &m : c.msgs) {
+        if ((long long)m.rev <= since) continue;
+        Json e = Json::obj();
+        fillRadioMsg(e, m);
+        e["conv"] = Json::str(c.id);
+        e["title"] = Json::str(c.title);
+        e["channel"] = Json::boolean(c.isChannel);
+        items.push(std::move(e));
+      }
+    Json o = Json::obj();
+    o["t"] = Json::str("chat");
+    o["rev"] = Json::integer((long long)radio.chatRev);
+    o["items"] = std::move(items);
+    resp.type = "application/json";
+    resp.body = o.dump();
     return true;
   }
   if (req.path == "/api/state") {

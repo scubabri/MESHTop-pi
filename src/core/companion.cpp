@@ -232,6 +232,7 @@ void Companion::disconnected() {
   if (state != R_OFF) setState(R_CONNECTING, "Radio disconnected, reconnecting...");
 }
 
+static void logSend(bool channel, int idx, const std::string &name, int len, const std::string &result);
 void Companion::tick() {
   int64_t t = now();
   if (discovery.running && t >= discovery.until) {
@@ -260,6 +261,7 @@ void Companion::tick() {
       if (Conv *cv = conv(c.convId))
         if (c.msgIndex < cv->msgs.size()) {
           cv->msgs[c.msgIndex].status = MS_FAILED;
+          logSend(true, cv->chIdx, cv->title, (int)cv->msgs[c.msgIndex].text.size(), "err:no answer");
           noteDelivery(*cv, cv->msgs[c.msgIndex]);
         }
     if (c.kind == K_SEND_DM)
@@ -436,6 +438,7 @@ void Companion::markRead(const std::string &id) {
 void Companion::addIncoming(Conv &c, RMsg m) {
   c.lastTs = std::max(c.lastTs, m.ts);
   c.msgs.push_back(m);
+  stamp(c.msgs.back());
   if (onStore) onStore(c, c.msgs.back());
   if (c.msgs.size() > 100) c.msgs.erase(c.msgs.begin());
   c.unread++;
@@ -494,9 +497,20 @@ RMsg *Companion::msgByPost(const std::string &convId, uint32_t post) {
     if (m.post == post) return &m;
   return nullptr;
 }
+void Companion::stamp(RMsg &m) {
+  if (m.id.empty()) m.id = std::to_string(msgUid_++);
+  m.rev = ++chatRev;
+}
 void Companion::noteDelivery(Conv &c, RMsg &m) {
+  stamp(m);
   if (onDelivery) onDelivery(c, m);
   if (onChange) onChange();
+}
+static void logSend(bool channel, int idx, const std::string &name, int len, const std::string &result) {
+  if (channel)
+    std::fprintf(stderr, "[send] channel=%d name=%s len=%d result=%s\n", idx, name.c_str(), len, result.c_str());
+  else
+    std::fprintf(stderr, "[send] dm=%s len=%d result=%s\n", name.c_str(), len, result.c_str());
 }
 void Companion::queueDm(Conv &c, RMsg &m) {
   int max = m.tryMax > 0 ? m.tryMax : clampDmTries(dmMaxTries);
@@ -505,6 +519,7 @@ void Companion::queueDm(Conv &c, RMsg &m) {
     if (m.status != MS_DELIVERED) {
       if (!m.attempts.empty() && m.attempts.back().result == "sending") m.attempts.back().result = "timed out";
       m.status = MS_FAILED;
+      logSend(false, -1, c.title, (int)m.text.size(), "err:timed out");
     }
     m.ackDeadline = 0;
     noteDelivery(c, m);
@@ -589,6 +604,7 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   }
   c->msgs.push_back(m);
   c->lastTs = m.ts;
+  stamp(c->msgs.back());
   if (onStore) onStore(*c, c->msgs.back());
   if (!c->isChannel) {
     queueDm(*c, c->msgs.back());
@@ -606,6 +622,44 @@ bool Companion::sendText(const std::string &convId, const std::string &text0) {
   note("queued", c->chIdx, c->title, true);
   if (onChange) onChange();
   return true;
+}
+bool Companion::demoStampRepeat(const std::string &convId, const std::vector<std::string> &hops, float snr, int rssi) {
+  Conv *c = conv(convId);
+  if (!c) return false;
+  for (int i = (int)c->msgs.size() - 1; i >= 0; --i) {
+    RMsg &m = c->msgs[i];
+    if (!m.mine) continue;
+    RxPath p;
+    p.hops = hops;
+    p.snr = snr;
+    p.rssi = rssi;
+    p.hashBytes = hops.empty() ? 1 : (int)((hops[0].size() + 1) / 2);
+    if (p.hashBytes < 1) p.hashBytes = 1;
+    p.at = now();
+    addPath(m, p);
+    m.hasSnr = true;
+    m.snr = snr;
+    m.hasRssi = true;
+    m.rssi = rssi;
+    m.hops = (int)hops.size();
+    m.hashBytes = p.hashBytes;
+    if (!hops.empty()) {
+      Repeat r;
+      r.hop = hops.back();
+      r.hops = (int)hops.size();
+      r.snr = snr;
+      r.rssi = rssi;
+      r.at = p.at;
+      bool dup = false;
+      for (auto &h : m.heard)
+        if (h.hop == r.hop) dup = true;
+      if (!dup) m.heard.push_back(r);
+    }
+    if (m.status == MS_SENDING) m.status = MS_SENT;
+    noteDelivery(*c, m);
+    return true;
+  }
+  return false;
 }
 void Companion::noteDemoChannel(int idx, const std::string &name, RMsg m) {
   addIncoming(channelConv(idx, name), m);
@@ -1709,6 +1763,17 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
           r.rssi = rssi;
           r.at = t;
           m.heard.push_back(r);
+          addPath(m, rp);
+          m.hasSnr = true;
+          m.snr = snr;
+          m.hasRssi = true;
+          m.rssi = rssi;
+          if (hops > m.hops) m.hops = hops;
+          if (m.hashBytes <= 0) m.hashBytes = hsz;
+          if (stats.radio && stats.noiseValid) {
+            m.hasNoise = true;
+            m.noiseFloor = stats.noiseFloor;
+          }
           if (m.status == MS_SENDING) m.status = MS_SENT;
           noteDelivery(*c, m);
           return;
@@ -1808,6 +1873,7 @@ void Companion::frame(const uint8_t *d, size_t n) {
                 m.attempts.back().result = "acked";
                 m.attempts.back().rttMs = m.rttMs;
               }
+              logSend(false, -1, c.title, (int)m.text.size(), "ok");
               noteDelivery(c, m);
             }
       }
@@ -2288,8 +2354,10 @@ void Companion::frame(const uint8_t *d, size_t n) {
       if (c.kind == K_SEND_CH)
         if (Conv *cv = conv(c.convId))
           if (c.msgIndex < cv->msgs.size()) {
-            cv->msgs[c.msgIndex].status = code == RESP_OK ? MS_SENT : MS_FAILED;
-            noteDelivery(*cv, cv->msgs[c.msgIndex]);
+            auto &msg = cv->msgs[c.msgIndex];
+            msg.status = code == RESP_OK ? MS_SENT : MS_FAILED;
+            logSend(true, cv->chIdx, cv->title, (int)msg.text.size(), code == RESP_OK ? "ok" : "err:radio refused");
+            noteDelivery(*cv, msg);
           }
       if (c.kind == K_SEND_DM && code == RESP_ERR)
         if (Conv *cv = conv(c.convId))
