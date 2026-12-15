@@ -3903,9 +3903,17 @@ function channelSettingsHtml(r, conv) {
     "<button type='button' class='set-row danger' id='chandrop'>Delete message history</button></div>";
 }
 function regionCodes() {
-  const raw = S && S.settings ? S.settings.regionCodes : "";
-  if (raw == null) return ["*", "imw", "ut", "wf", "wd-ut"];
-  return String(raw).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const raw = S && S.settings ? S.settings.regionCodes : "*";
+  const list = String(raw == null ? "*" : raw).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (list.indexOf("*") < 0) list.unshift("*");
+  return list;
+}
+function regionSuggestions() {
+  const sc = (S && S.scope) || {};
+  if (!sc.reachable || sc.state === "off" || sc.state === "offline") return [];
+  const have = {};
+  regionCodes().forEach((c) => { have[c] = 1; });
+  return (S.regionSuggest || []).filter((c) => c && c !== "*" && !have[c]);
 }
 function regionSupported() {
   const r = (S && S.radio) || {};
@@ -3956,11 +3964,10 @@ function wireComposer(form) {
 function regionNote() {
   const r = (S && S.radio) || {};
   const fw = Number(r.fwCode) || 0;
-  if (!radioLinked(r)) return "Connect the companion radio. These controls stay off until it reports a firmware that understands region scopes.";
-  if (fw > 0 && fw < 8) return "This radio's firmware does not support region scopes. Nothing is sent.";
-  if (fw >= 12) return "Stored on the radio when you pick a default. A channel can override it. * is unscoped. Firmware code " + fw + ".";
-  if (fw >= 11) return "The default is stored on the radio. Forcing one channel unscoped while a default is set needs firmware code 12. Firmware code " + fw + ".";
-  return "Firmware code " + fw + " is older than 1.15, so the default stays on the Pi and is applied to each flood. It is not stored on the radio.";
+  if (!radioLinked(r)) return "Connect the radio to change this.";
+  if (fw > 0 && fw < 8) return "This firmware does not support region scopes.";
+  if (fw >= 11) return "Default is stored on the radio.";
+  return "Kept on the Pi and applied to each flood.";
 }
 function scopeChoices(current, includeFollow) {
   const codes = regionCodes().filter((c) => c !== "*");
@@ -3979,15 +3986,20 @@ function regionSettingsCard() {
   const codes = regionCodes();
   const opts = "<option value=''" + (cur ? "" : " selected") + ">None</option><option value='*'" + (cur === "*" ? " selected" : "") + ">Unscoped</option>" +
     codes.filter((c) => c !== "*").map((c) => "<option value='" + esc(c) + "'" + (cur === c ? " selected" : "") + ">" + esc(c) + "</option>").join("");
-  const chips = codes.map((c) => "<span class='chip'>" + esc(c) +
-    (ok && c !== "" ? " <button type='button' class='btn act' data-rmregion='" + esc(c) + "'>Remove</button>" : "") + "</span>").join("");
+  const chips = codes.map((c) => "<span class='region-pill'>" + esc(c) +
+    (ok && c !== "*" ? "<button type='button' class='x' data-rmregion='" + esc(c) + "' aria-label='Remove " + esc(c) + "'>×</button>" : "") +
+    "</span>").join("");
+  const sug = regionSuggestions();
+  const sugHtml = sug.length ? "<div class='region-suggest'><span class='small'>Suggested nearby</span>" +
+    sug.map((c) => "<button type='button' class='region-pill suggest' data-addregion='" + esc(c) + "'>" + esc(c) + "</button>").join("") +
+    "</div>" : "";
   return "<section class='card set-sec' id='sec-region'><h2>Region scope</h2>" +
-    "<p class='small'>Flood region for channels that don't set their own, and for the first direct message to a contact. Codes are lowercase. * is unscoped. This is not the map area.</p>" +
+    "<p class='small'>Flood region for channels without their own scope, and the first direct message.</p>" +
     "<p class='small'>" + esc(regionNote()) + "</p>" +
     "<label>Default<select id='regiondefault'" + (ok ? "" : " disabled") + ">" + opts + "</select></label>" +
-    "<div class='region-codes'>" + (chips || "<span class='small'>No codes yet.</span>") + "</div>" +
-    "<form id='regionadd' class='row'><input name='code' placeholder='Add a code' maxlength='30'" + (ok ? "" : " disabled") + ">" +
-    "<button type='submit' class='btn act'" + (ok ? "" : " disabled") + ">Add</button></form></section>";
+    "<div class='region-codes'>" + chips + "</div>" +
+    "<form id='regionadd' class='row region-add'><input name='code' placeholder='Add a code' maxlength='30'" + (ok ? "" : " disabled") + ">" +
+    "<button type='submit' class='btn act'" + (ok ? "" : " disabled") + ">Add</button></form>" + sugHtml + "</section>";
 }
 function meshChats(r) {
   const wantCh = meshTab === "channels" || screen === "channels";
@@ -5406,10 +5418,20 @@ function renderSettings() {
   };
   document.querySelectorAll("[data-rmregion]").forEach((b) => b.onclick = () => {
     const code = b.dataset.rmregion;
+    if (!code || code === "*") return;
     if (!S.settings) S.settings = {};
     S.settings.regionCodes = regionCodes().filter((c) => c !== code).join(",");
     if ((S.settings.regionDefault || "") === code) S.settings.regionDefault = "";
     send({ op: "region", action: "remove", code: code });
+    renderSettings();
+  });
+  document.querySelectorAll("[data-addregion]").forEach((b) => b.onclick = () => {
+    const code = b.dataset.addregion;
+    if (!code || code === "*") return;
+    if (!S.settings) S.settings = {};
+    const have = regionCodes();
+    if (have.indexOf(code) < 0) S.settings.regionCodes = have.concat([code]).join(",");
+    send({ op: "region", action: "add", code: code });
     renderSettings();
   });
   const regionAdd = document.getElementById("regionadd");

@@ -36,6 +36,9 @@ struct Node {
   bool heardRadio = false;   // an advert or an unambiguous hop on a packet this radio received
   bool radioAdvert = false;  // an advert frame from the companion radio, not the contact list
   bool fromScope = false;
+  // Repeater/room flood scopes seen in a CoreScope directory row. Comma-separated
+  // lowercase codes, no '*'. Empty when the directory did not say.
+  std::string floodScopes;
 };
 
 struct Observer {
@@ -172,9 +175,10 @@ struct Settings {
   std::string mutedChannels;  // comma list of channel names that never alert (CoreScope chatter and your radio alike)
   std::string blockedSenders; // comma list of sender names hidden in Chatter and Mesh on every browser
   // Flood region scopes (MeshCore transport codes). Codes are lowercase.
-  // "*" is unscoped. regionDefault "" is None. regionChannels is name=code pairs
-  // separated by '|'; a missing name follows regionDefault.
-  std::string regionCodes = "*,imw,ut,wf,wd-ut";
+  // "*" is unscoped and always kept. A missing settings key starts as just "*".
+  // A saved regionCodes value, including an older list, is left as stored.
+  // regionDefault "" is None. regionChannels is name=code pairs separated by '|'.
+  std::string regionCodes = "*";
   std::string regionDefault;
   std::string regionChannels;
 };
@@ -271,6 +275,7 @@ class Model {
   void noteScope(const std::string &key, int64_t now);
   // Directory last_seen. Does not set last, heardRadio, or scopeLast, and does not wait on the network.
   void noteDirSeen(const std::string &key, int64_t when);
+  void noteFloodScopes(const std::string &key, const std::string &scopes);
   void setObservers(std::vector<Observer> obs);
   Observer *findObserver(const std::string &id);
   Node *findByName(const std::string &q);

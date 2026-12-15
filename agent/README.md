@@ -19,4 +19,4 @@ The companion protocol, from current MeshCore firmware:
 - Firmware code 12+ accepts `[54, 1]` to force that one send unscoped even when a default is stored.
 - A per-channel scope is not stored on the radio (the firmware still has a TODO for that). The app keeps it and sends command 54 before each of that channel's messages. Channels with no scope, and the first direct message to a contact, use the default.
 
-Older firmware gets no scope command. The controls stay disabled. A named scope shortens the text cap from 150 to 140 characters.
+Older firmware gets no scope command. The controls stay disabled. A named scope shortens the text cap from 150 to 140 characters. A fresh install's code list is `*` only, plus the radio's stored default (firmware code 11+) and any channel override. A saved list is left as it is. `*` cannot be removed. When CoreScope is reachable, nearby repeater scopes can be offered as suggestions; they are never selected on their own, and nothing is suggested while CoreScope is off or offline.

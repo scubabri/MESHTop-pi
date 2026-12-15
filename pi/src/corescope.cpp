@@ -583,6 +583,56 @@ static void strList(const Json *v, std::vector<std::string> &out) {
   }
 }
 
+static std::string normScopeToken(std::string s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '#')) s.erase(s.begin());
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  for (char &c : s)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  if (s.empty() || s == "*" || s.size() > 30) return "";
+  if (s.front() == '-' || s.back() == '-') return "";
+  for (char c : s) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    if (!ok) return "";
+  }
+  return s;
+}
+static void addScopeToken(std::string &out, const std::string &raw) {
+  std::string piece;
+  auto flush = [&] {
+    std::string code = normScopeToken(piece);
+    piece.clear();
+    if (code.empty()) return;
+    size_t at = 0;
+    while (at <= out.size()) {
+      size_t comma = out.find(',', at);
+      std::string one = out.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+      if (one == code) return;
+      if (comma == std::string::npos) break;
+      at = comma + 1;
+    }
+    if (!out.empty()) out.push_back(',');
+    out += code;
+  };
+  for (char c : raw) {
+    if (c == ',' || c == ' ' || c == ';' || c == '|') flush();
+    else piece.push_back(c);
+  }
+  flush();
+}
+static std::string scopesFrom(const Json &o) {
+  std::string out;
+  addScopeToken(out, js(o, "default_scope"));
+  addScopeToken(out, js(o, "configured_scope"));
+  const Json *cfg = o.find("configured_scope");
+  if (cfg && cfg->isArr())
+    for (auto &e : cfg->a)
+      if (e.isStr()) addScopeToken(out, e.s);
+  const Json *decl = o.find("declared_regions");
+  if (decl && decl->isArr())
+    for (auto &e : decl->a)
+      if (e.isStr()) addScopeToken(out, e.s);
+  return out;
+}
 static st::Node nodeFrom(const Json &o) {
   st::Node n;
   std::string key = js(o, "public_key");
@@ -600,6 +650,7 @@ static st::Node nodeFrom(const Json &o) {
   n.last = std::max(jt(o, "last_heard"), jt(o, "last_seen"));
   std::string role = js(o, "role");
   n.role = st::parseRole(role);
+  if (n.role == st::ROLE_REPEATER || n.role == st::ROLE_ROOM) n.floodScopes = scopesFrom(o);
   return n;
 }
 

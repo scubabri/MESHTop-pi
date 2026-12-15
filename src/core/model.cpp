@@ -176,6 +176,12 @@ int64_t Model::heardStamp(const std::string &key0, int64_t raw) {
 
 void Model::forgetHeardStamps() { heardRaw_.clear(); }
 
+void Model::noteFloodScopes(const std::string &key0, const std::string &scopes) {
+  if (scopes.empty()) return;
+  Node *n = findKey(lower(key0));
+  if (!n || n->floodScopes == scopes) return;
+  n->floodScopes = scopes;
+}
 void Model::noteDirSeen(const std::string &key0, int64_t when) {
   if (when <= 0) return;
   Node *n = findKey(lower(key0));

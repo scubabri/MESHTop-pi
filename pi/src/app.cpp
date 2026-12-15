@@ -1024,6 +1024,7 @@ static Json feedItem(const st::Route &r) {
   return e;
 }
 
+static Json regionSuggestions();
 static Json buildState(bool full) {
   Json o = Json::obj();
   o["t"] = Json::str("state");
@@ -1047,6 +1048,7 @@ static Json buildState(bool full) {
   o["area"] = Json::str(model.areaLabel.empty() ? model.cfg.area : model.areaLabel);
   o["radiusMi"] = Json::integer(model.cfg.radiusMi);
   o["settings"] = settingsJson();
+  o["regionSuggest"] = regionSuggestions();
   o["traceClearAt"] = Json::integer(cfg.traceClearAt);
   o["pktClearAt"] = Json::integer(cfg.pktClearAt);
   o["nodeClearAt"] = Json::integer(cfg.nodeClearAt);
@@ -1687,6 +1689,61 @@ static void ensureCode(const std::string &code) {
   codes.push_back(code);
   cfg.s.regionCodes = joinCodes(codes);
 }
+static void normalizeRegionList() {
+  auto codes = splitCodes(cfg.s.regionCodes);
+  std::vector<std::string> out;
+  out.push_back("*");
+  auto push = [&](const std::string &code) {
+    if (code.empty() || code == "*") return;
+    for (auto &x : out)
+      if (x == code) return;
+    out.push_back(code);
+  };
+  for (auto &c : codes) push(normRegion(c));
+  if (!cfg.s.regionDefault.empty() && cfg.s.regionDefault != "*") push(normRegion(cfg.s.regionDefault));
+  for (auto &kv : regionMap(cfg.s.regionChannels)) push(normRegion(kv.second));
+  cfg.s.regionCodes = joinCodes(out);
+}
+static Json regionSuggestions() {
+  Json a = Json::arr();
+  bool on = model.cfg.useCoreScope && !model.cfg.radioOnly();
+  bool reachable = false;
+  if (on) {
+    if (scopeHold == 0) reachable = false;
+    else if (scopeHold == 1 || model.cfg.demo) reachable = true;
+    else reachable = csConn == st::CONN_LIVE;
+  }
+  if (!reachable) return a;
+  double radius = cfg.s.radiusMi > 0 ? (double)cfg.s.radiusMi : 60;
+  auto have = splitCodes(cfg.s.regionCodes);
+  auto known = [&](const std::string &code) {
+    for (auto &c : have)
+      if (c == code) return true;
+    return false;
+  };
+  std::vector<std::string> got;
+  for (auto &n : model.nodes) {
+    if (n.role != st::ROLE_REPEATER && n.role != st::ROLE_ROOM) continue;
+    if (!n.hasLoc || n.floodScopes.empty()) continue;
+    if (st::milesBetween(model.center, st::LatLon{n.lat, n.lon}) > radius) continue;
+    size_t at = 0;
+    while (at < n.floodScopes.size() && got.size() < 12) {
+      size_t comma = n.floodScopes.find(',', at);
+      std::string code = n.floodScopes.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+      if (!code.empty() && code != "*" && !known(code)) {
+        bool dup = false;
+        for (auto &g : got)
+          if (g == code) dup = true;
+        if (!dup) got.push_back(code);
+      }
+      if (comma == std::string::npos) break;
+      at = comma + 1;
+    }
+    if (got.size() >= 12) break;
+  }
+  for (auto &c : got) a.push(Json::str(c));
+  return a;
+}
 static void regionKey(const std::string &code, uint8_t key[16]) { st::hashtagKey("#" + code, key); }
 static void planForCode(const std::string &code, bool followDefault, int &mode, uint8_t key[16], bool &scoped) {
   mode = 0;
@@ -1756,6 +1813,7 @@ static void pushDeviceDefault() {
   radio.setDeviceFloodScope(d, key, true);
 }
 static void rememberRegions() {
+  normalizeRegionList();
   model.cfg.regionCodes = cfg.s.regionCodes;
   model.cfg.regionDefault = cfg.s.regionDefault;
   model.cfg.regionChannels = cfg.s.regionChannels;
@@ -2000,6 +2058,10 @@ static void handleCmd(const Json &j) {
     }
     if (action == "remove") {
       std::string code = normRegion(j.strv("code"));
+      if (code == "*") {
+        toast(false, "* stays. It means unscoped");
+        return;
+      }
       auto codes = splitCodes(cfg.s.regionCodes);
       codes.erase(std::remove(codes.begin(), codes.end(), code), codes.end());
       if (code != "*") cfg.s.regionCodes = joinCodes(codes);
@@ -2622,6 +2684,7 @@ static void takeCoreEvents() {
         int64_t seen = node.last;
         model.upsertNode(node.key.str(), node.name.str(), st::roleName(node.role), node.hasLoc, node.lat, node.lon, 0, 2);
         if (seen > 0) model.noteDirSeen(node.key.str(), seen);
+        if (!node.floodScopes.empty()) model.noteFloodScopes(node.key.str(), node.floodScopes);
       }
       csLastOk = wallMs();
       if (csLastData <= 0) csLastData = csLastOk;
@@ -2854,6 +2917,11 @@ int run(const Options &opt) {
     cfg.s.demo = true;
     cfg.s.radioOn = true;
     cfg.s.useCoreScope = true;
+  }
+  {
+    std::string before = cfg.s.regionCodes;
+    normalizeRegionList();
+    if (cfg.s.regionCodes != before) store::save(cfg);
   }
   model = st::Model();
   radio = st::Companion();
