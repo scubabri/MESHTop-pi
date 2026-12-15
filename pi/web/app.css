@@ -263,6 +263,12 @@ label.missing .need-hint { display: inline; }
 }
 .need-banner:empty { display: none !important; }
 .set-group { margin: 8px 0 0; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
+.set-actions .btn.save { display: none; }
+.savebar {
+  position: sticky; bottom: 8px; z-index: 6;
+  display: flex; gap: 8px; align-items: center; justify-content: flex-end;
+  background: #141c26f2; border: 1px solid var(--amber); border-radius: 12px; padding: 10px 12px;
+}
 .need-banner button {
   background: transparent; border: 0; color: var(--amber); padding: 0; text-decoration: underline;
 }
@@ -435,6 +441,7 @@ dd { margin: 0; }
   .map-feed { top: 88px; max-height: min(38vh, calc(100% - 100px)); }
   .map-feed:not(.menu-open) { max-height: min(32vh, calc(100% - 100px)); }
   #toasts { top: auto; bottom: 66px; right: 8px; left: 8px; max-width: none; }
+  .savebar { bottom: 66px; }
   .toast { max-width: none; }
   dl { grid-template-columns: 1fr; }
 }

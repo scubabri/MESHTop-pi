@@ -529,7 +529,7 @@ function renderPackets() {
     follow();
     return;
   }
-  $("#view").innerHTML = "<div class='pad'><h2>Packets</h2><p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
+  $("#view").innerHTML = "<div class='pad'><h2>Activity</h2>" + activityBar() + "<p class='muted'>Every packet the map counts, from the radio receive log and from CoreScope. The list stays until you clear it. Search covers this list: up to 120 radio packets and 500 others.</p>" +
     "<div class='chips row' id='rawchips'>" + chips + "</div>" +
     "<div class='row' style='margin:8px 0'><button class='btn' id='rawpause'>" + (rawPaused ? "Resume" : "Pause") + "</button><button class='btn' id='rawclear'>Clear</button>" +
     sortButton("packets") + searchBox + "<span class='small' id='rawcount'>" + countLabel + "</span></div></div>" +
@@ -537,6 +537,7 @@ function renderPackets() {
   follow();
   wireSort("packets", renderPackets);
   wirePacketSearch();
+  wireActivityBar();
   document.querySelectorAll("#rawchips button").forEach((b) => b.onclick = () => {
     if (b.dataset.src) rawSrc = b.dataset.src;
     if (b.dataset.ty) rawType = b.dataset.ty;
@@ -2312,22 +2313,44 @@ function feedRow(r) {
     " · " + (r.hops >= 0 ? r.hops + " hops" : "") + " · " + ago(r.ts) + "</div></div>";
 }
 
+function activityBar() {
+  return "<div class='tabs' id='actview'><button type='button' data-av='summary'" + (activityView === "summary" ? " class='on'" : "") + ">Summary</button>" +
+    "<button type='button' data-av='raw'" + (activityView !== "summary" ? " class='on'" : "") + ">Raw</button></div>";
+}
+function wireActivityBar() {
+  document.querySelectorAll("#actview button").forEach((b) => b.onclick = () => {
+    activityView = b.dataset.av === "summary" ? "summary" : "raw";
+    render();
+  });
+}
 function renderFeed() {
   const names = ["ADVERT", "CHANNEL", "DM", "TRACE", "PATH", "CONTROL"];
   if (!S.groups || S.groups.length < names.length) S.groups = [true, true, true, true, true, false];
   const chips = names.map((n, i) => "<button data-g='" + n + "' class='" + (S.groups[i] ? "on" : "") + "'>" + n + "</button>").join("");
+  const srcs = ["all", "radio", "corescope"].map((s) => "<button data-src='" + s + "' class='" + (rawSrc === s ? "on" : "") + "'>" + (s === "all" ? "All sources" : s) + "</button>").join("") +
+    "<button data-radius='1' class='" + (rawInRadius ? "on" : "") + "'>In Radius</button>";
   const follow = listFollow("feedlist", sortPref("feed") === "asc", "feed");
+  const q = (rawQuery || "").trim().toLowerCase();
   const matched = timeSort((S.feed || []).filter((r) => {
     const idx = names.indexOf(r.group);
-    return idx < 0 || S.groups[idx];
+    if (!(idx < 0 || S.groups[idx])) return false;
+    if (rawSrc !== "all" && r.src && r.src !== rawSrc) return false;
+    if (q && [r.who, r.txt, r.group, r.label, r.obs].join(" ").toLowerCase().indexOf(q) < 0) return false;
+    return true;
   }), (r) => r.ts, "feed");
   const rows = matched.map(feedRow).join("") || "<div class='pad muted'>" +
     ((S.feed || []).length ? "No packets in the selected groups." : "Nothing in the feed yet.") + "</div>";
-  $("#view").innerHTML = "<div class='pad'><h2>Feed</h2><div class='row'><div class='chips row' id='filters'>" + chips + "</div>" + sortButton("feed") + "</div></div><div class='list' id='feedlist'>" + rows + "</div>";
+  $("#view").innerHTML = "<div class='pad'><h2>Activity</h2>" + activityBar() + "<div class='row'><div class='chips row' id='filters'>" + srcs + chips + "</div>" + sortButton("feed") +
+    "<label class='raw-search'>Search<input id='rawq' type='search' value='" + esc(rawQuery) + "' placeholder='Name, channel, text' autocomplete='off'></label></div></div><div class='list' id='feedlist'>" + rows + "</div>";
   follow();
+  wireActivityBar();
+  wirePacketSearch();
   wireSort("feed", renderFeed);
   $("#view").querySelectorAll(".chips button").forEach((b) => b.onclick = () => {
+    if (b.dataset.src) { rawSrc = b.dataset.src; renderFeed(); return; }
+    if (b.dataset.radius) { rawInRadius = !rawInRadius; renderFeed(); return; }
     const i = names.indexOf(b.dataset.g);
+    if (i < 0) return;
     S.groups[i] = !S.groups[i];
     if (b.dataset.g === "CONTROL" && S.settings) S.settings.showControl = S.groups[i];
     send({ op: "filter", group: b.dataset.g, on: !!S.groups[i] });
@@ -3036,7 +3059,7 @@ function radioDesk(r) {
     return cv ? cv.last : 0;
   }, "radio-channels").map((c) => "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " +
     esc(kinds[c.kind] || "channel") + "</span>" +
-    (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
+    (c.share ? "<div class='row secret-row' data-secret='" + esc(c.share) + "'><span class='small'>Channel link hidden</span><button type='button' class='btn act' data-act='reveal'>Reveal</button><button type='button' class='btn act' data-act='copysec'>Copy</button><span class='small mono secret' hidden></span></div>" : "") +
     "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
     "<input name='secret' placeholder='new secret hex, optional'><button>Save</button></form>" +
     "<button class='btn' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
@@ -3435,6 +3458,32 @@ function renderStatus() {
   if (wx2) wx2.onclick = () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); };
 }
 
+function secretBits(share) {
+  if (!share) return "";
+  return "<div class='row secret-row'><span class='small'>Channel link hidden</span>" +
+    "<button type='button' class='btn act' data-act='reveal'>Reveal</button>" +
+    "<button type='button' class='btn act' data-act='copysec'>Copy</button>" +
+    "<span class='small mono secret' hidden></span></div>";
+}
+function wireSecrets(root) {
+  if (!root) return;
+  root.querySelectorAll(".secret-row").forEach((row) => {
+    const share = row.dataset.secret || "";
+    const reveal = row.querySelector("[data-act=reveal]");
+    const copy = row.querySelector("[data-act=copysec]");
+    const shown = row.querySelector(".secret");
+    if (reveal) reveal.onclick = () => {
+      if (!shown) return;
+      const open = shown.hidden;
+      shown.hidden = !open;
+      shown.textContent = open ? share : "";
+      reveal.textContent = open ? "Hide" : "Reveal";
+    };
+    if (copy) copy.onclick = () => {
+      copyText(share).then((ok) => { copy.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { if (copy.isConnected) copy.textContent = "Copy"; }, 1200); });
+    };
+  });
+}
 function field(name, label, value, type) {
   return "<label>" + esc(label) + "<input name='" + name + "' type='" + (type || "text") + "' value='" + esc(value ?? "") + "'></label>";
 }
@@ -3581,6 +3630,8 @@ function refreshSection(form) {
   if (unsaved) unsaved.hidden = !dirty;
   const btn = form.querySelector("button.save");
   if (btn) btn.disabled = !dirty;
+  const bar = document.getElementById("savebar");
+  if (bar) bar.hidden = !document.querySelector(".set-sec.dirty");
   applyRequirements();
 }
 function bindSection(form, onSave) {
@@ -3695,7 +3746,7 @@ function renderSettings() {
   const kinds = ["public", "hashtag", "private"];
   const chans = timeSort(r.channels || [], (c) => c.idx, "radio-channels").map((c) =>
     "<div class='feed-item'><b>" + esc(c.name) + "</b> <span class='small'>slot " + c.idx + " · " + esc(kinds[c.kind] || "channel") + "</span>" +
-    (c.share ? "<div class='small mono'>" + esc(c.share) + "</div>" : "") +
+    (c.share ? "<div class='row secret-row' data-secret='" + esc(c.share) + "'><span class='small'>Channel link hidden</span><button type='button' class='btn act' data-act='reveal'>Reveal</button><button type='button' class='btn act' data-act='copysec'>Copy</button><span class='small mono secret' hidden></span></div>" : "") +
     "<form class='row rdrename' data-idx='" + c.idx + "'><input name='name' value='" + esc(c.name) + "'>" +
     "<input name='secret' placeholder='new secret hex, optional'><button type='submit' class='btn act'>Rename</button></form>" +
     "<button type='button' class='btn act' data-act='chremove' data-idx='" + c.idx + "' data-name='" + esc(c.name) + "'>Remove</button></div>").join("") ||
@@ -3828,7 +3879,8 @@ function renderSettings() {
     "</section>" +
     "<section class='card'><h2>Status</h2><dl>" +
     statusRows.map((x) => "<dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd>").join("") +
-    "</dl><p><button type='button' class='btn act' id='test'>Test alert</button></p></section></div>";
+    "</dl><p><button type='button' class='btn act' id='test'>Test alert</button></p></section>" +
+    "<div class='savebar' id='savebar' hidden><span>Unsaved changes</span><button type='button' class='btn' id='savediscard'>Discard</button><button type='button' class='btn primary' id='saveall'>Save</button></div></div>";
   document.querySelectorAll(".need-hint").forEach((el) => { el.hidden = true; });
   bindSection(document.getElementById("form-source"), (v) => { savePi({ source: v.source }); });
   bindSection(document.getElementById("form-link"), (v) => {
@@ -3921,6 +3973,10 @@ function renderSettings() {
   click("forget", () => { if (confirm("Forget the Bluetooth radio this Pi last paired with?")) send({ op: "forget" }); });
   click("wxnow", () => { send({ op: "wxNow" }); toast("Checking the weather beacon", ""); });
   click("test", () => { send({ op: "testalert" }); toast("Test alert", "If the stream is up, the server confirms it here too."); });
+  click("saveall", () => { document.querySelectorAll(".set-sec.dirty button.save").forEach((b) => b.click()); });
+  click("savediscard", () => renderSettings());
+  wireSecrets(document.getElementById("sec-channels"));
+  wireSecrets(document.getElementById("radiodesk"));
   click("rdpub", () => send({ op: "channel", action: "public" }));
   document.querySelectorAll("#rdpresets button").forEach((b) => b.onclick = () => {
     const p = RADIO_PRESETS[Number(b.dataset.preset)];
