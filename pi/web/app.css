@@ -377,9 +377,10 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
   overflow: auto; padding: 8px 10px;
 }
 .trace-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.trace-card-head .x {
+.trace-card-head .x, .trace-hop .x {
   background: transparent; border: 0; color: var(--muted); font-size: 18px; line-height: 1; padding: 0 2px; cursor: pointer;
 }
+.trace-hop .x { font-size: 16px; padding: 0 0 0 8px; }
 .trace-card .row { flex-wrap: wrap; margin-top: 8px; }
 .trace-card .btn:disabled { opacity: 0.4; cursor: default; }
 .trace-miss { color: var(--muted); }

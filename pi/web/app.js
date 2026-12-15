@@ -5996,6 +5996,35 @@ function sameStation(a, b) {
   const bp = String((b && b.prefix) || "").toLowerCase();
   return !!ap && ap === bp;
 }
+function withoutStation(hops, rec) {
+  const kept = [];
+  let name = "";
+  (hops || []).forEach((h) => {
+    if (sameStation(h, rec)) { if (!name) name = h.name || rec.name || "Hop"; }
+    else kept.push(h);
+  });
+  return name ? { hops: kept, name: name } : null;
+}
+function enterPick(hops, note) {
+  tracePick = { hops: hops || [] };
+  if (mapTrace) {
+    mapTrace.mode = "pick";
+    mapTrace.marks = tracePick.hops.map((h) => String(h.key || "").toLowerCase());
+    mapTrace.picked = tracePick.hops.map(copyHop);
+  }
+  traceNote = note || "";
+  if (traceNote) toast(traceNote, "");
+  paintTracePick();
+  if (map) drawNodes();
+}
+function removeTraceHopAt(i) {
+  if (traceRunning()) return;
+  const base = (tracePick && tracePick.hops && tracePick.hops.length) ? tracePick.hops.map(copyHop) : restorePickedHops();
+  if (i < 0 || i >= base.length) return;
+  const name = base[i].name || "Hop";
+  base.splice(i, 1);
+  enterPick(base, "Removed " + name);
+}
 function onTraceMarker(key) {
   const extending = !tracePick && canExtendMapTrace();
   if (!tracePick && !extending) return;
@@ -6020,12 +6049,14 @@ function onTraceMarker(key) {
     lon: node ? node.lon : Number(contact.lon)
   };
   const base = extending ? restorePickedHops() : (tracePick.hops || []);
-  const last = base[base.length - 1];
-  if (last && sameStation(last, rec)) return;
+  const dropped = withoutStation(base, rec);
+  if (dropped) {
+    enterPick(dropped.hops, "Removed " + dropped.name);
+    return;
+  }
   if (extending) {
-    tracePick = { hops: base };
+    tracePick = { hops: base.map(copyHop) };
     mapTrace.mode = "pick";
-    traceNote = "";
   }
   tracePick.hops.push(rec);
   traceNote = "Added " + rec.name + " as hop " + tracePick.hops.length;
@@ -6167,8 +6198,11 @@ function paintMapTracePath(t) {
   const outN = Math.min(route.length, turn + 1);
   const reported = Math.max(((t && t.snrs) || []).length, Number(t && t.heardHops) || 0);
   const heard = t && t.done && !t.failed ? outN : Math.min(outN, reported);
-  if (heard < 1) return;
-  const resolved = resolveOrdered(route.slice(0, heard), false);
+  // A run starts with nothing heard yet. Keep the planned route on the map
+  // instead of waiting for the first hop before drawing any line.
+  const drawN = t && t.waiting ? outN : heard;
+  if (drawN < 1) return;
+  const resolved = resolveOrdered(route.slice(0, drawN), false);
   const you = radioPoint();
   if (!you) return;
   const group = L.layerGroup();
@@ -6219,7 +6253,12 @@ function ensureTraceCard() {
   ["pointerdown", "mousedown", "click", "dblclick", "wheel", "touchstart"].forEach((name) => {
     el.addEventListener(name, (ev) => ev.stopPropagation());
   });
-  el.addEventListener("click", (ev) => {
+    el.addEventListener("click", (ev) => {
+    const hopX = ev.target.closest && ev.target.closest("[data-rmhop]");
+    if (hopX) {
+      removeTraceHopAt(Number(hopX.dataset.rmhop));
+      return;
+    }
     const rm = ev.target.closest && ev.target.closest("[data-rm]");
     if (rm && cardPicking() && tracePick) {
       tracePick.hops.splice(Number(rm.dataset.rm), 1);
@@ -6298,9 +6337,10 @@ function paintMapTrace() {
       const heard = traceHopHeard(t, i);
       const note = traceHopNote(t, h, i);
       const name = h.name || ("?? " + (h.pref || ""));
+      const drop = t.waiting ? "" : "<button type='button' class='x' data-rmhop='" + i + "' aria-label='Remove " + esc(name) + "'>×</button>";
       return "<div class='trace-hop'><div><b>Hop " + (i + 1) + "</b> · " + esc(name) +
         "<div class='small" + (note.miss ? " trace-miss" : "") + "'>" + esc(note.text) + "</div></div><div>" +
-        (heard && snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + "</div></div>";
+        (heard && snr != null && Number.isFinite(snr) ? sigBars(snr) + esc(snr.toFixed(1) + " dB") : "") + drop + "</div></div>";
     }).join("");
     let title = "<span class='spin'></span> Tracing…";
     let tail = "";
