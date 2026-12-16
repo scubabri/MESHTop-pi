@@ -383,7 +383,8 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 .trace-hop .x { font-size: 16px; padding: 0 0 0 8px; }
 .trace-card .row { flex-wrap: wrap; margin-top: 8px; }
 .auto-count { margin: 2px 0 0; font-size: 15px; }
-.auto-step { margin: 2px 0 6px; color: var(--amber); }
+.auto-step { margin: 2px 0 4px; color: var(--amber); }
+.auto-cands { margin: 0 0 6px; color: var(--muted); font-size: 12px; line-height: 1.35; }
 .auto-log { max-height: 168px; overflow: auto; margin: 4px 0; }
 .auto-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .auto-row.on { color: var(--amber); }

@@ -2220,6 +2220,14 @@ static void handleCmd(const Json &j) {
       toast(false, radio.trace.note.empty() ? "Can't trace that route" : radio.trace.note);
     return;
   }
+  if (op == "findpathlog") {
+    std::string line = j.strv("line");
+    for (char &c : line)
+      if (c == '\n' || c == '\r') c = ' ';
+    if (line.size() > 1800) line.resize(1800);
+    if (!line.empty()) std::fprintf(stderr, "[findpath] %s\n", line.c_str());
+    return;
+  }
   if (op == "discover") {
     if (!radio.discover()) toast(false, "Can't ask who hears you right now");
     return;

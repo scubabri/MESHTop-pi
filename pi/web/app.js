@@ -2841,6 +2841,27 @@ function kickFx() {
   if (fxRAF || (!streakAnims.length && !streakPulses.length && !traceDot)) return;
   fxRAF = requestAnimationFrame(fxFrame);
 }
+function searchHidesPaths() {
+  const au = mapTrace && mapTrace.open && mapTrace.mode === "auto" && mapTrace.auto;
+  return !!(au && (au.phase === "run" || au.phase === "done"));
+}
+function dropPathLines() {
+  streakAnims = [];
+  streakPulses = [];
+  if (layerStreaks) {
+    streakLines.forEach((line) => layerStreaks.removeLayer(line));
+    streakLines.clear();
+  }
+  if (window.pathFocus && map) {
+    map.removeLayer(window.pathFocus);
+    window.pathFocus = null;
+  }
+  if (traceDot) {
+    ensureFx();
+    kickFx();
+  } else clearFx();
+  paintMapStat();
+}
 function drawStreaks() {
   if (!map || !S) return;
   ensurePathsPane();
@@ -2849,6 +2870,15 @@ function drawStreaks() {
     streakAnims = [];
     streakPulses = [];
     clearFx();
+  }
+  if (searchHidesPaths()) {
+    dropPathLines();
+    const boxHide = map.getContainer();
+    if (boxHide) {
+      boxHide.dataset.traces = "0";
+      boxHide.dataset.anims = traceDot ? "1" : "0";
+    }
+    return;
   }
   pruneAnims();
   noteTraces();
@@ -5898,7 +5928,14 @@ function autoBusy() {
 function traceNumsFor(key) {
   const k = String(key || "").toLowerCase();
   const nums = [];
-  if (cardAuto() && mapTrace.auto && mapTrace.auto.phase === "pick") return nums;
+  if (cardAuto()) {
+    if (mapTrace.auto && mapTrace.auto.phase !== "pick") {
+      (mapTrace.marks || []).forEach((mark, i) => {
+        if (String(mark || "").toLowerCase() === k) nums.push(i + 1);
+      });
+    }
+    return nums;
+  }
   if (cardPicking() || (tracePick && tracePick.hops && tracePick.hops.length)) {
     ((tracePick && tracePick.hops) || []).forEach((h, i) => {
       if (String(h.key || "").toLowerCase() === k) nums.push(i + 1);
@@ -6074,36 +6111,230 @@ function searchRelays() {
   });
   return out;
 }
-function nextHopOptions(fromLL, target, route) {
+function searchOrigin() {
+  const radio = (S && S.radio) || {};
+  if (radio.hasLoc && finiteLL([Number(radio.lat), Number(radio.lon)]))
+    return { at: [Number(radio.lat), Number(radio.lon)], how: "radio" };
+  const area = S && S.settings && String(S.settings.area || "").trim();
+  if (area && S.center && finiteLL([Number(S.center[0]), Number(S.center[1])]))
+    return { at: [Number(S.center[0]), Number(S.center[1])], how: "settings" };
+  return null;
+}
+function searchAnchor() {
+  const origin = searchOrigin();
+  return origin ? origin.at : radioPoint();
+}
+function findpathLog(text) {
+  const line = String(text || "").replace(/[\r\n]+/g, " ").trim().slice(0, 1800);
+  if (!line) return;
+  send({ op: "findpathlog", line: line });
+}
+function ageShort(ts) {
+  if (!ts) return "";
+  const now = (S && Number(S.now)) || Date.now();
+  const s = Math.max(0, Math.round((now - Number(ts)) / 1000));
+  if (s < 45) return "just now";
+  if (s < 5400) return Math.max(1, Math.round(s / 60)) + "m ago";
+  if (s < 36 * 3600) return Math.max(1, Math.round(s / 3600)) + "h ago";
+  return Math.max(1, Math.round(s / 86400)) + "d ago";
+}
+function linkKey(fromKey, toKey) {
+  return (fromKey ? String(fromKey).toLowerCase() : "radio") + "|" + String(toKey || "").toLowerCase();
+}
+function relayByPrefix(prefix) {
+  const p = String(prefix || "").toLowerCase();
+  if (!p || p.length % 2) return null;
+  const hits = searchRelays().filter((r) => prefixMatch(r.key, p));
+  return hits.length === 1 ? hits[0] : null;
+}
+function legIsSelf(leg) {
+  if (!leg) return false;
+  if (leg.key && isSelfKey(leg.key)) return true;
+  const name = String(leg.name || "");
+  if (/your radio/i.test(name)) return true;
+  const self = selfRadio();
+  return !!(self && self.selfName && name && name.toLowerCase() === String(self.selfName).toLowerCase());
+}
+function radioFeedRows() {
+  const out = [];
+  for (const r of (S && S.feed) || []) {
+    if (!radioRoute(r)) continue;
+    if (traceClearAt > 0 && Number(r.ts) <= traceClearAt) continue;
+    out.push(r);
+  }
+  return out;
+}
+function directHeardAt() {
+  const map = new Map();
+  const note = (key, ts) => {
+    const id = String(key || "").toLowerCase();
+    if (!id || isSelfKey(id)) return;
+    const t = Number(ts) || 0;
+    if (t > (map.get(id) || 0)) map.set(id, t);
+  };
+  radioFeedRows().forEach((r) => {
+    const legs = r.legs || [];
+    let selfAt = -1;
+    for (let i = legs.length - 1; i >= 0; i--) {
+      if (legIsSelf(legs[i])) { selfAt = i; break; }
+    }
+    if (selfAt > 0) {
+      const prev = legs[selfAt - 1];
+      const arrived = legs[selfAt];
+      if (prev && prev.key && !prev.dash && arrived && !arrived.dash) note(prev.key, r.ts);
+    }
+    if (Number(r.hops) === 0 && r.sender) note(r.sender, r.ts);
+  });
+  (((S.radio && S.radio.discovery && S.radio.discovery.found) || [])).forEach((n) => note(n.key, n.at));
+  return map;
+}
+function neighborLinks() {
+  const g = new Map();
+  const add = (a, b, ts) => {
+    const ak = String(a || "").toLowerCase();
+    const bk = String(b || "").toLowerCase();
+    if (!ak || !bk || ak === bk || isSelfKey(bk)) return;
+    if (!g.has(ak)) g.set(ak, new Map());
+    const m = g.get(ak);
+    const prev = m.get(bk);
+    const t = Number(ts) || 0;
+    if (!prev) m.set(bk, { n: 1, at: t });
+    else { prev.n += 1; if (t > prev.at) prev.at = t; }
+  };
+  radioFeedRows().forEach((r) => {
+    const legs = r.legs || [];
+    for (let i = 1; i < legs.length; i++) {
+      const left = legs[i - 1], right = legs[i];
+      if (!left || !right || left.dash || right.dash || !left.key || !right.key) continue;
+      add(left.key, right.key, r.ts);
+      add(right.key, left.key, r.ts);
+    }
+  });
+  const remote = (S.radio && S.radio.remote) || {};
+  const now = (S && Number(S.now)) || Date.now();
+  Object.keys(remote).forEach((prefix) => {
+    const owner = relayByPrefix(prefix);
+    if (!owner) return;
+    ((remote[prefix] && remote[prefix].neigh) || []).forEach((nb) => {
+      const other = relayByPrefix(nb.prefix);
+      if (!other) return;
+      const ts = now - (Number(nb.ago) || 0) * 1000;
+      add(owner.key, other.key, ts);
+      add(other.key, owner.key, ts);
+    });
+  });
+  return g;
+}
+function radioHeardAt(id, direct) {
+  let best = (direct && direct.get(id)) || 0;
+  const n = (nodes || []).find((x) => String(x[0] || "").toLowerCase() === id);
+  if (n && (n[6] === "radio" || n[6] === "both")) best = Math.max(best, Number(n[5]) || 0);
+  return best;
+}
+function geoCostKm(linkKm, restKm) {
+  return restKm + (linkKm * linkKm) / 20;
+}
+function candPhrase(row, first) {
+  if (row.kind === "neighbor") {
+    const age = ageShort(row.heardAt);
+    return "neighbor" + (age ? " " + age : "") + (row.linkN > 1 ? " x" + row.linkN : "");
+  }
+  if (row.kind === "heard") {
+    const age = ageShort(row.heardAt);
+    return "heard" + (age ? " " + age : "");
+  }
+  return first ? "geo (not heard directly)" : "geo";
+}
+function candJournal(rows, first) {
+  const shown = rows.slice(0, 12).map((r) => r.name + " " + String(r.key).toLowerCase().slice(0, 4) + " " + r.dist.toFixed(1) + "km " + candPhrase(r, first));
+  return shown.join("; ") + (rows.length > shown.length ? "; … +" + (rows.length - shown.length) : "");
+}
+function candCard(rows, first) {
+  if (!rows.length) return "";
+  const shown = rows.slice(0, 5).map((r) => r.name + " " + String(r.key).toLowerCase().slice(0, 4) + " " + r.dist.toFixed(1) + " km " + candPhrase(r, first));
+  return "Candidates: " + shown.join("; ") + (rows.length > shown.length ? "; …" : "");
+}
+function rankHops(fromKey, fromLL, target, route) {
   if (!fromLL || !target || !finiteLL([Number(target.lat), Number(target.lon)])) return [];
   const used = {};
   (route || []).forEach((h) => { used[String(h.key || "").toLowerCase()] = 1; });
+  const failed = (mapTrace && mapTrace.auto && mapTrace.auto.failed) || {};
+  const fromId = fromKey ? String(fromKey).toLowerCase() : "";
   const targetId = String(target.key || "").toLowerCase();
   const targetLL = [Number(target.lat), Number(target.lon)];
-  const fromDist = miles(fromLL, targetLL);
-  const opts = [];
-  searchRelays().forEach((r) => {
-    const id = String(r.key || "").toLowerCase();
-    if (used[id]) return;
-    const at = [r.lat, r.lon];
-    if (miles(fromLL, at) > HOP_MI) return;
-    opts.push({
-      rec: {
-        key: r.key, name: r.name, lat: r.lat, lon: r.lon,
-        prefix: hopPrefix(r.key, (mapTrace && mapTrace.bytes) || hopBytes())
-      },
-      isTarget: id === targetId,
-      progress: fromDist - miles(at, targetLL),
-      heard: !!r.heard
+  const fromDist = hopKm(fromLL, targetLL);
+  const direct = directHeardAt();
+  const first = !route || !route.length;
+  const relays = searchRelays();
+  const take = (r, extra) => {
+    const id = String(r.key).toLowerCase();
+    if (used[id] || failed[linkKey(fromId, id)]) return null;
+    if (miles(fromLL, [r.lat, r.lon]) > HOP_MI) return null;
+    const link = hopKm(fromLL, [r.lat, r.lon]);
+    if (link < 0.05) return null;
+    const rest = hopKm([r.lat, r.lon], targetLL);
+    return Object.assign({
+      key: r.key, name: r.name, lat: r.lat, lon: r.lon,
+      prefix: hopPrefix(r.key, (mapTrace && mapTrace.bytes) || hopBytes()),
+      dist: link, rest: rest, progress: fromDist - rest,
+      isTarget: id === targetId && first && extra.kind === "heard"
+    }, extra);
+  };
+  if (first) {
+    const heard = [];
+    relays.forEach((r) => {
+      const at = direct.get(String(r.key).toLowerCase());
+      if (!at) return;
+      const row = take(r, { kind: "heard", heardAt: at, linkN: 0 });
+      if (row) heard.push(row);
     });
+    heard.sort((a, b) => {
+      if (a.isTarget !== b.isTarget) return a.isTarget ? -1 : 1;
+      if (b.heardAt !== a.heardAt) return b.heardAt - a.heardAt;
+      if (a.dist !== b.dist) return a.dist - b.dist;
+      return b.progress - a.progress;
+    });
+    const have = {};
+    heard.forEach((h) => { have[String(h.key).toLowerCase()] = 1; });
+    const geo = [];
+    relays.forEach((r) => {
+      if (have[String(r.key).toLowerCase()]) return;
+      const row = take(r, { kind: "geo", heardAt: radioHeardAt(String(r.key).toLowerCase(), direct), linkN: 0 });
+      if (row) geo.push(row);
+    });
+    geo.sort((a, b) => a.dist - b.dist || String(a.name).localeCompare(String(b.name)));
+    return heard.concat(geo.slice(0, 3));
+  }
+  const links = neighborLinks().get(fromId) || new Map();
+  const neigh = [];
+  links.forEach((info, id) => {
+    const r = relays.find((x) => String(x.key).toLowerCase() === id);
+    if (!r) return;
+    const row = take(r, { kind: "neighbor", heardAt: info.at, linkN: info.n });
+    if (row) neigh.push(row);
   });
-  opts.sort((a, b) => {
-    if (a.isTarget !== b.isTarget) return a.isTarget ? -1 : 1;
-    if (b.progress !== a.progress) return b.progress - a.progress;
-    if (a.heard !== b.heard) return a.heard ? -1 : 1;
-    return String(a.rec.name).localeCompare(String(b.rec.name));
+  neigh.sort((a, b) => {
+    if (b.linkN !== a.linkN) return b.linkN - a.linkN;
+    if (b.heardAt !== a.heardAt) return b.heardAt - a.heardAt;
+    return b.progress - a.progress;
   });
-  return opts.map((o) => o.rec);
+  const have = {};
+  neigh.forEach((h) => { have[String(h.key).toLowerCase()] = 1; });
+  const geo = [];
+  relays.forEach((r) => {
+    const id = String(r.key).toLowerCase();
+    if (have[id]) return;
+    const row = take(r, { kind: "geo", heardAt: radioHeardAt(id, direct), linkN: 0 });
+    if (!row) return;
+    row.cost = geoCostKm(row.dist, row.rest);
+    geo.push(row);
+  });
+  geo.sort((a, b) => {
+    if (a.cost !== b.cost) return a.cost - b.cost;
+    if ((b.heardAt || 0) !== (a.heardAt || 0)) return (b.heardAt || 0) - (a.heardAt || 0);
+    return a.dist - b.dist;
+  });
+  return neigh.concat(geo.slice(0, 3));
 }
 function startAutoPath() {
   if (traceRunning() || autoBusy()) return;
@@ -6116,8 +6347,8 @@ function startAutoPath() {
     open: true, mode: "auto", hops: [], marks: [], picked: [], bytes: bytes, mirror: mirror, sentAt: 0,
     auto: {
       a: null, b: null, phase: "pick", timer: 0, stopped: false, goal: "a",
-      confirmed: [], snrs: [], best: [], winner: null, stack: [], trying: null,
-      tests: 0, max: 25, log: [], step: "", token: ""
+      confirmed: [], snrs: [], best: [], winner: null, stack: [], trying: null, tryingFrom: "",
+      tests: 0, max: 25, log: [], step: "", token: "", failed: {}, candsLine: ""
     }
   };
   hideTraceBar();
@@ -6164,7 +6395,8 @@ function searchFromLL() {
   const au = mapTrace.auto;
   const last = au.confirmed[au.confirmed.length - 1];
   if (last && finiteLL([Number(last.lat), Number(last.lon)])) return [Number(last.lat), Number(last.lon)];
-  return radioPoint();
+  const origin = searchOrigin();
+  return origin ? origin.at : null;
 }
 function searchTarget() {
   const au = mapTrace.auto;
@@ -6197,8 +6429,10 @@ function launchSearchTest(cand) {
   const au = mapTrace.auto;
   const trial = au.confirmed.concat([copyHop(cand)]);
   au.trying = copyHop(cand);
+  au.tryingFrom = au.confirmed.length ? au.confirmed[au.confirmed.length - 1].key : "";
   au.tests++;
   au.step = "Testing " + cand.name + " as hop " + trial.length + "…";
+  findpathLog("hop" + trial.length + " testing " + cand.name + " " + String(cand.key).toLowerCase().slice(0, 4));
   const base = "Test " + au.tests + ": You → " + trial.map((h) => h.name).join(" → ");
   au.log.push({ base: base, text: base + " … Tracing…", status: "tracing" });
   tracePick = { hops: trial.map(copyHop) };
@@ -6215,6 +6449,7 @@ function nextSearch() {
   if (!au || au.phase !== "run" || au.stopped) return;
   let guard = 0;
   while (au.phase === "run" && guard++ < 40) {
+    au.goal = (au.a && au.confirmed.some((h) => sameStation(h, au.a))) ? "b" : "a";
     if (au.tests >= au.max) {
       endSearch("No path found", au.best.length ? au.best : au.confirmed);
       paintMapTrace();
@@ -6233,8 +6468,13 @@ function nextSearch() {
     if (!frame || frame.depth !== au.confirmed.length) {
       const target = searchTarget();
       const from = searchFromLL();
-      const opts = nextHopOptions(from, target, au.confirmed);
+      const fromKey = au.confirmed.length ? au.confirmed[au.confirmed.length - 1].key : "";
+      const hopN = au.confirmed.length + 1;
+      const opts = rankHops(fromKey, from, target, au.confirmed);
+      const first = !au.confirmed.length;
       if (!opts.length) {
+        findpathLog("hop" + hopN + " candidates: none");
+        au.candsLine = "";
         if (!popSearchHop()) {
           endSearch("No path found", au.best.length ? au.best : au.confirmed);
           paintMapTrace();
@@ -6243,6 +6483,8 @@ function nextSearch() {
         }
         continue;
       }
+      findpathLog("hop" + hopN + " candidates: " + candJournal(opts, first));
+      au.candsLine = candCard(opts, first);
       frame = { depth: au.confirmed.length, opts: opts, i: 0 };
       au.stack.push(frame);
     }
@@ -6273,6 +6515,13 @@ function pauseSearch() {
 function runAuto() {
   const au = mapTrace && mapTrace.auto;
   if (!au || au.phase === "run" || !au.a || !au.b) return;
+  const origin = searchOrigin();
+  if (!origin) {
+    au.step = "No position for this radio. Set it under Settings → This radio, or set the area.";
+    findpathLog("no origin position");
+    paintMapTrace();
+    return;
+  }
   au.phase = "run";
   au.stopped = false;
   au.goal = "a";
@@ -6282,10 +6531,16 @@ function runAuto() {
   au.winner = null;
   au.stack = [];
   au.trying = null;
+  au.tryingFrom = "";
   au.tests = 0;
   au.log = [];
   au.token = "";
+  au.failed = {};
+  au.candsLine = "";
   au.step = "Reaching " + au.a.name + "…";
+  findpathLog("origin " + origin.at[0].toFixed(5) + "," + origin.at[1].toFixed(5) + " (" + origin.how + ")");
+  if (pathView) exitPathView(false);
+  if (map) drawStreaks();
   nextSearch();
 }
 function stopAuto() {
@@ -6312,7 +6567,7 @@ function useAutoRoute() {
   tracePick = { hops: hops.map(copyHop) };
   traceNote = "";
   paintMapTrace();
-  if (map) drawNodes();
+  if (map) { drawNodes(); drawStreaks(); }
 }
 function settleAuto() {
   const au = mapTrace && mapTrace.auto;
@@ -6346,8 +6601,11 @@ function settleAuto() {
       endSearch("Found a path", au.confirmed);
       return;
     }
-    if (au.goal === "a" && sameStation(kept, au.a)) au.goal = "b";
-  } else if (row) row.text = row.base + " … Failed (no reply)";
+  } else {
+    if (!au.failed) au.failed = {};
+    au.failed[linkKey(au.tryingFrom, cand.key)] = 1;
+    if (row) row.text = row.base + " … Failed (no reply)";
+  }
   if (au.stopped) {
     endSearch("Search cancelled", au.confirmed);
     return;
@@ -6449,16 +6707,18 @@ function runTrace(hops, opts) {
 }
 function traceMotion() {
   const t = activeMapTrace();
-  const you = radioPoint();
-  if (!you) return null;
   if (mapTrace && mapTrace.mode === "auto" && mapTrace.auto) {
     const au = mapTrace.auto;
+    const anchor = searchAnchor();
+    if (!anchor) return null;
     const hops = (au.confirmed || []).concat(au.phase === "run" && au.trying ? [au.trying] : []);
-    const pts = [you];
+    const pts = [anchor];
     hops.forEach((h) => { if (finiteLL([Number(h.lat), Number(h.lon)])) pts.push([Number(h.lat), Number(h.lon)]); });
     if (pts.length < 2) return null;
     return { pts: pts, limit: pts.length - 1, waiting: au.phase === "run" && !!au.trying };
   }
+  const you = radioPoint();
+  if (!you) return null;
   const route = (t.route && t.route.length) ? t.route : ((mapTrace && mapTrace.hops) || []);
   if (!route.length) return null;
   const turn = (t.route && t.route.length) ? Math.max(0, Number(t.turnAt) || 0) : Math.max(0, route.length - 1);
@@ -6511,7 +6771,7 @@ function closeMapTrace() {
   const el = document.getElementById("tracecard");
   if (el) el.remove();
   hideTraceBar();
-  if (map) drawNodes();
+  if (map) { drawNodes(); drawStreaks(); }
 }
 function clearMapTrace() {
   stopAutoTimer();
@@ -6524,7 +6784,7 @@ function clearMapTrace() {
   hideTraceBar();
   if (screen !== "map") show("map");
   paintMapTrace();
-  if (map) drawNodes();
+  if (map) { drawNodes(); drawStreaks(); }
 }
 function traceHopHeard(t, i) {
   const snrs = (t && t.snrs) || [];
@@ -6571,7 +6831,7 @@ function hopChipHtml(hops) {
 }
 function paintSearchRoute(confirmed, trying) {
   if (window.traceLive && map) { map.removeLayer(window.traceLive); window.traceLive = null; }
-  const you = radioPoint();
+  const you = searchAnchor();
   if (!map || !you) return;
   const group = L.layerGroup();
   let prev = you;
@@ -6682,7 +6942,7 @@ function candState(c) {
 }
 function paintAutoCard(el) {
   const au = mapTrace.auto;
-  const sig = ["auto", au.phase, au.step, au.tests, (au.log || []).map((l) => l.text).join("~"),
+  const sig = ["auto", au.phase, au.step, au.candsLine || "", au.tests, (au.log || []).map((l) => l.text).join("~"),
     au.a && au.a.key, au.b && au.b.key, (au.confirmed || []).length, au.stopped ? 1 : 0].join("|");
   hideTraceBar();
   if (el.dataset.sig === sig) return;
@@ -6690,6 +6950,7 @@ function paintAutoCard(el) {
   let body = "";
   if (au.phase === "run" || au.tests) body += "<p class='auto-count'><b>Trace " + au.tests + " of max " + au.max + "</b></p>";
   if (au.step) body += "<p class='auto-step'>" + esc(au.step) + "</p>";
+  if (au.phase === "run" && au.candsLine) body += "<p class='auto-cands'>" + esc(au.candsLine) + "</p>";
   if (!au.a) body += "<p class='small'>Click the start repeater, then the end repeater.</p>";
   else {
     body += "<p class='small'>Start <b>A</b> · " + esc(au.a.name) + "</p>";
