@@ -226,6 +226,8 @@ class Model {
     int64_t seq = 0;
     int64_t ts = 0;
     std::string src, type, from, to, hops, detail, hex;
+    std::string id;     // same for every air copy of one transmission
+    std::string route;  // hop prefixes only, so a second log of the same reception can be told from a different last hop
     bool hasSnr = false;
     bool hasRssi = false;
     float snr = 0;

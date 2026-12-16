@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 
@@ -1717,6 +1718,17 @@ void Companion::rxLog(const uint8_t *d, size_t n) {
   int rssi = n >= 3 ? (int8_t)d[2] : 0;
   const uint8_t *p = d + 3;
   size_t len = n - 3, i = 0;
+  // MESHTOP_RAWLOG=1 prints each RX log frame. Off unless that variable is set.
+  static int rawlog = -1;
+  if (rawlog < 0) {
+    const char *e = std::getenv("MESHTOP_RAWLOG");
+    rawlog = (e && e[0] == '1') ? 1 : 0;
+  }
+  if (rawlog && len) {
+    size_t show = len > 80 ? 80 : len;
+    std::fprintf(stderr, "[rx] snr=%.1f rssi=%d len=%zu hex=%s%s\n", snr, rssi, len,
+                 toHex(p, show).c_str(), len > show ? "…" : "");
+  }
   // A frame the parser does not fully understand is still a packet this radio
   // received. Dropping it here left the radio filter empty while CoreScope,
   // on its own socket, kept filling the log.

@@ -968,6 +968,7 @@ static Json pktJson(const st::Model::PktLog &it) {
   e["rssi"] = it.hasRssi ? Json::integer(it.rssi) : Json::nul();
   e["noise"] = it.hasNoise ? Json::integer(it.noiseFloor) : Json::nul();
   e["key"] = Json::str(it.key);
+  e["id"] = Json::str(it.id);
   Json path = Json::arr();
   for (auto &ll : it.path) path.push(latlon(ll.lat, ll.lon));
   e["path"] = std::move(path);
@@ -3008,31 +3009,7 @@ int run(const Options &opt) {
   };
   radio.onHeard = [](const st::HeardPkt &h) {
     if (!model.cfg.radioOn) return;
-    if (!model.cfg.demo) {
-      st::bridgeHeard(model, radio, h);
-      return;
-    }
-    // Demo keeps CoreScope on the map. These frames are only so the packet log
-    // and the RSSI chart have this radio's own signal, with the noise floor
-    // that was current when the frame arrived.
-    st::PacketIn p;
-    p.origin = "radio";
-    p.typeName = "REQ";
-    p.hasSnr = true;
-    p.snr = h.snr;
-    p.hasRssi = true;
-    p.rssi = h.rssi;
-    p.observerName = "Your radio";
-    if (radio.stats.radio && radio.stats.noiseValid) {
-      p.hasNoise = true;
-      p.noiseFloor = radio.stats.noiseFloor;
-    }
-    if (!radio.contacts.empty()) {
-      auto &who = radio.contacts[p.rssi < 0 ? ((unsigned)(-p.rssi) % radio.contacts.size()) : 0];
-      p.pubKey = who.key.str();
-      p.name = who.name.str();
-    }
-    model.handlePacket(p);
+    st::bridgeHeard(model, radio, h);
   };
   applyAll(true);
   pushWeatherCfg();
@@ -3125,7 +3102,13 @@ int run(const Options &opt) {
         radio.requestStats();
         nextStats = now + 45000;
       }
-      if (usingFake && radio.stats.radio && !seededSig) {
+      if (usingFake && !seededSig && (radio.stats.radio || radio.statsUnsupported)) {
+        // The sample rows are measured against this floor: -49 dBm is well above it,
+        // and -86 dBm is 1 dB under it, which SF7 can still decode.
+        radio.stats.radio = true;
+        radio.stats.noiseValid = true;
+        radio.stats.noiseFloor = -85;
+        radio.stats.noiseRaw = -85;
         fake.seedSignal();
         seededSig = true;
       }

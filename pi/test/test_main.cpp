@@ -670,6 +670,56 @@ static void testPacketPathRecordsHops() {
   CHECK(!m.findKey(far)->heardRadio);
 }
 
+static void testTwoBytePathKeepsLastHop() {
+  st::Companion radio;
+  std::vector<st::HeardPkt> got;
+  radio.onHeard = [&](const st::HeardPkt &h) { got.push_back(h); };
+  // Flood group text, 2-byte hashes, three hops, last hop 7d88.
+  // path_len 0x43 packs hash size 2 (bits 6-7 = 1) and hop count 3.
+  uint8_t strong[] = {
+    0x88, 47, (uint8_t)-49,
+    0x15, 0x43,
+    0x25, 0x00, 0x3d, 0x92, 0x7d, 0x88,
+    0xca, 0x11, 0x00, 0x01
+  };
+  radio.frame(strong, sizeof strong);
+  CHECK(got.size() == 1);
+  CHECK(got[0].type == 5);
+  CHECK(got[0].hops.size() == 3);
+  CHECK(got[0].hops[0] == "2500");
+  CHECK(got[0].hops[1] == "3d92");
+  CHECK(got[0].hops[2] == "7d88");
+  CHECK(got[0].rssi == -49);
+  CHECK(got[0].snr > 11.7f && got[0].snr < 11.8f);
+  // Same payload, heard direct from 3d92. The path really ends there; 7d88 was not dropped.
+  uint8_t weak[] = {
+    0x88, (uint8_t)-25, (uint8_t)-86,
+    0x15, 0x42,
+    0x25, 0x00, 0x3d, 0x92,
+    0xca, 0x11, 0x00, 0x01
+  };
+  radio.frame(weak, sizeof weak);
+  CHECK(got.size() == 2);
+  CHECK(got[1].hops.size() == 2);
+  CHECK(got[1].hops.back() == "3d92");
+  CHECK(got[0].id == got[1].id);
+  CHECK(got[1].rssi == -86);
+  st::Model m;
+  int64_t T = 1700000000000LL;
+  m.nowMs = [&] { return T; };
+  m.pktLogOn = true;
+  st::bridgeHeard(m, radio, got[0]);
+  st::bridgeHeard(m, radio, got[1]);
+  CHECK(m.pktLog.size() == 2);
+  CHECK(m.pktLog[0].route == "2500>3d92>7d88");
+  CHECK(m.pktLog[1].route == "2500>3d92");
+  CHECK(m.pktLog[0].id == m.pktLog[1].id);
+  int before = (int)m.pktLog.size();
+  st::bridgeHeard(m, radio, got[0]);
+  CHECK((int)m.pktLog.size() == before);
+  CHECK(m.linesSeen == 2);
+}
+
 static void testCompanionRxListed() {
   st::Model m;
   int64_t T = 1700000000000LL;
@@ -1794,6 +1844,7 @@ int main() {
   testRadioPathKeepsDistantOrigin();
   testCoreScopePathNotRadio();
   testPacketPathRecordsHops();
+  testTwoBytePathKeepsLastHop();
   testCompanionRxListed();
   testRadioLogSurvivesFlood();
   testSnapshotQueueKeepsLatest();

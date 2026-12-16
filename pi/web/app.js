@@ -358,10 +358,9 @@ function marginText(rssi, noise) {
   if (n == null) return "";
   const r = Math.round(n);
   if (r > 0) return "+" + r + " dB over noise";
-  // A floor 10 dB above the packet is not this packet's noise. The radio's
-  // idle average can sit there while the demodulator still reports a positive SNR.
-  if (r < -10) return "floor reading suspect";
-  return "at noise";
+  // SF7 still decodes to about -7.5 dB SNR, so a few dB under the idle floor is a real copy.
+  if (r >= -9) return r === 0 ? "at noise" : Math.abs(r) + " dB below floor";
+  return "floor reading suspect";
 }
 function rssiLine(rssi, noise, local) {
   if (rssi == null || rssi === "") return "";
@@ -933,6 +932,58 @@ function packetQueryHit(r) {
   const hay = [r && r.from, r && r.to, r && r.hops, r && r.detail, r && r.hex, r && r.type, r && r.src].join("\n").toLowerCase();
   return hay.indexOf(q) >= 0;
 }
+function lastHopLabel(hops) {
+  const s = String(hops || "").trim();
+  if (!s) return "direct";
+  const i = s.lastIndexOf(">");
+  return (i >= 0 ? s.slice(i + 1) : s).trim() || "direct";
+}
+function packetCopyHtml(r) {
+  const local = r.src === "radio";
+  const bars = local ? sigBars(r.snr, r.rssi, r.noise, true) : "";
+  const snr = r.snr == null ? "" : Number(r.snr).toFixed(1) + " dB";
+  const rssi = r.rssi == null ? "" : rssiLine(r.rssi, local ? r.noise : null, local);
+  const show = (r.path && r.path.length >= 2) || (r.hops && /[0-9a-f]{2}/i.test(r.hops));
+  return "<div class='raw-copy'><div><b>via " + esc(lastHopLabel(r.hops)) + "</b> <span class='small'>" + bars +
+    esc([snr, rssi].filter(Boolean).join(" · ")) + "</span></div><div class='small'>" + esc(r.hops || "no path") +
+    (show ? " <button type='button' class='btn act' data-showpath='" + r.seq + "'>Show on map</button>" : "") + "</div></div>";
+}
+function groupPacketRows(rows) {
+  const out = [];
+  const at = new Map();
+  for (const r of rows || []) {
+    const id = r && r.src === "radio" && r.id ? String(r.id) : "";
+    if (!id) { out.push([r]); continue; }
+    if (!at.has(id)) {
+      const g = [r];
+      at.set(id, g);
+      out.push(g);
+    } else at.get(id).push(r);
+  }
+  return out;
+}
+function packetGroupHtml(g) {
+  const rows = g || [];
+  const r = rows[0];
+  if (!r) return "";
+  if (rows.length === 1) {
+    const local = r.src === "radio";
+    const bars = local ? sigBars(r.snr, r.rssi, r.noise, true) : "";
+    const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
+    const rssi = r.rssi == null ? "" : " · " + rssiLine(r.rssi, local ? r.noise : null, local);
+    const show = (r.path && r.path.length >= 2) || (r.hops && /[0-9a-f]{2}/i.test(r.hops));
+    return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
+      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + bars + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
+      "<div class='small'>" + esc(r.hops || "no path") +
+      (show ? " <button type='button' class='btn act' data-showpath='" + r.seq + "'>Show on map</button>" : "") + "</div>" +
+      "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
+  }
+  const open = rows.some((x) => x.seq === rawOpen);
+  return "<div class='raw-row" + (open ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
+    "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + esc(r.src) + " · heard " + rows.length + "× · " + ago(r.ts) + "</span></div>" +
+    "<div class='raw-copies'>" + rows.map(packetCopyHtml).join("") + "</div>" +
+    "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
+}
 function renderPackets() {
   const srcs = ["all", "radio", "corescope", "demo"];
   const types = ["all"];
@@ -948,17 +999,7 @@ function renderPackets() {
   const seen = Number(S && S.linesSeen) || 0;
   const radioHeard = Number(S && S.pktFromRadio) || 0;
   const coreHeard = Number(S && S.pktFromCore) || 0;
-  const rows = timeSort(matched, (r) => r.ts, "packets").map((r) => {
-    const local = r.src === "radio";
-    const bars = local ? sigBars(r.snr, r.rssi, r.noise, true) : "";
-    const snr = r.snr == null ? "" : " · " + Number(r.snr).toFixed(1) + " dB";
-    const rssi = r.rssi == null ? "" : " · " + rssiLine(r.rssi, local ? r.noise : null, local);
-    return "<div class='raw-row" + (rawOpen === r.seq ? " open" : "") + "' data-seq='" + r.seq + "'><div><span class='tag'>" + esc(r.type) + "</span> " +
-      "<b>" + esc(r.from || "—") + "</b> → " + esc(r.to || "—") + " <span class='small'>" + bars + esc(r.src) + snr + rssi + " · " + ago(r.ts) + "</span></div>" +
-      "<div class='small'>" + esc(r.hops || "no path") +
-      ((r.path && r.path.length >= 2) || (r.hops && /[0-9a-f]{2}/i.test(r.hops)) ? " <button type='button' class='btn act' data-showpath='" + r.seq + "'>Show on map</button>" : "") + "</div>" +
-      "<pre class='hex mono'>" + esc(r.detail || "") + (r.hex ? "\n" + esc(r.hex) : "") + "</pre></div>";
-  }).join("");
+  const rows = groupPacketRows(timeSort(matched, (r) => r.ts, "packets")).map((g) => packetGroupHtml(g)).join("");
   const empty = rows ? "" : (viewRows.length
     ? "<div class='pad muted'>Nothing matches this filter. <button type='button' class='btn' id='rawreset'>Show all</button></div>"
     : "<div class='pad muted'>No packets yet. The map has seen " + seen + ".</div>");

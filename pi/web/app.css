@@ -576,6 +576,8 @@ dd { margin: 0; }
 .err { color: var(--red); min-height: 1.2em; }
 .raw-row { padding: 8px 12px; border-bottom: 1px solid #223041; cursor: pointer; }
 .raw-row.open { background: #1c2836; }
+.raw-copies { margin: 4px 0 0 8px; }
+.raw-copy { padding: 3px 0; border-top: 1px solid #223041; }
 .raw-row .hex { display: none; margin-top: 6px; white-space: pre-wrap; }
 .raw-row.open .hex { display: block; }
 .mono { font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-size: 12px; word-break: break-all; }

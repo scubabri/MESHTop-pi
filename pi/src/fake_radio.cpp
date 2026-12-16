@@ -426,13 +426,26 @@ bool FakeRadio::take(std::vector<uint8_t> &frame) {
   return true;
 }
 
+static void pushRx(std::deque<std::vector<uint8_t>> &out, int snr4, int rssi, const std::vector<uint8_t> &pkt) {
+  std::vector<uint8_t> f = {0x88, (uint8_t)(int8_t)snr4, (uint8_t)(int8_t)rssi};
+  f.insert(f.end(), pkt.begin(), pkt.end());
+  out.push_back(std::move(f));
+}
+
 void FakeRadio::seedSignal() {
+  // One flood payload, heard twice: strongly via the last hop 7d88, and faintly
+  // direct from 3d92. The strong frame is queued twice; the second is the same
+  // reception and must not become a second row.
+  const std::vector<uint8_t> viaRepeater = {0x15, 0x43, 0x25, 0x00, 0x3d, 0x92, 0x7d, 0x88, 0xca, 0x11, 0x00, 0x01};
+  const std::vector<uint8_t> viaTooele = {0x15, 0x42, 0x25, 0x00, 0x3d, 0x92, 0xca, 0x11, 0x00, 0x01};
+  pushRx(out_, 47, -49, viaRepeater);
+  pushRx(out_, -25, -86, viaTooele);
+  pushRx(out_, 47, -49, viaRepeater);
   const int rssi[] = {-100, -104, -108, -111, -112, -116, -120, -125, -102, -107, -109, -118};
   const int snr4[] = {32, 24, 16, 8, 4, 0, -4, -12, 28, 12, 6, -8};
   for (int i = 0; i < 12; i++) {
     // Flood, payload type REQ, no hops: a packet this radio heard, with its own RSSI.
-    std::vector<uint8_t> f = {0x88, (uint8_t)(int8_t)snr4[i], (uint8_t)(int8_t)rssi[i], 0x01, 0x00};
-    out_.push_back(std::move(f));
+    pushRx(out_, snr4[i], rssi[i], {0x01, 0x00, (uint8_t)(i + 1)});
   }
 }
 

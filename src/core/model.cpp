@@ -396,6 +396,35 @@ static std::string normType(const std::string &t) {
   return t.empty() ? "UNKNOWN" : t;
 }
 
+static std::string routeKey(const PacketIn &p) {
+  std::string s;
+  for (auto &h : p.hops) {
+    if (!s.empty()) s += ">";
+    s += h;
+  }
+  return s;
+}
+
+// The RX log and a decoded message event can both describe one reception. A second
+// row with the same packet id, the same path, and the same SNR/RSSI is that echo.
+// A copy that arrived by a different last hop is a different reception and stays.
+static bool duplicateReception(const std::vector<Model::PktLog> &log, const PacketIn &p, int64_t now) {
+  if (p.origin != "radio" || p.hash.empty()) return false;
+  std::string route = routeKey(p);
+  int seen = 0;
+  for (int i = (int)log.size() - 1; i >= 0 && seen < 12; --i) {
+    auto &it = log[i];
+    if (it.src != "radio") continue;
+    seen++;
+    if (now - it.ts > 2000) continue;
+    if (it.id != p.hash || it.route != route) continue;
+    if (it.hasRssi != p.hasRssi || (p.hasRssi && it.rssi != p.rssi)) continue;
+    if (it.hasSnr != p.hasSnr || (p.hasSnr && std::fabs(it.snr - p.snr) > 0.05f)) continue;
+    return true;
+  }
+  return false;
+}
+
 void Model::rememberPacket(const PacketIn &p, int64_t now) {
   PktLog it;
   it.seq = ++pktSeq;
@@ -435,6 +464,8 @@ void Model::rememberPacket(const PacketIn &p, int64_t now) {
   it.hasNoise = p.origin == "radio" && p.hasNoise;
   it.noiseFloor = it.hasNoise ? p.noiseFloor : 0;
   it.key = p.pubKey;
+  it.id = p.hash;
+  it.route = routeKey(p);
   if (it.src == "radio" && it.hasRssi) {
     SigSample s;
     s.ts = now;
@@ -477,6 +508,7 @@ void Model::rememberPacket(const PacketIn &p, int64_t now) {
 
 void Model::handlePacket(const PacketIn &p) {
   int64_t now = nowMs ? nowMs() : 0;
+  if (pktLogOn && duplicateReception(pktLog, p, now)) return;
   linesSeen++;
   if (pktLogOn) rememberPacket(p, now);
   if (onPacket) onPacket(p);
