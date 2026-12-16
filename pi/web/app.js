@@ -31,8 +31,7 @@ let chanMenuOpen = false;
 let scopePickOpen = false;
 let pathDialog = false;
 let senderSheet = null;
-let traceHist = [];
-try { traceHist = JSON.parse(localStorage.getItem("meshtop-traces") || "[]") || []; } catch (e) { traceHist = []; }
+try { localStorage.removeItem("meshtop-traces"); } catch (e) {}
 let toolPick = "";
 let contactTab = "all";
 let manageOpen = false;
@@ -571,7 +570,6 @@ function apply(msg) {
   }
   // Markers keep up with the stream. The feed button and the other screens do not
   // rebuild on this tick; requestPaint coalesces those.
-  noteTraceResult();
   if (mapTrace && mapTrace.open) paintMapTrace();
   if (screen === "map" && mapReady) {
     drawNodes();
@@ -1094,7 +1092,6 @@ function syncPane() {
 }
 function render() {
   if (!S) return;
-  noteTraceResult();
   syncPane();
   const kept = captureFocus();
   const view = document.getElementById("view");
@@ -3520,6 +3517,7 @@ function enterPathView(spec) {
       }
     };
   }
+  pathView.kind = spec.kind || "";
   pathView.backScreen = spec.backScreen || screen;
   pathView.reopen = spec.reopen || null;
   pathView.banner = bannerText;
@@ -5879,19 +5877,6 @@ function resolveHopWalk(prefixes) {
     return { pref: p, label: p, dash: true };
   });
 }
-function saveTraceHist(entry) {
-  traceHist = [entry].concat(traceHist.filter((h) => h.at !== entry.at)).slice(0, 8);
-  try { localStorage.setItem("meshtop-traces", JSON.stringify(traceHist)); } catch (e) {}
-}
-let seenTraceAt = 0;
-function noteTraceResult() {
-  const t = S && S.radio && S.radio.trace;
-  if (!t || t.waiting || (!t.done && !t.failed)) return;
-  const at = Number(t.started) || 0;
-  if (!at || at === seenTraceAt) return;
-  seenTraceAt = at;
-  saveTraceHist({ at: at, route: (t.route || []).slice(), failed: !!t.failed, note: t.note || "", snrs: t.snrs || [], heardHops: t.heardHops || 0, turnAt: t.turnAt || 0, finalSnr: t.finalSnr });
-}
 function repeaters() {
   return ((S && S.radio && S.radio.contacts) || []).filter((c) => c.type === 2 || c.type === 3);
 }
@@ -6362,6 +6347,7 @@ function runTrace(hops, opts) {
   const keepAuto = !!(opt.keepAuto && mapTrace && mapTrace.auto);
   const auto = keepAuto ? mapTrace.auto : null;
   tracePick = null;
+  if (pathView && pathView.kind === "Trace") exitPathView(false);
   if (opt.fromMap) {
     mapTrace = { open: true, mode: keepAuto ? "auto" : undefined, hops: list.slice(), bytes: bytes, mirror: mirror, marks: marks, picked: pickedRecs, auto: auto, sentAt: Number(S && S.now) || Date.now() };
     paintTracePick();
@@ -6832,7 +6818,6 @@ function whoHearHtml() {
   return "<div class='card' id='whohear'><b>Who can hear me</b>" + spin + fail + rows + none + "</div>";
 }
 function renderTools() {
-  noteTraceResult();
   noteWho();
   const reps = repeaters();
   const q = (toolPick === "find" || toolPick === "discover") ? "" : "";
@@ -6855,8 +6840,6 @@ function renderTools() {
     : "";
   const t = (S.radio && S.radio.trace) || {};
   const live = (t.waiting || t.done || t.failed) ? traceResultHtml(t) : "";
-  const hist = traceHist.map((h) => "<button type='button' class='tool-card' data-rerun='" + esc((h.route || []).slice(0, (h.turnAt || 0) + 1).join(",")) + "'><b>Trace</b><span class='small'>" +
-    esc((h.route || []).slice(0, 4).join(" ")) + (h.failed ? " · no reply" : "") + "</span></button>").join("");
   const path = (S.radio && S.radio.path) || {};
   const pathNote = path.waiting ? "Looking for a route…" : (path.done ? (path.note || ((path.out || []).join(" → ") || "No route")) : "");
   $("#view").innerHTML = "<div class='pad'><h2>Tools</h2><p class='small'>Map tools. Trace, the packet list, and path search.</p>" +
@@ -6869,7 +6852,6 @@ function renderTools() {
     "<button type='button' class='tool-card' data-tool='discover'><b>Discover path to a contact</b><span class='small'>Path discovery for one contact</span></button>" +
     "</div>" + pick + manual + live + whoHearHtml() +
     (pathNote ? "<div class='card'><b>Path search</b><p class='small'>" + esc(pathNote) + "</p></div>" : "") +
-    "<h2>Recent traces</h2>" + (hist || "<p class='small'>None yet.</p>") +
     "<h2>Recent who can hear me</h2>" + (whoHist.length ? whoHist.map((h) => "<div class='tool-card'><b>" + (h.failed ? "No answer" : h.n + " heard") + "</b><span class='small'>" + esc(piAgo(h.at)) + "</span></div>").join("") : "<p class='small'>None yet.</p>") + "</div>";
   document.querySelectorAll("[data-tool]").forEach((b) => b.onclick = () => {
     const k = b.dataset.tool;
@@ -6878,10 +6860,6 @@ function renderTools() {
     else if (k === "activity") show("activity");
     else if (k === "who") { send({ op: "discover" }); }
     else { toolPick = k; renderTools(); }
-  });
-  document.querySelectorAll("[data-rerun]").forEach((b) => b.onclick = () => {
-    const hops = (b.dataset.rerun || "").split(",").filter(Boolean);
-    runTrace(hops);
   });
   const fillContacts = () => {
     const box = document.getElementById("toolcontacts");
