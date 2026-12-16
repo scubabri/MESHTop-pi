@@ -5931,8 +5931,9 @@ function stampBadge(icon, label) {
 }
 function autoEndLabel(key) {
   const au = mapTrace && mapTrace.auto;
-  if (!cardAuto() || !au || au.phase !== "pick") return "";
+  if (!cardAuto() || !au || (au.phase !== "pick" && au.phase !== "run")) return "";
   const k = String(key || "").toLowerCase();
+  if ((au.confirmed || []).some((h) => String(h.key || "").toLowerCase() === k)) return "";
   if (au.a && String(au.a.key).toLowerCase() === k) return "A";
   if (au.b && String(au.b.key).toLowerCase() === k) return "B";
   return "";
@@ -5974,7 +5975,8 @@ function copyHop(h) {
     name: (h && h.name) || "",
     prefix: String((h && h.prefix) || "").toLowerCase(),
     lat: h ? h.lat : null,
-    lon: h ? h.lon : null
+    lon: h ? h.lon : null,
+    snr: h && h.snr != null && h.snr !== "" ? Number(h.snr) : null
   };
 }
 function restorePickedHops() {
@@ -6035,101 +6037,73 @@ function removeTraceHopAt(i) {
   base.splice(i, 1);
   enterPick(base, "Removed " + name);
 }
-function heardLinkGraph() {
-  const adj = new Map();
-  const add = (a, b, snr, ts) => {
-    if (!a || !b || !a.key || !b.key) return;
-    const ak = String(a.key).toLowerCase();
-    const bk = String(b.key).toLowerCase();
-    if (!ak || !bk || ak === bk) return;
-    if (!adj.has(ak)) adj.set(ak, []);
-    const list = adj.get(ak);
-    const prev = list.find((e) => e.key === bk);
-    const hop = { key: bk, name: b.name, lat: b.lat, lon: b.lon, snr: snr, ts: ts };
-    if (!prev) list.push(hop);
-    else if (snr > prev.snr || (snr === prev.snr && ts > prev.ts)) Object.assign(prev, hop);
-  };
-  const relay = (key) => {
-    if (isSelfKey(key)) return true;
-    const n = mapNode(key);
-    return !!(n && (n.kind === "repeater" || n.kind === "room"));
-  };
-  for (const r of (S && S.feed) || []) {
-    if (!radioRoute(r)) continue;
-    if (traceClearAt > 0 && Number(r.ts) <= traceClearAt) continue;
-    const legs = r.legs || [];
-    const snr = r.snr == null || r.snr === "" ? -80 : Number(r.snr);
-    const ts = Number(r.ts) || 0;
-    for (let i = 1; i < legs.length; i++) {
-      const left = legs[i - 1], right = legs[i];
-      if (!left || !right || right.dash) continue;
-      if (!left.key || !right.key) continue;
-      if (!finiteLL([left.lat, left.lon]) || !finiteLL([right.lat, right.lon])) continue;
-      if (miles([Number(left.lat), Number(left.lon)], [Number(right.lat), Number(right.lon)]) > HOP_MI) continue;
-      if (!relay(left.key) || !relay(right.key)) continue;
-      const A = { key: left.key, name: left.name, lat: Number(left.lat), lon: Number(left.lon) };
-      const B = { key: right.key, name: right.name, lat: Number(right.lat), lon: Number(right.lon) };
-      add(A, B, snr, ts);
-      add(B, A, snr, ts);
-    }
-  }
-  return adj;
+function radioHeardKey(key) {
+  const id = String(key || "").toLowerCase();
+  const n = (nodes || []).find((x) => String(x[0] || "").toLowerCase() === id);
+  const src = (n && n[6]) || "";
+  return src === "radio" || src === "both";
 }
-function buildAutoCandidates(aRec, bRec) {
-  const self = selfRadio();
-  const you = radioPoint();
-  if (!self || !self.selfKey || !you || !aRec || !bRec) return [];
-  const adj = heardLinkGraph();
-  const start = String(self.selfKey).toLowerCase();
-  const goalA = String(aRec.key).toLowerCase();
-  const goalB = String(bRec.key).toLowerCase();
-  if (start === goalA || start === goalB || goalA === goalB) return [];
-  if (!adj.has(start)) adj.set(start, []);
-  const found = [];
-  const q = [{ node: start, path: [start], worst: 99, fresh: 0 }];
-  let guard = 0;
-  while (q.length && found.length < 30 && guard < 400) {
-    guard++;
-    const cur = q.shift();
-    if (cur.node === goalB) {
-      if (cur.path.indexOf(goalA) > 0) found.push(cur);
-      continue;
+function searchRelays() {
+  const out = [];
+  const seen = {};
+  const put = (key, name, lat, lon) => {
+    const id = String(key || "").toLowerCase();
+    if (!id || seen[id] || isSelfKey(id)) return;
+    if (!finiteLL([Number(lat), Number(lon)])) return;
+    const node = mapNode(id);
+    let kind = node ? node.kind : "";
+    if (!kind) {
+      const c = ((S.radio && S.radio.contacts) || []).find((x) => String(x.key).toLowerCase() === id);
+      if (c && c.type === 2) kind = "repeater";
+      else if (c && c.type === 3) kind = "room";
     }
-    if (cur.path.length > 7) continue;
-    for (const nb of adj.get(cur.node) || []) {
-      if (cur.path.indexOf(nb.key) >= 0) continue;
-      q.push({
-        node: nb.key,
-        path: cur.path.concat([nb.key]),
-        worst: Math.min(cur.worst, nb.snr),
-        fresh: Math.max(cur.fresh, nb.ts),
-        hops: (cur.hops || []).concat([nb])
-      });
-    }
-  }
-  found.sort((p, q) => {
-    const hp = (p.hops || []).length, hq = (q.hops || []).length;
-    if (hp !== hq) return hp - hq;
-    if (q.worst !== p.worst) return q.worst - p.worst;
-    return q.fresh - p.fresh;
+    if (kind !== "repeater" && kind !== "room") return;
+    seen[id] = 1;
+    out.push({
+      key: (node && node.key) || key,
+      name: (node && node.name) || name || id.slice(0, 8),
+      lat: Number(lat),
+      lon: Number(lon),
+      heard: radioHeardKey(id)
+    });
+  };
+  (nodes || []).forEach((n) => put(n[0], n[1], n[3], n[4]));
+  ((S.radio && S.radio.contacts) || []).forEach((c) => {
+    if ((c.type !== 2 && c.type !== 3) || !c.hasLoc) return;
+    put(c.key, c.name, c.lat, c.lon);
   });
-  const bytes = (mapTrace && mapTrace.bytes) || hopBytes();
-  return found.slice(0, 5).map((p) => ({
-    hops: (p.hops || []).map((h) => {
-      const n = mapNode(h.key);
-      return {
-        key: (n && n.key) || h.key,
-        name: (n && n.name) || h.name || String(h.key).slice(0, 8),
-        prefix: hopPrefix((n && n.key) || h.key, bytes),
-        lat: n ? n.lat : h.lat,
-        lon: n ? n.lon : h.lon
-      };
-    }),
-    status: "wait",
-    snrs: [],
-    failAt: 0,
-    worst: p.worst
-  }));
+  return out;
+}
+function nextHopOptions(fromLL, target, route) {
+  if (!fromLL || !target || !finiteLL([Number(target.lat), Number(target.lon)])) return [];
+  const used = {};
+  (route || []).forEach((h) => { used[String(h.key || "").toLowerCase()] = 1; });
+  const targetId = String(target.key || "").toLowerCase();
+  const targetLL = [Number(target.lat), Number(target.lon)];
+  const fromDist = miles(fromLL, targetLL);
+  const opts = [];
+  searchRelays().forEach((r) => {
+    const id = String(r.key || "").toLowerCase();
+    if (used[id]) return;
+    const at = [r.lat, r.lon];
+    if (miles(fromLL, at) > HOP_MI) return;
+    opts.push({
+      rec: {
+        key: r.key, name: r.name, lat: r.lat, lon: r.lon,
+        prefix: hopPrefix(r.key, (mapTrace && mapTrace.bytes) || hopBytes())
+      },
+      isTarget: id === targetId,
+      progress: fromDist - miles(at, targetLL),
+      heard: !!r.heard
+    });
+  });
+  opts.sort((a, b) => {
+    if (a.isTarget !== b.isTarget) return a.isTarget ? -1 : 1;
+    if (b.progress !== a.progress) return b.progress - a.progress;
+    if (a.heard !== b.heard) return a.heard ? -1 : 1;
+    return String(a.rec.name).localeCompare(String(b.rec.name));
+  });
+  return opts.map((o) => o.rec);
 }
 function startAutoPath() {
   if (traceRunning() || autoBusy()) return;
@@ -6140,7 +6114,11 @@ function startAutoPath() {
   traceNote = "";
   mapTrace = {
     open: true, mode: "auto", hops: [], marks: [], picked: [], bytes: bytes, mirror: mirror, sentAt: 0,
-    auto: { a: null, b: null, cands: [], i: -1, phase: "pick", timer: 0, stopped: false, winner: null }
+    auto: {
+      a: null, b: null, phase: "pick", timer: 0, stopped: false, goal: "a",
+      confirmed: [], snrs: [], best: [], winner: null, stack: [], trying: null,
+      tests: 0, max: 25, log: [], step: "", token: ""
+    }
   };
   hideTraceBar();
   paintMapTrace();
@@ -6174,47 +6152,151 @@ function onAutoMarker(key) {
   if (!au.a || sameStation(au.a, rec)) {
     if (au.a && sameStation(au.a, rec)) { au.a = null; au.b = null; }
     else au.a = rec;
-    au.b = au.a ? au.b : null;
     if (!au.a) au.b = null;
-    au.cands = [];
   } else if (!au.b || sameStation(au.b, rec)) {
     if (au.b && sameStation(au.b, rec)) au.b = null;
     else au.b = rec;
-    au.cands = [];
-  } else {
-    au.b = rec;
-    au.cands = [];
-  }
-  if (au.a && au.b) au.cands = buildAutoCandidates(au.a, au.b);
+  } else au.b = rec;
   paintMapTrace();
   if (map) drawNodes();
 }
-function startAutoCandidate(i) {
+function searchFromLL() {
+  const au = mapTrace.auto;
+  const last = au.confirmed[au.confirmed.length - 1];
+  if (last && finiteLL([Number(last.lat), Number(last.lon)])) return [Number(last.lat), Number(last.lon)];
+  return radioPoint();
+}
+function searchTarget() {
+  const au = mapTrace.auto;
+  return au.goal === "b" ? au.b : au.a;
+}
+function rememberBest() {
+  const au = mapTrace.auto;
+  if (au.confirmed.length >= (au.best || []).length) au.best = au.confirmed.map(copyHop);
+}
+function endSearch(msg, route) {
+  const au = mapTrace.auto;
+  au.phase = "done";
+  au.trying = null;
+  au.step = msg;
+  au.stopped = msg === "Search cancelled" ? true : au.stopped;
+  stopAutoTimer();
+  au.winner = route && route.length ? route.map(copyHop) : null;
+  mapTrace.picked = (au.winner || []).map(copyHop);
+  mapTrace.marks = (au.winner || []).map((h) => String(h.key || "").toLowerCase());
+}
+function popSearchHop() {
+  const au = mapTrace.auto;
+  if (!au.confirmed.length) return false;
+  au.confirmed.pop();
+  au.snrs.pop();
+  au.stack = au.stack.filter((f) => f.depth <= au.confirmed.length);
+  return true;
+}
+function launchSearchTest(cand) {
+  const au = mapTrace.auto;
+  const trial = au.confirmed.concat([copyHop(cand)]);
+  au.trying = copyHop(cand);
+  au.tests++;
+  au.step = "Testing " + cand.name + " as hop " + trial.length + "…";
+  const base = "Test " + au.tests + ": You → " + trial.map((h) => h.name).join(" → ");
+  au.log.push({ base: base, text: base + " … Tracing…", status: "tracing" });
+  tracePick = { hops: trial.map(copyHop) };
+  runTrace(trial.map((h) => h.prefix), { fromMap: true, bytes: mapTrace.bytes, mirror: mapTrace.mirror !== false, keepAuto: true });
+  if (mapTrace && mapTrace.auto === au) {
+    mapTrace.marks = au.confirmed.map((h) => String(h.key || "").toLowerCase());
+    mapTrace.picked = trial.map(copyHop);
+    paintMapTrace();
+    if (map) drawNodes();
+  }
+}
+function nextSearch() {
   const au = mapTrace && mapTrace.auto;
   if (!au || au.phase !== "run" || au.stopped) return;
-  const c = au.cands[i];
-  if (!c) { au.phase = "done"; paintMapTrace(); return; }
-  au.i = i;
-  c.status = "tracing";
-  tracePick = { hops: c.hops.map(copyHop) };
-  runTrace(c.hops.map((h) => h.prefix), { fromMap: true, bytes: mapTrace.bytes, mirror: mapTrace.mirror !== false, keepAuto: true });
+  let guard = 0;
+  while (au.phase === "run" && guard++ < 40) {
+    if (au.tests >= au.max) {
+      endSearch("No path found", au.best.length ? au.best : au.confirmed);
+      paintMapTrace();
+      if (map) drawNodes();
+      return;
+    }
+    if (au.confirmed.length >= maxHopsFor(mapTrace.bytes)) {
+      if (!popSearchHop()) {
+        endSearch("No path found", au.best);
+        paintMapTrace();
+        return;
+      }
+      continue;
+    }
+    let frame = au.stack[au.stack.length - 1];
+    if (!frame || frame.depth !== au.confirmed.length) {
+      const target = searchTarget();
+      const from = searchFromLL();
+      const opts = nextHopOptions(from, target, au.confirmed);
+      if (!opts.length) {
+        if (!popSearchHop()) {
+          endSearch("No path found", au.best.length ? au.best : au.confirmed);
+          paintMapTrace();
+          if (map) drawNodes();
+          return;
+        }
+        continue;
+      }
+      frame = { depth: au.confirmed.length, opts: opts, i: 0 };
+      au.stack.push(frame);
+    }
+    if (frame.i >= frame.opts.length) {
+      au.stack.pop();
+      if (!popSearchHop()) {
+        endSearch("No path found", au.best.length ? au.best : au.confirmed);
+        paintMapTrace();
+        if (map) drawNodes();
+        return;
+      }
+      continue;
+    }
+    launchSearchTest(frame.opts[frame.i++]);
+    return;
+  }
+}
+function pauseSearch() {
+  const au = mapTrace && mapTrace.auto;
+  if (!au || au.phase !== "run" || au.stopped) return;
+  au.timer = setTimeout(() => {
+    if (!mapTrace || mapTrace.auto !== au) return;
+    au.timer = 0;
+    if (au.phase !== "run" || au.stopped) return;
+    nextSearch();
+  }, 2000);
 }
 function runAuto() {
   const au = mapTrace && mapTrace.auto;
-  if (!au || au.phase === "run" || !au.cands.length) return;
+  if (!au || au.phase === "run" || !au.a || !au.b) return;
   au.phase = "run";
   au.stopped = false;
-  au.i = 0;
+  au.goal = "a";
+  au.confirmed = [];
+  au.snrs = [];
+  au.best = [];
   au.winner = null;
-  au.cands.forEach((c) => { c.status = "wait"; c.snrs = []; c.failAt = 0; });
-  startAutoCandidate(0);
+  au.stack = [];
+  au.trying = null;
+  au.tests = 0;
+  au.log = [];
+  au.token = "";
+  au.step = "Reaching " + au.a.name + "…";
+  nextSearch();
 }
 function stopAuto() {
   const au = mapTrace && mapTrace.auto;
-  if (!au) return;
+  if (!au || au.phase !== "run") return;
   au.stopped = true;
   stopAutoTimer();
-  if (!(au.cands[au.i] && au.cands[au.i].status === "tracing")) au.phase = "done";
+  const open = au.log[au.log.length - 1];
+  if (open && open.status === "tracing") open.text = open.base + " … Cancelled";
+  au.trying = null;
+  endSearch("Search cancelled", au.confirmed.map(copyHop));
   paintMapTrace();
   if (map) drawNodes();
 }
@@ -6234,35 +6316,43 @@ function useAutoRoute() {
 }
 function settleAuto() {
   const au = mapTrace && mapTrace.auto;
-  if (!au || au.phase !== "run" || au.timer) return;
-  const c = au.cands[au.i];
-  if (!c || c.status !== "tracing") return;
+  if (!au || au.phase !== "run" || au.timer || !au.trying) return;
   const t = activeMapTrace();
   if (!t || t.waiting || !(t.done || t.failed)) return;
+  const trial = au.confirmed.concat([au.trying]);
+  const turn = Math.max(0, Number(t.turnAt) || 0);
+  const out = (t.route || []).slice(0, Math.min((t.route || []).length, turn + 1));
+  if (out.length !== trial.length) return;
+  for (let i = 0; i < trial.length; i++) {
+    if (String(out[i] || "").toLowerCase() !== String(trial[i].prefix || "").toLowerCase()) return;
+  }
   const token = String(t.started || 0) + ":" + String(t.finished || 0) + ":" + (t.failed ? 1 : 0) + ":" + (t.done ? 1 : 0);
   if (token === au.token) return;
   au.token = token;
-  if (t.done && !t.failed) {
-    c.status = "worked";
-    c.snrs = (t.snrs || []).slice();
-    au.winner = c.hops.map(copyHop);
-    au.phase = "done";
-    return;
-  }
+  const need = au.confirmed.length + 1;
   const heard = Math.max((t.snrs || []).length, Number(t.heardHops) || 0);
-  c.status = "failed";
-  c.failAt = heard + 1;
-  if (au.stopped || au.i + 1 >= au.cands.length) {
-    au.phase = "done";
+  const row = au.log[au.log.length - 1];
+  const cand = au.trying;
+  au.trying = null;
+  if (t.done && !t.failed && heard >= need) {
+    const snr = (t.snrs || [])[need - 1];
+    const kept = copyHop(cand);
+    kept.snr = snr != null ? Number(snr) : null;
+    au.confirmed.push(kept);
+    au.snrs.push(kept.snr);
+    rememberBest();
+    if (row) row.text = row.base + " … Worked" + (kept.snr != null ? " " + kept.snr.toFixed(1) + " dB" : "");
+    if (sameStation(kept, au.b)) {
+      endSearch("Found a path", au.confirmed);
+      return;
+    }
+    if (au.goal === "a" && sameStation(kept, au.a)) au.goal = "b";
+  } else if (row) row.text = row.base + " … Failed (no reply)";
+  if (au.stopped) {
+    endSearch("Search cancelled", au.confirmed);
     return;
   }
-  au.i++;
-  au.timer = setTimeout(() => {
-    if (!mapTrace || mapTrace.auto !== au) return;
-    au.timer = 0;
-    if (au.phase !== "run" || au.stopped) { au.phase = "done"; paintMapTrace(); return; }
-    startAutoCandidate(au.i);
-  }, 2000);
+  pauseSearch();
 }
 function onTraceMarker(key) {
   if (cardAuto()) {
@@ -6361,16 +6451,13 @@ function traceMotion() {
   const t = activeMapTrace();
   const you = radioPoint();
   if (!you) return null;
-  if (mapTrace && mapTrace.mode === "auto" && mapTrace.picked && mapTrace.picked.length) {
+  if (mapTrace && mapTrace.mode === "auto" && mapTrace.auto) {
+    const au = mapTrace.auto;
+    const hops = (au.confirmed || []).concat(au.phase === "run" && au.trying ? [au.trying] : []);
     const pts = [you];
-    mapTrace.picked.forEach((h) => { if (finiteLL([h.lat, h.lon])) pts.push([Number(h.lat), Number(h.lon)]); });
-    if (mapTrace.mirror !== false && pts.length > 1) {
-      for (let i = pts.length - 2; i >= 0; i--) pts.push(pts[i].slice());
-    }
+    hops.forEach((h) => { if (finiteLL([Number(h.lat), Number(h.lon)])) pts.push([Number(h.lat), Number(h.lon)]); });
     if (pts.length < 2) return null;
-    const reported = Math.max((t.snrs || []).length, Number(t.heardHops) || 0);
-    const limit = t.waiting ? Math.min(pts.length - 1, Math.max(1, reported + 1)) : pts.length - 1;
-    return { pts: pts, limit: limit, waiting: !!t.waiting };
+    return { pts: pts, limit: pts.length - 1, waiting: au.phase === "run" && !!au.trying };
   }
   const route = (t.route && t.route.length) ? t.route : ((mapTrace && mapTrace.hops) || []);
   if (!route.length) return null;
@@ -6482,6 +6569,27 @@ function hopChipHtml(hops) {
   return (hops || []).map((h, i) => "<span class='hop-chip'><b>" + (i + 1) + ".</b> " + esc(h.name) +
     "<button type='button' data-rm='" + i + "' aria-label='Remove " + esc(h.name) + "'>×</button></span>").join("<span class='hop-arrow'>→</span>");
 }
+function paintSearchRoute(confirmed, trying) {
+  if (window.traceLive && map) { map.removeLayer(window.traceLive); window.traceLive = null; }
+  const you = radioPoint();
+  if (!map || !you) return;
+  const group = L.layerGroup();
+  let prev = you;
+  (confirmed || []).forEach((h) => {
+    if (!finiteLL([Number(h.lat), Number(h.lon)])) return;
+    const at = [Number(h.lat), Number(h.lon)];
+    L.polyline([prev, at], { color: "#ffb020", weight: 3, opacity: 0.92, interactive: false }).addTo(group);
+    prev = at;
+  });
+  if (trying && finiteLL([Number(trying.lat), Number(trying.lon)])) {
+    L.polyline([prev, [Number(trying.lat), Number(trying.lon)]], {
+      color: "#ffb020", weight: 2.5, opacity: 0.8, dashArray: "7 6", interactive: false
+    }).addTo(group);
+  }
+  if (!group.getLayers().length) return;
+  group.addTo(map);
+  window.traceLive = group;
+}
 function paintKnownRoute(hops) {
   if (window.traceLive && map) { map.removeLayer(window.traceLive); window.traceLive = null; }
   const you = radioPoint();
@@ -6574,35 +6682,33 @@ function candState(c) {
 }
 function paintAutoCard(el) {
   const au = mapTrace.auto;
-  const sig = "auto:" + au.phase + ":" + (au.a ? au.a.key : "") + ":" + (au.b ? au.b.key : "") + ":" +
-    au.cands.map((c) => c.status + ":" + (c.failAt || 0) + ":" + (c.snrs || []).join(",")).join("|") + ":" + (au.stopped ? 1 : 0);
+  const sig = ["auto", au.phase, au.step, au.tests, (au.log || []).map((l) => l.text).join("~"),
+    au.a && au.a.key, au.b && au.b.key, (au.confirmed || []).length, au.stopped ? 1 : 0].join("|");
   hideTraceBar();
   if (el.dataset.sig === sig) return;
   el.dataset.sig = sig;
   let body = "";
-  if (!au.a) body = "<p class='small'>Click the start repeater.</p>";
+  if (au.phase === "run" || au.tests) body += "<p class='auto-count'><b>Trace " + au.tests + " of max " + au.max + "</b></p>";
+  if (au.step) body += "<p class='auto-step'>" + esc(au.step) + "</p>";
+  if (!au.a) body += "<p class='small'>Click the start repeater, then the end repeater.</p>";
   else {
-    body = "<p class='small'>Start <b>A</b> · " + esc(au.a.name) + "</p>";
-    if (!au.b) body += "<p class='small'>Click the end repeater.</p>";
-    else body += "<p class='small'>End <b>B</b> · " + esc(au.b.name) + "</p>";
+    body += "<p class='small'>Start <b>A</b> · " + esc(au.a.name) + "</p>";
+    body += au.b ? "<p class='small'>End <b>B</b> · " + esc(au.b.name) + "</p>" : "<p class='small'>Click the end repeater.</p>";
   }
-  if (au.a && au.b && !au.cands.length && au.phase === "pick") {
-    body += "<p>No heard links connect " + esc(au.a.name) + " to " + esc(au.b.name) + "</p>";
+  if (au.phase === "done" && au.winner && au.winner.length) {
+    body += "<p class='small'>" + au.winner.map((h) => esc(h.name) + (h.snr != null && !isNaN(h.snr) ? " " + Number(h.snr).toFixed(1) + " dB" : "")).join(" → ") + "</p>";
   }
-  if (au.cands.length) {
-    body += au.cands.map((c, i) => {
-      const on = au.phase === "run" && au.i === i && c.status === "tracing" ? " on" : "";
-      return "<div class='auto-row" + on + "'><div><b>" + (i + 1) + ".</b> You → " +
-        c.hops.map((h) => esc(h.name)).join(" → ") + "</div><div class='st'>" + candState(c) + "</div></div>";
-    }).join("");
-    body += "<p class='small'>From links this radio has heard. Shortest first.</p>";
+  if (au.log && au.log.length) {
+    body += "<div class='auto-log'>" + au.log.map((l) => "<div class='auto-row" + (l.status === "tracing" ? " on" : "") + "'>" + esc(l.text) + "</div>").join("") + "</div>";
   }
   let buttons = "<button type='button' class='btn' id='tracecardclear'>Clear</button>";
-  if (au.phase === "pick" && au.cands.length) buttons = "<button type='button' class='btn primary' id='autorun'>Run traces</button>" + buttons;
-  if (au.phase === "run") buttons = "<button type='button' class='btn' id='autostop'>Stop</button>" + buttons;
-  if (au.winner) buttons = "<button type='button' class='btn primary' id='autouse'>Use this route</button>" + buttons;
+  if (au.phase === "pick" && au.a && au.b) buttons = "<button type='button' class='btn primary' id='autorun'>Start</button>" + buttons;
+  if (au.phase === "run") buttons = "<button type='button' class='btn' id='autostop'>Cancel</button>" + buttons;
+  if (au.phase === "done" && au.winner && au.winner.length) buttons = "<button type='button' class='btn primary' id='autouse'>Use this route</button>" + buttons;
   el.innerHTML = "<div class='trace-card-head'><b>Find path</b><button type='button' class='x' id='tracecardx' aria-label='Close'>×</button></div>" +
     body + "<div class='row'>" + buttons + "</div>";
+  const log = el.querySelector(".auto-log");
+  if (log) log.scrollTop = log.scrollHeight;
 }
 function paintPickCard(el) {
   const hops = (tracePick && tracePick.hops) || [];
@@ -6643,8 +6749,9 @@ function paintMapTrace() {
     settleAuto();
     paintAutoCard(el);
     const au = mapTrace.auto;
-    if (au && (au.phase === "run" || au.winner)) {
-      paintKnownRoute(mapTrace.picked || []);
+    if (au && (au.phase === "run" || (au.winner && au.winner.length))) {
+      const solid = au.phase === "done" ? (au.winner || []) : (au.confirmed || []);
+      paintSearchRoute(solid, au.phase === "run" ? au.trying : null);
       syncTraceDot();
     }
     if (map) drawNodes();
