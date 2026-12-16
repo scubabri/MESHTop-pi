@@ -382,6 +382,10 @@ nav button.nav-sub { margin-left: 16px; font-size: 14px; }
 }
 .trace-hop .x { font-size: 16px; padding: 0 0 0 8px; }
 .trace-card .row { flex-wrap: wrap; margin-top: 8px; }
+.auto-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.auto-row b { font-weight: 650; }
+.auto-row .st { white-space: nowrap; color: var(--muted); }
+.auto-row.on .st { color: var(--amber); }
 .trace-card .btn:disabled { opacity: 0.4; cursor: default; }
 .trace-miss { color: var(--muted); }
 @media (max-width: 800px) {
